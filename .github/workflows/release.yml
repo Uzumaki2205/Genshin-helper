@@ -15,6 +15,9 @@ jobs:
   build-and-release:
     name: Build Windows Setup Installer & Publish Release
     runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../gh-cargo-target
     defaults:
       run:
         shell: pwsh
@@ -31,7 +34,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust
+          workspaces: "rust -> ../../gh-cargo-target"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@cargo-nextest
@@ -70,6 +73,7 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File installer/build_release.ps1
 
       - name: Verify Black-Box Contract Test Suite against packaged release EXEs
+        timeout-minutes: 5
         run: |
           $env:PYTHONUTF8 = "1"
           $env:GH_TEST_HOST_COLD_LAUNCH = "1"
@@ -165,6 +169,7 @@ jobs:
           Write-Host "Signed installer verified and SHA256SUMS.txt recomputed: $Hash  $SetupName"
 
       - name: Smoke-test final Windows installer (install, launch, upgrade, uninstall)
+        timeout-minutes: 5
         run: |
           $Setup = Get-ChildItem -Path "dist/installer/GenshinHelper-Setup-v*.exe" | Select-Object -First 1
           if (-not $Setup) {

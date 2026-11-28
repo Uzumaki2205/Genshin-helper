@@ -20,6 +20,54 @@ const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(windows)]
+const STD_INPUT_HANDLE: u32 = (-10_i32) as u32;
+#[cfg(windows)]
+const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
+#[cfg(windows)]
+const STD_ERROR_HANDLE: u32 = (-12_i32) as u32;
+#[cfg(windows)]
+const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetStdHandle(n_std_handle: u32) -> isize;
+    fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+    #[cfg(test)]
+    fn GetHandleInformation(h_object: isize, lpdw_flags: *mut u32) -> i32;
+    #[cfg(test)]
+    fn CreatePipe(
+        h_read_pipe: *mut isize,
+        h_write_pipe: *mut isize,
+        lp_pipe_attributes: *const std::ffi::c_void,
+        n_size: u32,
+    ) -> i32;
+    #[cfg(test)]
+    fn CloseHandle(h_object: isize) -> i32;
+}
+
+#[cfg(windows)]
+fn clear_handle_inherit_flag(handle: isize) -> bool {
+    if handle == 0 || handle == -1 {
+        return false;
+    }
+    // SAFETY: `handle` was checked non-null and non-INVALID_HANDLE_VALUE (-1);
+    // clearing HANDLE_FLAG_INHERIT does not transfer or close the handle.
+    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0 }
+}
+
+/// Clear `HANDLE_FLAG_INHERIT` on stdio so detached children never hold Chrome's pipes open.
+fn disable_stdio_handle_inheritance() {
+    #[cfg(windows)]
+    for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: `GetStdHandle` accepts standard stream selector constants and returns
+        // either a valid handle, 0, or -1 (checked by `clear_handle_inherit_flag`).
+        let handle = unsafe { GetStdHandle(std_id) };
+        let _ = clear_handle_inherit_flag(handle);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HostEnv {
     port: u16,
@@ -319,7 +367,7 @@ fn launch_desktop_app(env: &HostEnv) -> bool {
         if !exe_path.is_file() {
             continue;
         }
-        if spawn_detached_server(&exe_path) {
+        if spawn_detached_server(&exe_path, env.port) {
             return true;
         }
     }
@@ -327,9 +375,18 @@ fn launch_desktop_app(env: &HostEnv) -> bool {
     false
 }
 
-fn spawn_detached_server(exe_path: &Path) -> bool {
+fn build_detached_server_args(port: u16) -> Vec<String> {
+    let mut args = vec!["--minimized".to_string()];
+    if port >= 1 && port != DEFAULT_SYNC_PORT {
+        args.push("--port".to_string());
+        args.push(port.to_string());
+    }
+    args
+}
+
+fn spawn_detached_server(exe_path: &Path, port: u16) -> bool {
     let mut cmd = Command::new(exe_path);
-    cmd.arg("--minimized")
+    cmd.args(build_detached_server_args(port))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -580,6 +637,7 @@ fn handle_message_bytes(raw: &[u8], env: &HostEnv) -> NativeResponse {
 }
 
 fn main() {
+    disable_stdio_handle_inheritance();
     let port = parse_port_from_args(std::env::args());
     let env = HostEnv::from_process(port);
 
@@ -874,5 +932,55 @@ mod tests {
         assert_eq!(r_shut.acknowledged, Some(true));
 
         let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn build_detached_server_args_forwards_non_default_port() {
+        assert_eq!(
+            build_detached_server_args(DEFAULT_SYNC_PORT),
+            vec!["--minimized".to_string()]
+        );
+        assert_eq!(
+            build_detached_server_args(0),
+            vec!["--minimized".to_string()]
+        );
+        assert_eq!(
+            build_detached_server_args(19001),
+            vec![
+                "--minimized".to_string(),
+                "--port".to_string(),
+                "19001".to_string()
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_handle_inherit_flag_clears_inherit_bit() {
+        let mut read_h: isize = 0;
+        let mut write_h: isize = 0;
+        let created = unsafe { CreatePipe(&mut read_h, &mut write_h, std::ptr::null(), 0) };
+        assert_ne!(created, 0, "CreatePipe should succeed");
+
+        let ok_set =
+            unsafe { SetHandleInformation(write_h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        assert_ne!(ok_set, 0, "SetHandleInformation should mark handle inheritable");
+
+        let mut flags: u32 = 0;
+        assert_ne!(unsafe { GetHandleInformation(write_h, &mut flags) }, 0);
+        assert_ne!(flags & HANDLE_FLAG_INHERIT, 0);
+
+        assert!(clear_handle_inherit_flag(write_h));
+        flags = HANDLE_FLAG_INHERIT;
+        assert_ne!(unsafe { GetHandleInformation(write_h, &mut flags) }, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+
+        assert!(!clear_handle_inherit_flag(0));
+        assert!(!clear_handle_inherit_flag(-1));
+
+        unsafe {
+            let _ = CloseHandle(read_h);
+            let _ = CloseHandle(write_h);
+        }
     }
 }

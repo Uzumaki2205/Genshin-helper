@@ -10,10 +10,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     name: Windows Verification & Audit
     runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../gh-cargo-target
     defaults:
       run:
         shell: pwsh
@@ -30,7 +37,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust
+          workspaces: "rust -> ../../gh-cargo-target"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@cargo-nextest
@@ -89,6 +96,7 @@ jobs:
           python tests/verify_i18n_and_ext_v5.py
 
       - name: Run Black-Box Contract Test Suite against Rust EXEs
+        timeout-minutes: 5
         run: |
           $env:PYTHONUTF8 = "1"
           $env:GH_TEST_HOST_COLD_LAUNCH = "1"

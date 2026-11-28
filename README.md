@@ -1,6 +1,6 @@
 <div align="center">
   <img src="extension/icons/icon128.png" alt="Genshin-Helper Icon" width="92" height="92" />
-  <h1>Genshin-Helper v5.8.0</h1>
+  <h1>Genshin-Helper</h1>
   <p><strong>100% Passive Computer Vision Map Sync, 60 fps Live Radar &amp; 360° Navigation Overlay for HoYoLAB Interactive Map</strong></p>
   <p>
     <strong>English</strong> | <a href="README.vi.md">Tiếng Việt</a>

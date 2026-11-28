@@ -119,23 +119,51 @@ class TestTier4Scenarios(unittest.TestCase):
             self.skipTest("Cold host launch skipped (set GH_TEST_HOST_COLD_LAUNCH=1 to enable)")
         with BackendSandbox(prefix="gh_s1_cold_") as sb:
             port = allocate_free_port()
+            lan_port = allocate_free_port()
+            while lan_port == port:
+                lan_port = allocate_free_port()
             sb.write_config({
                 "ws_port": port,
-                "lan_companion_port": allocate_free_port(),
+                "lan_companion_port": lan_port,
                 "hoyolab_sync": {"auto_check_on_startup": False, "auto_update_mode": "off"},
             })
-            with NativeHostClient(
-                sb.host_command(),
-                port=port,
-                cwd=str(sb.run_dir),
-                env=sb.build_child_env(extra={"GH_HOST_SKIP_SCHTASKS": "1"}),
-            ) as host:
-                host.send_json({"cmd": "start_server"})
-                res = host.recv_json(timeout=15.0)
-                self.assertTrue(res["ok"])
-                self.assertEqual(res["started"], "launched")
-                host.send_json({"cmd": "stop_server", "mode": "shutdown"})
-                host.recv_json(timeout=5.0)
+            child_env = sb.build_child_env(
+                mutex_name=f"Local\\GH_E2E_ColdHost_{port}",
+                extra={
+                    "GH_HOST_SKIP_SCHTASKS": "1",
+                    # Keep config isolated inside the sandbox even if ServerExe sits in the repo tree.
+                    "GENSHIN_HELPER_DEV_ROOT": str(sb.config_dir),
+                },
+            )
+            try:
+                with NativeHostClient(
+                    sb.host_command(),
+                    port=port,
+                    cwd=str(sb.run_dir),
+                    env=child_env,
+                ) as host:
+                    host.send_json({"cmd": "start_server"})
+                    res = host.recv_json(timeout=15.0)
+                    self.assertTrue(res["ok"], msg=f"cold start_server failed: {res!r}")
+                    self.assertEqual(res["started"], "launched")
+                    host.send_json({"cmd": "stop_server", "mode": "shutdown"})
+                    shut_res = host.recv_json(timeout=10.0)
+                    self.assertTrue(shut_res["ok"], msg=f"stop_server shutdown failed: {shut_res!r}")
+                    rc, rem_out, _ = host.close_and_wait(timeout=5.0)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(rem_out, b"")
+            finally:
+                # Best-effort orphan cleanup if the launched server survived a failure.
+                http = HttpClient(host="127.0.0.1", port=port, timeout=1.5)
+                for _ in range(10):
+                    try:
+                        resp = http.post_json("/shutdown", {})
+                        if resp.status == 200:
+                            time.sleep(0.25)
+                            break
+                    except OSError:
+                        break
+                    time.sleep(0.15)
 
     def test_s2_map_navigation_tsp_and_lan_companion_mobile_sync(self) -> None:
         """S2: /report_state -> /nearby_pins -> /plan_tsp_route -> LAN auth/QR/WS -> nav mark/undo."""

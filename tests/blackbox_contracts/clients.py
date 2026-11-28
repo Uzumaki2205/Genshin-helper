@@ -389,30 +389,36 @@ class NativeHostClient:
             chunk = self._stdout_queue.get_nowait()
             if chunk:
                 self._stdout_buf.extend(chunk)
-        stderr_bytes = b""
+        stderr_chunks: List[bytes] = []
         if self.proc.stderr is not None:
-            try:
-                stderr_bytes = self.proc.stderr.read()
-            except Exception:
-                pass
-            try:
-                self.proc.stderr.close()
-            except Exception:
-                pass
-        if self.proc.stdout is not None:
+            def _drain_stderr() -> None:
+                assert self.proc.stderr is not None
+                try:
+                    stderr_chunks.append(self.proc.stderr.read())
+                except Exception:
+                    pass
+
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
+            stderr_thread.join(timeout=2.0)
+            if not stderr_thread.is_alive():
+                try:
+                    self.proc.stderr.close()
+                except Exception:
+                    pass
+        if self.proc.stdout is not None and not self._reader_thread.is_alive():
             try:
                 self.proc.stdout.close()
             except Exception:
                 pass
-        return int(rc), bytes(self._stdout_buf), stderr_bytes
+        return int(rc), bytes(self._stdout_buf), b"".join(stderr_chunks)
 
     def force_close(self) -> None:
-        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
         if self.proc.poll() is None:
             try:
                 self.proc.terminate()
@@ -420,8 +426,17 @@ class NativeHostClient:
             except Exception:
                 try:
                     self.proc.kill()
+                    self.proc.wait(timeout=2.0)
                 except Exception:
                     pass
+        self._reader_thread.join(timeout=2.0)
+        if not self._reader_thread.is_alive():
+            for stream in (self.proc.stdout, self.proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
     def __enter__(self) -> "NativeHostClient":
         return self
