@@ -447,15 +447,24 @@
             </div>
           </section>
 
-          <!-- 2. 1-Click Cross-Map Pin Importer & Exporter -->
-          <section class="card">
+          <!-- 2. Multi-Way Cross-Map Pin Sync & Quick JSON Exporter -->
+          <section class="card crossmap-card">
             <div class="tool-head">
               <svg class="ui-ico ui-ico--brass" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path fill-rule="evenodd" d="M5.2 4.6H18.8L20.8 8.3V10.6H14.5L12 8.8L9.5 10.6H3.2V8.3ZM3.4 12.2H9.8L12 14.0L14.2 12.2H20.6V19.4H3.4ZM12 10.2L13.5 11.6L12 13.0L10.5 11.6Z"/>
+                <path d="M7.5 4.2L3 8.5L7.5 12.8V9.8H16.2V7.2H7.5ZM16.5 11.2V14.2H7.8V16.8H16.5V19.8L21 15.5Z"/>
               </svg>
-              <h2 class="tool-title" data-i18n="popup.export.section">XUẤT GHIM LIÊN BẢN ĐỒ</h2>
+              <h2 class="tool-title" data-i18n="popup.export.section">ĐỒNG BỘ LIÊN BẢN ĐỒ</h2>
             </div>
-            <p class="tool-desc" data-i18n="popup.export.desc">Xuất toàn bộ điểm đã đánh dấu trên HoYoLAB (kể cả danh mục đang ẩn) bằng 1 cú nhấp.</p>
+            <p class="tool-desc" data-i18n="popup.export.desc">Chuyển tiến độ đa chiều HoYoLAB ↔ AppSample ↔ Kongying (Xem trước &amp; Undo 1-Click).</p>
+            <button id="btn-open-importer" type="button" class="pill-btn pill-btn--primary pill-btn--sm btn-full" data-i18n-title="popup.export.import_tooltip" title="Mở công cụ đồng bộ tiến độ đa chiều HoYoLAB ↔ AppSample ↔ Kongying kèm Xem trước &amp; Hoàn tác 1-Click">
+              <span class="pill-disc" aria-hidden="true">
+                <svg class="ui-ico" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M7.5 4.2L3 8.5L7.5 12.8V9.8H16.2V7.2H7.5ZM16.5 11.2V14.2H7.8V16.8H16.5V19.8L21 15.5Z"/>
+                </svg>
+              </span>
+              <span class="btn-label" data-i18n="popup.export.import_btn">Mở Đồng bộ đa chiều</span>
+            </button>
+            <div class="export-sub-label" data-i18n="popup.export.quick_json_label">Xuất nhanh file JSON (từ HoYoLAB):</div>
             <div class="export-row">
               <select id="select-export-format" class="select-input" data-i18n-aria-label="popup.export.format_aria" aria-label="Chọn định dạng bản đồ đích">
                 <option value="kongying" data-i18n="popup.export.fmt_kongying">Kongying Tavern (JSON)</option>
@@ -464,17 +473,9 @@
                 <option value="canonical" data-i18n="popup.export.fmt_canonical">Canonical Backup (JSON)</option>
               </select>
               <button id="btn-export-pins" type="button" class="pill-btn pill-btn--secondary pill-btn--sm pill-btn--plain">
-                <span class="btn-label" data-i18n="popup.export.btn">Xuất ghim</span>
+                <span class="btn-label" data-i18n="popup.export.btn">Xuất JSON</span>
               </button>
             </div>
-            <button id="btn-open-importer" type="button" class="pill-btn pill-btn--primary pill-btn--sm btn-full" data-i18n-title="popup.export.import_tooltip" title="Mở công cụ nhập tiến độ từ Appsample (100% chuẩn) hoặc Kongying Tavern sang HoYoLAB kèm Xem trước &amp; Hoàn tác 1-Click">
-              <span class="pill-disc" aria-hidden="true">
-                <svg class="ui-ico" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path fill-rule="evenodd" d="M5.2 4.6H18.8L20.8 8.3V10.6H14.5L12 8.8L9.5 10.6H3.2V8.3ZM3.4 12.2H9.8L12 14.0L14.2 12.2H20.6V19.4H3.4ZM12 10.2L13.5 11.6L12 13.0L10.5 11.6Z"/>
-                </svg>
-              </span>
-              <span class="btn-label" data-i18n="popup.export.import_btn">Nhập từ Appsample / Kongying</span>
-            </button>
           </section>
 
           <!-- 3. LAN Companion QR (Full-Width Card) -->

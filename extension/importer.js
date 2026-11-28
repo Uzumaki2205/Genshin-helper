@@ -13,9 +13,13 @@
   const btnLangToggle = $('btn-lang-toggle');
   const dotEngine = $('dot-engine');
   const textEngine = $('text-engine');
+  const dotSource = $('dot-source');
+  const labelSource = $('label-source');
+  const textSource = $('text-source');
   const dotHoyolab = $('dot-hoyolab');
   const labelTarget = $('label-target');
   const textHoyolab = $('text-hoyolab');
+  const btnOpenSource = $('btn-open-source');
   const btnOpenHoyolab = $('btn-open-hoyolab');
   const btnRecheck = $('btn-recheck');
 
@@ -138,15 +142,31 @@
     return String(id || '');
   }
 
+  function providerShortName(id) {
+    if (id === 'hoyolab') return t('importer.provider.hoyolab');
+    if (id === 'appsample') return t('importer.provider.appsample');
+    if (id === 'kongying') return t('importer.provider.kongying_short');
+    return String(id || '');
+  }
+
   function updateDirectionLabels() {
+    if (labelSource) {
+      labelSource.textContent = t('importer.status.source_label', {
+        source: providerName(activeSource)
+      });
+    }
     if (labelTarget) {
       labelTarget.textContent = t('importer.status.target_label', {
         target: providerName(activeTarget)
       });
     }
     setBtnLabel(
+      btnOpenSource,
+      t('importer.status.open_source_btn', { source: providerShortName(activeSource) })
+    );
+    setBtnLabel(
       btnOpenHoyolab,
-      t('importer.status.open_target_btn', { target: providerName(activeTarget) })
+      t('importer.status.open_target_btn', { target: providerShortName(activeTarget) })
     );
     if (step2Title) {
       step2Title.textContent = t('importer.step2.title_dir', {
@@ -156,26 +176,41 @@
     }
   }
 
-  async function requestOptionalOrigins(origins) {
-    if (!chrome.permissions || typeof chrome.permissions.request !== 'function') {
-      return true;
-    }
-    const already = await new Promise((res) => {
-      chrome.permissions.contains({ origins }, (ok) => {
-        void chrome.runtime.lastError;
-        res(Boolean(ok));
-      });
-    });
-    if (already) return true;
-    return new Promise((res) => {
-      chrome.permissions.request({ origins }, (granted) => {
-        void chrome.runtime.lastError;
-        res(Boolean(granted));
-      });
-    });
+  function originsForProvider(provider) {
+    if (provider === 'hoyolab') return ['https://act.hoyolab.com/*'];
+    if (provider === 'appsample') return ['https://genshin-impact-map.appsample.com/*'];
+    if (provider === 'kongying') return ['https://v3.yuanshen.site/*', 'https://yuanshen.site/*'];
+    return [];
   }
 
-  async function checkProviderStatus(provider) {
+  // Firefox MV3 requires calling permissions.request() synchronously inside a user gesture
+  // without awaiting permissions.contains() beforehand, otherwise the gesture token expires.
+  function requestOptionalOrigins(origins) {
+    const unique = Array.from(new Set(Array.isArray(origins) ? origins.filter(Boolean) : []));
+    if (unique.length === 0) return Promise.resolve(true);
+    try {
+      if (typeof browser !== 'undefined' && browser && browser.permissions && typeof browser.permissions.request === 'function') {
+        return Promise.resolve(browser.permissions.request({ origins: unique }))
+          .then(Boolean)
+          .catch(() => false);
+      }
+    } catch (e) {}
+    if (typeof chrome !== 'undefined' && chrome.permissions && typeof chrome.permissions.request === 'function') {
+      return new Promise((res) => {
+        try {
+          chrome.permissions.request({ origins: unique }, (granted) => {
+            void chrome.runtime.lastError;
+            res(Boolean(granted));
+          });
+        } catch (e) {
+          res(false);
+        }
+      });
+    }
+    return Promise.resolve(true);
+  }
+
+  async function checkProviderStatus(provider, role = 'target') {
     if (provider === 'hoyolab') {
       const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: PERMANENT_MAP_IDS });
       if (mkRes && mkRes.ok && mkRes.loggedIn) {
@@ -209,7 +244,7 @@
         appsampleState = { tabId: null, loggedIn: false, catalogReady: false, foundIds: [] };
         return {
           ready: false,
-          dot: 'is-err',
+          dot: role === 'source' ? 'is-warn' : 'is-err',
           tabId: null,
           text: t('importer.status.appsample_no_tab')
         };
@@ -220,20 +255,30 @@
         catalogReady: Boolean(asRes.catalogReady),
         foundIds: Array.isArray(asRes.foundIds) ? asRes.foundIds : []
       };
-      if (!appsampleState.loggedIn) {
-        return {
-          ready: false,
-          dot: 'is-warn',
-          tabId: appsampleState.tabId,
-          text: t('importer.status.appsample_need_login')
-        };
-      }
       if (!appsampleState.catalogReady) {
         return {
           ready: false,
           dot: 'is-warn',
           tabId: appsampleState.tabId,
           text: t('importer.status.appsample_loading')
+        };
+      }
+      if (role === 'source') {
+        return {
+          ready: true,
+          dot: 'is-ok',
+          tabId: appsampleState.tabId,
+          text: appsampleState.loggedIn
+            ? t('importer.status.appsample_ready', { count: appsampleState.foundIds.length })
+            : t('importer.status.appsample_source_ready', { count: appsampleState.foundIds.length })
+        };
+      }
+      if (!appsampleState.loggedIn) {
+        return {
+          ready: false,
+          dot: 'is-warn',
+          tabId: appsampleState.tabId,
+          text: t('importer.status.appsample_need_login')
         };
       }
       return {
@@ -263,7 +308,9 @@
       ready: false,
       dot: 'is-warn',
       tabId: null,
-      text: t('importer.status.kongying_no_tab')
+      text: role === 'source'
+        ? t('importer.status.kongying_source_no_tab')
+        : t('importer.status.kongying_no_tab')
     };
   }
 
@@ -271,13 +318,17 @@
     updateDirectionLabels();
     dotEngine.className = 'dot is-warn';
     textEngine.textContent = t('importer.status.checking');
+    if (dotSource) dotSource.className = 'dot is-warn';
+    if (textSource) textSource.textContent = t('importer.status.checking');
     dotHoyolab.className = 'dot is-warn';
     textHoyolab.textContent = t('importer.status.checking');
 
+    const wantSource = activeSource;
     const wantTarget = activeTarget;
-    const [stRes, tgtStatus] = await Promise.all([
+    const [stRes, srcStatus, tgtStatus] = await Promise.all([
       apiRequest('/status', 'GET'),
-      checkProviderStatus(wantTarget)
+      checkProviderStatus(wantSource, 'source'),
+      checkProviderStatus(wantTarget, 'target')
     ]);
 
     engineOnline = Boolean(stRes && stRes.ok);
@@ -287,6 +338,11 @@
     } else {
       dotEngine.className = 'dot is-err';
       textEngine.textContent = t('importer.status.engine_offline');
+    }
+
+    if (wantSource === activeSource) {
+      if (dotSource) dotSource.className = `dot ${(srcStatus && srcStatus.dot) || 'is-warn'}`;
+      if (textSource) textSource.textContent = (srcStatus && srcStatus.text) || '';
     }
 
     if (wantTarget === activeTarget) {
@@ -476,7 +532,6 @@
       }
       targetPayload.already_marked_by_map = hoyolabState.markedByMap || {};
     } else if (tgt === 'appsample') {
-      await requestOptionalOrigins(['https://genshin-impact-map.appsample.com/*']);
       const asRes = await sendBg({ kind: 'READ_APPSAMPLE_TAB', includeCatalog: true });
       if (!asRes || !asRes.ok || !asRes.catalogReady || !asRes.markers) {
         showPreviewState('empty');
@@ -492,7 +547,6 @@
       targetPayload.appsample_target_catalog = asRes.markers;
       targetPayload.target_marked_ids = appsampleState.foundIds;
     } else if (tgt === 'kongying') {
-      await requestOptionalOrigins(['https://v3.yuanshen.site/*', 'https://yuanshen.site/*']);
       const kyRes = await sendBg({ kind: 'READ_KONGYING_TAB' });
       if (kyRes && kyRes.ok) {
         kongyingState = {
@@ -532,6 +586,14 @@
 
   async function handleReadHoyolabTab() {
     setBanner(sourceBanner, '');
+    const granted = await requestOptionalOrigins([
+      ...originsForProvider('hoyolab'),
+      ...originsForProvider(activeTarget)
+    ]);
+    if (!granted) {
+      setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+      return;
+    }
     btnReadHoyolab.disabled = true;
     const mkRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: PERMANENT_MAP_IDS });
     btnReadHoyolab.disabled = false;
@@ -570,7 +632,10 @@
 
   async function handleReadAppsampleTab() {
     setBanner(sourceBanner, '');
-    const granted = await requestOptionalOrigins(['https://genshin-impact-map.appsample.com/*']);
+    const granted = await requestOptionalOrigins([
+      ...originsForProvider('appsample'),
+      ...originsForProvider(activeTarget)
+    ]);
     if (!granted) {
       setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
       return;
@@ -612,8 +677,13 @@
 
   async function handleAppsampleFile(file) {
     if (!file) return;
+    const permPromise = requestOptionalOrigins(originsForProvider(activeTarget));
     try {
       const text = await file.text();
+      if (!(await permPromise)) {
+        setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+        return;
+      }
       const parsed = JSON.parse(text);
       const foundIds = parsed.found_ids || parsed.ids || null;
       const markers = parsed.markers || parsed.catalog || (Array.isArray(parsed) ? parsed : null);
@@ -636,8 +706,13 @@
 
   async function handleKongyingFile(file) {
     if (!file) return;
+    const permPromise = requestOptionalOrigins(originsForProvider(activeTarget));
     try {
       const text = await file.text();
+      if (!(await permPromise)) {
+        setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+        return;
+      }
       const parsed = JSON.parse(text);
       await runPreviewRequest(
         {
@@ -654,8 +729,8 @@
   async function handleReadKongyingTab() {
     setBanner(sourceBanner, '');
     const granted = await requestOptionalOrigins([
-      'https://v3.yuanshen.site/*',
-      'https://yuanshen.site/*'
+      ...originsForProvider('kongying'),
+      ...originsForProvider(activeTarget)
     ]);
     if (!granted) {
       setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
@@ -990,6 +1065,11 @@
   async function handleUndoSnapshot(snap, btnEl) {
     if (syncRunning) return;
     const tgt = snap.target || 'hoyolab';
+    const granted = await requestOptionalOrigins(originsForProvider(tgt));
+    if (!granted) {
+      setBanner(syncBanner, t('importer.err.permission_denied'), 'warn');
+      return;
+    }
     const tgtCheck = await checkProviderStatus(tgt);
     if (!tgtCheck || !tgtCheck.ready) {
       setBanner(
@@ -1183,6 +1263,11 @@
   btnReloadMap.addEventListener('click', async () => {
     await sendBg({ kind: 'HOYOLAB_REFRESH_AFTER_IMPORT', reload: true });
   });
+  if (btnOpenSource) {
+    btnOpenSource.addEventListener('click', () =>
+      sendBg({ kind: 'OPEN_MAP_TAB', providerId: activeSource })
+    );
+  }
   btnOpenHoyolab.addEventListener('click', () =>
     sendBg({ kind: 'OPEN_MAP_TAB', providerId: activeTarget })
   );
@@ -1211,6 +1296,23 @@
       window.GHI18n.applyDom(document);
       updateLangToggleUi();
     }
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        const prefs = await new Promise((res) => {
+          chrome.storage.local.get(['gh_preferred_provider'], (items) => {
+            void chrome.runtime.lastError;
+            res(items || {});
+          });
+        });
+        if (prefs.gh_preferred_provider === 'appsample') {
+          activeSource = 'hoyolab';
+          activeTarget = 'appsample';
+        } else if (prefs.gh_preferred_provider === 'kongying') {
+          activeSource = 'hoyolab';
+          activeTarget = 'kongying';
+        }
+      }
+    } catch (e) {}
     applyDirectionUi();
     await refreshReadiness();
     await loadAndRenderHistory();

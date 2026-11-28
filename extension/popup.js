@@ -155,6 +155,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const toggleCompactUi = document.getElementById('toggle-compact-ui');
 
   const btnOpenMap = document.getElementById('btn-open-map');
+  const selectMapProvider = document.getElementById('select-map-provider');
   const btnSwitchGame = document.getElementById('btn-switch-game');
 
   // Tab 2: Tools (Web Route Companion, Cross-Map Export, LAN Companion QR, Borderless Launch)
@@ -316,6 +317,18 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function updateOpenMapButtonLabel() {
+    if (!btnOpenMap) return;
+    const provId = selectMapProvider ? String(selectMapProvider.value || 'hoyolab') : 'hoyolab';
+    const providerNames = {
+      hoyolab: 'HoYoLAB',
+      kongying: 'Kongying',
+      appsample: 'AppSample'
+    };
+    const name = providerNames[provId] || 'HoYoLAB';
+    setBtnLabel(btnOpenMap, t('popup.action.open_map_provider', { provider: name }));
+  }
+
   function syncHudSubGroupState() {
     if (!toggleNavHud) return;
     const enabled = Boolean(toggleNavHud.checked);
@@ -344,6 +357,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (window.GHI18n && typeof window.GHI18n.applyDom === 'function') {
       window.GHI18n.applyDom(document);
     }
+    updateOpenMapButtonLabel();
     if (donateMomoSub && donateQrWrap) {
       donateMomoSub.textContent = donateQrWrap.hidden
         ? t('popup.donate.momo_sub')
@@ -607,7 +621,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let cachedActiveProvider = null;
   let cachedProviderCounts = null;
-  const selectMapProvider = document.getElementById('select-map-provider');
 
   function applyState({ connected, engineActive, statusData, lastSync, tabCount, activeProvider, providerCounts }) {
     if (typeof connected === 'boolean') currentConnected = connected;
@@ -2082,6 +2095,7 @@ document.addEventListener('DOMContentLoaded', () => {
     selectMapProvider.addEventListener('change', () => {
       const val = String(selectMapProvider.value || 'hoyolab');
       writeLocalStorage({ gh_preferred_provider: val });
+      updateOpenMapButtonLabel();
     });
   }
 

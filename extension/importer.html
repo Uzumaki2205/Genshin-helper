@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title data-i18n="importer.page_title">Genshin Helper — Nhập tiến độ Appsample &amp; Kongying sang HoYoLAB</title>
+  <title data-i18n="importer.page_title">Genshin Helper — Đồng bộ tiến độ HoYoLAB ↔ Appsample ↔ Kongying</title>
   <link rel="stylesheet" href="importer.css">
 </head>
 <body>
@@ -15,8 +15,8 @@
           <img src="icons/icon48.png" alt="Genshin Helper" width="28" height="28">
         </span>
         <div>
-          <h1 data-i18n="importer.title">Nhập Tiến Độ Liên Bản Đồ</h1>
-          <p class="imp-sub" data-i18n="importer.subtitle">Chuyển toàn bộ ghim từ Appsample hoặc Kongying Tavern sang HoYoLAB Interactive Map — có Xem trước &amp; Hoàn tác 1-Click.</p>
+          <h1 data-i18n="importer.title">Đồng Bộ Tiến Độ Liên Bản Đồ</h1>
+          <p class="imp-sub" data-i18n="importer.subtitle">Đồng bộ ghim đa chiều giữa HoYoLAB, Appsample và Kongying Tavern — có Xem trước &amp; Hoàn tác 1-Click.</p>
         </div>
       </div>
 
@@ -39,16 +39,26 @@
           </div>
         </div>
         <div class="status-item">
+          <span id="dot-source" class="dot is-warn"></span>
+          <div>
+            <div id="label-source" class="status-label" data-i18n="importer.status.source_label_default">Nguồn</div>
+            <div id="text-source" class="status-val" data-i18n="importer.status.checking">Đang kiểm tra...</div>
+          </div>
+        </div>
+        <div class="status-item">
           <span id="dot-hoyolab" class="dot is-warn"></span>
           <div>
-            <div id="label-target" class="status-label" data-i18n="importer.status.hoyolab_label">Tab HoYoLAB Interactive Map</div>
+            <div id="label-target" class="status-label" data-i18n="importer.status.target_label_default">Đích</div>
             <div id="text-hoyolab" class="status-val" data-i18n="importer.status.checking">Đang kiểm tra...</div>
           </div>
         </div>
       </div>
       <div class="status-actions">
+        <button id="btn-open-source" type="button" class="btn btn-neutral btn-sm">
+          <span class="btn-label" data-i18n="importer.status.open_source_default">Mở bản đồ nguồn</span>
+        </button>
         <button id="btn-open-hoyolab" type="button" class="btn btn-secondary btn-sm">
-          <span class="btn-label" data-i18n="importer.status.open_map_btn">Mở HoYoLAB Map</span>
+          <span class="btn-label" data-i18n="importer.status.open_target_default">Mở bản đồ đích</span>
         </button>
         <button id="btn-recheck" type="button" class="btn btn-neutral btn-sm">
           <span class="btn-label" data-i18n="importer.status.recheck_btn">Kiểm tra lại</span>
@@ -71,7 +81,7 @@
             <div class="dir-pills" role="group">
               <button id="src-tab-hoyolab" type="button" class="dir-pill" data-src="hoyolab" data-i18n="importer.provider.hoyolab">HoYoLAB</button>
               <button id="src-tab-appsample" type="button" class="dir-pill is-active" data-src="appsample" data-i18n="importer.provider.appsample">Appsample</button>
-              <button id="src-tab-kongying" type="button" class="dir-pill" data-src="kongying" data-i18n="importer.provider.kongying">Kongying Tavern</button>
+              <button id="src-tab-kongying" type="button" class="dir-pill" data-src="kongying" data-i18n="importer.provider.kongying_short">Kongying</button>
             </div>
           </div>
 
@@ -84,7 +94,7 @@
             <div class="dir-pills" role="group">
               <button id="tgt-tab-hoyolab" type="button" class="dir-pill is-active" data-tgt="hoyolab" data-i18n="importer.provider.hoyolab">HoYoLAB</button>
               <button id="tgt-tab-appsample" type="button" class="dir-pill" data-tgt="appsample" data-i18n="importer.provider.appsample">Appsample</button>
-              <button id="tgt-tab-kongying" type="button" class="dir-pill" data-tgt="kongying" data-i18n="importer.provider.kongying">Kongying Tavern</button>
+              <button id="tgt-tab-kongying" type="button" class="dir-pill" data-tgt="kongying" data-i18n="importer.provider.kongying_short">Kongying</button>
             </div>
           </div>
         </div>

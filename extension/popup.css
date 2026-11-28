@@ -805,16 +805,22 @@ a:focus-visible,
   gap: 4px;
 }
 
+.open-map-group .pill-btn {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
 .provider-select {
   height: 28px;
-  padding: 0 7px;
+  padding: 0 6px 0 9px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--obs-border-strong);
   background: var(--obs-surface-raised);
   color: var(--obs-ink);
   font-size: 11px;
   font-weight: 500;
-  max-width: 96px;
+  min-width: 108px;
+  max-width: 118px;
   cursor: pointer;
   flex: 0 0 auto;
 }
@@ -1463,6 +1469,23 @@ a:focus-visible,
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.crossmap-card {
+  gap: 6px;
+}
+
+.export-sub-label {
+  margin-top: auto;
+  padding-top: 5px;
+  border-top: 1px dashed var(--obs-border);
+  font-size: 10.5px;
+  color: var(--obs-ink-muted);
+  line-height: 1.25;
+}
+
+.crossmap-card .export-row {
+  margin-top: 0;
 }
 
 .route-card {

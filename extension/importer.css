@@ -132,7 +132,7 @@ body {
 
 .status-group {
   display: flex;
-  gap: 28px;
+  gap: 20px;
   flex-wrap: wrap;
 }
 
@@ -178,6 +178,7 @@ body {
 .status-actions {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .imp-grid {
