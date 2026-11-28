@@ -1,9 +1,9 @@
 //! Cross-map progress importer service (`gh-net::cross_map_service`).
 //!
-//! Orchestrates:
+//! Orchestrates all 6 sync directions across HoYoLAB <-> Appsample <-> Kongying Tavern:
 //! 1. Cached HoYoLAB public static `point/list` + `label/tree` fetching across all 7 permanent maps.
-//! 2. Dynamic Kongying Tavern guest OAuth bootstrap + cached areas/items/anchors + `list_byid`
-//!    resolution for user-uploaded `Data_KYJG` backup IDs (zero hardcoded credentials).
+//! 2. Dynamic Kongying Tavern guest OAuth bootstrap + cached areas/items/anchors + `list_byid` /
+//!    per-map `list_byinfo` catalog resolution (zero hardcoded credentials).
 //! 3. `POST /cross_map_import_preview` producing confidence-tiered per-map import plans.
 //! 4. `GET/POST /cross_map_import_history` managing atomic 1-click Undo Rollback snapshots.
 
@@ -16,8 +16,9 @@ use gh_core::atomic_io::write_bytes_atomic;
 use gh_core::cross_map_import::{
     AppsampleMarkerLite, HoyolabPointLite, KongyingMarkerLite, MapImportPlan, PERMANENT_MAP_IDS,
     classify_kongying_item_name, kongying_area_code_to_hoyolab_map_id,
-    match_appsample_map_to_hoyolab, match_kongying_map_to_hoyolab, parse_appsample_markers_v5,
-    parse_hoyolab_points_lite,
+    match_appsample_map_to_hoyolab, match_appsample_map_to_kongying, match_hoyolab_map_to_appsample,
+    match_hoyolab_map_to_kongying, match_kongying_map_to_appsample, match_kongying_map_to_hoyolab,
+    parse_appsample_markers_v5, parse_hoyolab_points_lite,
 };
 use gh_core::{CoreError, CoreResult};
 use reqwest::Client;
@@ -158,6 +159,13 @@ struct KongyingRefCache {
     fetched_at: u64,
     item_meta: HashMap<i64, KongyingItemMeta>,
     anchor_markers: Vec<KongyingMarkerLite>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KongyingMapCatalogCache {
+    fetched_at: u64,
+    map_id: i64,
+    markers: Vec<KongyingMarkerLite>,
 }
 
 fn extract_script_srcs(html: &str) -> Vec<String> {
@@ -554,6 +562,64 @@ async fn resolve_kongying_user_markers(
     Ok((ref_cache.anchor_markers, resolved.into_values().collect()))
 }
 
+async fn load_or_fetch_kongying_map_catalog(
+    client: &Client,
+    cache_dir: &Path,
+    bearer: &str,
+    ref_cache: &KongyingRefCache,
+    map_id: i64,
+) -> CoreResult<Vec<KongyingMarkerLite>> {
+    let cat_path = cache_dir.join(format!("crossmap_kongying_catalog_map{map_id}_v1.json"));
+    if file_is_fresh(&cat_path, KONGYING_REF_CACHE_TTL_SECS)
+        && let Ok(raw) = std::fs::read_to_string(&cat_path)
+        && let Ok(cached) = serde_json::from_str::<KongyingMapCatalogCache>(&raw)
+        && !cached.markers.is_empty()
+    {
+        return Ok(cached.markers);
+    }
+
+    let mut item_ids: Vec<i64> = ref_cache
+        .item_meta
+        .iter()
+        .filter(|(_, meta)| meta.map_id == map_id && meta.group.is_some())
+        .map(|(&iid, _)| iid)
+        .collect();
+    item_ids.sort_unstable();
+
+    let byinfo_url = format!("{KONGYING_API_BASE}/api/marker/get/list_byinfo");
+    let mut markers_by_id: HashMap<i64, KongyingMarkerLite> = HashMap::new();
+    for chunk in item_ids.chunks(25) {
+        let r = post_kongying_json_retry(
+            client,
+            &byinfo_url,
+            bearer,
+            Some(&json!({"itemIdList": chunk})),
+        )
+        .await?;
+        if let Some(list) = r.get("data").and_then(Value::as_array) {
+            for m in list {
+                if let Some(lite) = raw_kongying_marker_to_lite(m, &ref_cache.item_meta)
+                    && lite.map_id == map_id
+                {
+                    markers_by_id.insert(lite.id, lite);
+                }
+            }
+        }
+    }
+
+    let markers: Vec<KongyingMarkerLite> = markers_by_id.into_values().collect();
+    let cache = KongyingMapCatalogCache {
+        fetched_at: now_unix_secs(),
+        map_id,
+        markers: markers.clone(),
+    };
+    let _ = std::fs::create_dir_all(cache_dir);
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = write_bytes_atomic(&cat_path, &bytes);
+    }
+    Ok(markers)
+}
+
 // ---------------------------------------------------------------------------
 // Request Helpers & Unified Preview Orchestrator
 // ---------------------------------------------------------------------------
@@ -647,6 +713,43 @@ fn extract_kongying_ids(req: &Map<String, Value>) -> Vec<i64> {
     Vec::new()
 }
 
+fn parse_hoyolab_source_marked_by_map(
+    req: &Map<String, Value>,
+    filter_map_id: Option<i64>,
+) -> HashMap<i64, HashSet<i64>> {
+    let mut out: HashMap<i64, HashSet<i64>> = HashMap::new();
+    if let Some(obj) = req
+        .get("source_marked_by_map")
+        .or_else(|| req.get("hoyolab_marked_by_map"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            let Ok(mid) = k.trim().parse::<i64>() else {
+                continue;
+            };
+            let ids: HashSet<i64> = parse_i64_array_loose(v).into_iter().collect();
+            if !ids.is_empty() {
+                out.insert(mid, ids);
+            }
+        }
+        return out;
+    }
+    if let Some(v) = req.get("source_ids") {
+        let ids: HashSet<i64> = parse_i64_array_loose(v).into_iter().collect();
+        if !ids.is_empty() {
+            out.insert(filter_map_id.unwrap_or(2), ids);
+        }
+    }
+    out
+}
+
+fn parse_target_marked_ids(req: &Map<String, Value>) -> HashSet<i64> {
+    req.get("target_marked_ids")
+        .or_else(|| req.get("already_marked_ids"))
+        .map(|v| parse_i64_array_loose(v).into_iter().collect())
+        .unwrap_or_default()
+}
+
 pub async fn execute_cross_map_import_preview(
     req: &Map<String, Value>,
     cache_dir: &Path,
@@ -657,118 +760,267 @@ pub async fn execute_cross_map_import_preview(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(source.as_str(), "appsample" | "kongying") {
+    if !matches!(source.as_str(), "hoyolab" | "appsample" | "kongying") {
         return Err(CoreError::InvalidArgument(format!(
-            "Unsupported import source: {source:?} (expected \"appsample\" or \"kongying\")"
+            "Unsupported import source: {source:?} (expected \"hoyolab\", \"appsample\", or \"kongying\")"
+        )));
+    }
+    let target = req
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("hoyolab")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(target.as_str(), "hoyolab" | "appsample" | "kongying") {
+        return Err(CoreError::InvalidArgument(format!(
+            "Unsupported import target: {target:?} (expected \"hoyolab\", \"appsample\", or \"kongying\")"
+        )));
+    }
+    if source == target {
+        return Err(CoreError::InvalidArgument(format!(
+            "Source and target provider must differ (got {source:?})"
         )));
     }
 
     let filter_map_id = req.get("map_id").and_then(Value::as_i64);
     let already_by_map = parse_already_marked_by_map(req);
+    let target_marked_set = parse_target_marked_ids(req);
     let inline_hoyo = parse_inline_hoyolab_points_by_map(req);
     let client = build_http_client()?;
 
-    let mut map_plans: Vec<MapImportPlan> = Vec::new();
-
-    if source == "appsample" {
-        let raw_catalog = req
-            .get("catalog")
-            .or_else(|| req.get("markers"))
-            .or_else(|| req.get("appsample_payload"))
+    let appsample_target_catalog: Option<Vec<AppsampleMarkerLite>> = if target == "appsample" {
+        let raw_target_cat = req
+            .get("appsample_target_catalog")
+            .or_else(|| req.get("target_catalog"))
+            .or_else(|| req.get("target_markers"))
             .ok_or_else(|| {
                 CoreError::InvalidArgument(
-                    "Appsample import requires 'markers' or 'catalog' payload".into(),
+                    "Appsample target requires 'appsample_target_catalog' or 'target_catalog'".into(),
                 )
             })?;
-        let catalog: Vec<AppsampleMarkerLite> = parse_appsample_markers_v5(raw_catalog)?;
-        let found_set: Option<HashSet<i64>> = req
-            .get("found_ids")
-            .or_else(|| req.get("ids"))
-            .map(|v| parse_i64_array_loose(v).into_iter().collect());
+        Some(parse_appsample_markers_v5(raw_target_cat)?)
+    } else {
+        None
+    };
 
-        // Determine which permanent map IDs have marked Appsample pins
-        let mut touched_maps: BTreeSet<i64> = BTreeSet::new();
-        for m in &catalog {
-            if !PERMANENT_MAP_IDS.contains(&m.map_id) {
-                continue;
+    let inline_ky_targets: Option<(Vec<KongyingMarkerLite>, Vec<KongyingMarkerLite>)> =
+        if target == "kongying"
+            && let (Some(a_val), Some(t_val)) = (
+                req.get("kongying_anchors"),
+                req.get("kongying_target_markers"),
+            )
+        {
+            Some((
+                serde_json::from_value(a_val.clone())?,
+                serde_json::from_value(t_val.clone())?,
+            ))
+        } else {
+            None
+        };
+
+    let mut ky_auth: Option<(String, KongyingRefCache)> = None;
+    let mut map_plans: Vec<MapImportPlan> = Vec::new();
+    let empty_already = HashSet::new();
+
+    match source.as_str() {
+        "appsample" => {
+            let raw_catalog = req
+                .get("catalog")
+                .or_else(|| req.get("markers"))
+                .or_else(|| req.get("appsample_payload"))
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument(
+                        "Appsample import requires 'markers' or 'catalog' payload".into(),
+                    )
+                })?;
+            let catalog: Vec<AppsampleMarkerLite> = parse_appsample_markers_v5(raw_catalog)?;
+            let found_set: Option<HashSet<i64>> = req
+                .get("found_ids")
+                .or_else(|| req.get("ids"))
+                .map(|v| parse_i64_array_loose(v).into_iter().collect());
+
+            let mut touched_maps: BTreeSet<i64> = BTreeSet::new();
+            for m in &catalog {
+                if !PERMANENT_MAP_IDS.contains(&m.map_id) {
+                    continue;
+                }
+                if let Some(target_mid) = filter_map_id
+                    && m.map_id != target_mid
+                {
+                    continue;
+                }
+                if found_set.as_ref().is_none_or(|s| s.contains(&m.id)) {
+                    touched_maps.insert(m.map_id);
+                }
             }
-            if let Some(target_mid) = filter_map_id
-                && m.map_id != target_mid
-            {
-                continue;
+
+            if target == "kongying" && inline_ky_targets.is_none() && !touched_maps.is_empty() {
+                let bearer = obtain_kongying_guest_bearer(&client).await?;
+                let ref_cache = load_or_fetch_kongying_ref(&client, cache_dir, &bearer).await?;
+                ky_auth = Some((bearer, ref_cache));
             }
-            if found_set.as_ref().is_none_or(|s| s.contains(&m.id)) {
+
+            for mid in touched_maps {
+                let hoyo_pts = if let Some(pts) = inline_hoyo.get(&mid) {
+                    pts.clone()
+                } else {
+                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid).await?
+                };
+                let plan = if target == "hoyolab" {
+                    let already = already_by_map.get(&mid).unwrap_or(&empty_already);
+                    match_appsample_map_to_hoyolab(mid, &catalog, found_set.as_ref(), &hoyo_pts, already)
+                } else {
+                    let (anchors, ky_targets) = if let Some((a, t)) = &inline_ky_targets {
+                        (a.as_slice(), t.clone())
+                    } else {
+                        let (bearer, ref_cache) = ky_auth.as_ref().expect("ky_auth initialized");
+                        let targets = load_or_fetch_kongying_map_catalog(
+                            &client,
+                            cache_dir,
+                            bearer,
+                            ref_cache,
+                            mid,
+                        )
+                        .await?;
+                        (ref_cache.anchor_markers.as_slice(), targets)
+                    };
+                    match_appsample_map_to_kongying(
+                        mid,
+                        &catalog,
+                        found_set.as_ref(),
+                        &hoyo_pts,
+                        anchors,
+                        &ky_targets,
+                        &target_marked_set,
+                    )
+                };
+                map_plans.push(plan);
+            }
+        }
+        "kongying" => {
+            let (anchors, user_markers): (Vec<KongyingMarkerLite>, Vec<KongyingMarkerLite>) =
+                if let (Some(a_val), Some(u_val)) = (
+                    req.get("kongying_anchors"),
+                    req.get("kongying_user_markers"),
+                ) {
+                    (
+                        serde_json::from_value(a_val.clone())?,
+                        serde_json::from_value(u_val.clone())?,
+                    )
+                } else {
+                    let ids = extract_kongying_ids(req);
+                    if ids.is_empty() {
+                        return Err(CoreError::InvalidArgument(
+                            "Kongying import requires non-empty Data_KYJG / kongying_ids".into(),
+                        ));
+                    }
+                    resolve_kongying_user_markers(&client, cache_dir, &ids).await?
+                };
+
+            let mut touched_maps: BTreeSet<i64> = BTreeSet::new();
+            for m in &user_markers {
+                if !PERMANENT_MAP_IDS.contains(&m.map_id) {
+                    continue;
+                }
+                if let Some(target_mid) = filter_map_id
+                    && m.map_id != target_mid
+                {
+                    continue;
+                }
                 touched_maps.insert(m.map_id);
             }
-        }
 
-        for mid in touched_maps {
-            let hoyo_pts = if let Some(pts) = inline_hoyo.get(&mid) {
-                pts.clone()
-            } else {
-                fetch_hoyolab_map_points_cached(&client, cache_dir, mid).await?
-            };
-            let empty_already = HashSet::new();
-            let already = already_by_map.get(&mid).unwrap_or(&empty_already);
-            let plan = match_appsample_map_to_hoyolab(
-                mid,
-                &catalog,
-                found_set.as_ref(),
-                &hoyo_pts,
-                already,
-            );
-            map_plans.push(plan);
+            for mid in touched_maps {
+                let hoyo_pts = if let Some(pts) = inline_hoyo.get(&mid) {
+                    pts.clone()
+                } else {
+                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid).await?
+                };
+                let plan = if target == "hoyolab" {
+                    let already = already_by_map.get(&mid).unwrap_or(&empty_already);
+                    match_kongying_map_to_hoyolab(mid, &anchors, &user_markers, &hoyo_pts, already)
+                } else {
+                    let app_cat = appsample_target_catalog
+                        .as_deref()
+                        .expect("appsample_target_catalog initialized");
+                    match_kongying_map_to_appsample(
+                        mid,
+                        &anchors,
+                        &user_markers,
+                        &hoyo_pts,
+                        app_cat,
+                        &target_marked_set,
+                    )
+                };
+                map_plans.push(plan);
+            }
         }
-    } else {
-        // Kongying Tavern
-        let (anchors, user_markers): (Vec<KongyingMarkerLite>, Vec<KongyingMarkerLite>) =
-            if let (Some(a_val), Some(u_val)) = (
-                req.get("kongying_anchors"),
-                req.get("kongying_user_markers"),
-            ) {
-                (
-                    serde_json::from_value(a_val.clone())?,
-                    serde_json::from_value(u_val.clone())?,
-                )
-            } else {
-                let ids = extract_kongying_ids(req);
-                if ids.is_empty() {
-                    return Err(CoreError::InvalidArgument(
-                        "Kongying import requires non-empty Data_KYJG / kongying_ids".into(),
-                    ));
+        _ => {
+            // Source == "hoyolab"
+            let source_by_map = parse_hoyolab_source_marked_by_map(req, filter_map_id);
+            let mut touched_maps: BTreeSet<i64> = BTreeSet::new();
+            for (&mid, ids) in &source_by_map {
+                if !PERMANENT_MAP_IDS.contains(&mid) || ids.is_empty() {
+                    continue;
                 }
-                resolve_kongying_user_markers(&client, cache_dir, &ids).await?
-            };
-
-        let mut touched_maps: BTreeSet<i64> = BTreeSet::new();
-        for m in &user_markers {
-            if !PERMANENT_MAP_IDS.contains(&m.map_id) {
-                continue;
+                if let Some(target_mid) = filter_map_id
+                    && mid != target_mid
+                {
+                    continue;
+                }
+                touched_maps.insert(mid);
             }
-            if let Some(target_mid) = filter_map_id
-                && m.map_id != target_mid
-            {
-                continue;
-            }
-            touched_maps.insert(m.map_id);
-        }
 
-        for mid in touched_maps {
-            let hoyo_pts = if let Some(pts) = inline_hoyo.get(&mid) {
-                pts.clone()
-            } else {
-                fetch_hoyolab_map_points_cached(&client, cache_dir, mid).await?
-            };
-            let empty_already = HashSet::new();
-            let already = already_by_map.get(&mid).unwrap_or(&empty_already);
-            let plan = match_kongying_map_to_hoyolab(
-                mid,
-                &anchors,
-                &user_markers,
-                &hoyo_pts,
-                already,
-            );
-            map_plans.push(plan);
+            if target == "kongying" && inline_ky_targets.is_none() && !touched_maps.is_empty() {
+                let bearer = obtain_kongying_guest_bearer(&client).await?;
+                let ref_cache = load_or_fetch_kongying_ref(&client, cache_dir, &bearer).await?;
+                ky_auth = Some((bearer, ref_cache));
+            }
+
+            for mid in touched_maps {
+                let src_ids = &source_by_map[&mid];
+                let hoyo_pts = if let Some(pts) = inline_hoyo.get(&mid) {
+                    pts.clone()
+                } else {
+                    fetch_hoyolab_map_points_cached(&client, cache_dir, mid).await?
+                };
+                let plan = if target == "appsample" {
+                    let app_cat = appsample_target_catalog
+                        .as_deref()
+                        .expect("appsample_target_catalog initialized");
+                    match_hoyolab_map_to_appsample(
+                        mid,
+                        src_ids,
+                        &hoyo_pts,
+                        app_cat,
+                        &target_marked_set,
+                    )
+                } else {
+                    let (anchors, ky_targets) = if let Some((a, t)) = &inline_ky_targets {
+                        (a.as_slice(), t.clone())
+                    } else {
+                        let (bearer, ref_cache) = ky_auth.as_ref().expect("ky_auth initialized");
+                        let targets = load_or_fetch_kongying_map_catalog(
+                            &client,
+                            cache_dir,
+                            bearer,
+                            ref_cache,
+                            mid,
+                        )
+                        .await?;
+                        (ref_cache.anchor_markers.as_slice(), targets)
+                    };
+                    match_hoyolab_map_to_kongying(
+                        mid,
+                        src_ids,
+                        &hoyo_pts,
+                        anchors,
+                        &ky_targets,
+                        &target_marked_set,
+                    )
+                };
+                map_plans.push(plan);
+            }
         }
     }
 
@@ -796,6 +1048,7 @@ pub async fn execute_cross_map_import_preview(
     Ok(json!({
         "ok": true,
         "source": source,
+        "target": target,
         "maps": map_plans,
         "totals": {
             "source_pins": tot_src,
@@ -815,11 +1068,17 @@ pub async fn execute_cross_map_import_preview(
 // 1-Click Undo Rollback Snapshot Store
 // ---------------------------------------------------------------------------
 
+fn default_undo_target() -> String {
+    "hoyolab".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportUndoSnapshot {
     pub id: String,
     pub created_at: u64,
     pub source: String,
+    #[serde(default = "default_undo_target")]
+    pub target: String,
     pub total_applied: usize,
     pub maps: BTreeMap<String, Vec<i64>>,
     #[serde(default)]
@@ -974,7 +1233,7 @@ mod tests {
         assert_eq!(preview["totals"]["exact"], 1);
         assert_eq!(preview["maps"][0]["exact_ids"], json!([77001]));
 
-        // Undo snapshot store roundtrip
+        // Undo snapshot store roundtrip (legacy snapshot without "target" defaults to "hoyolab")
         let save_req = json!({
             "action": "save",
             "snapshot": {
@@ -987,10 +1246,229 @@ mod tests {
         });
         let saved = handle_import_history_command(save_req.as_object(), &tmp).unwrap();
         assert_eq!(saved["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["snapshots"][0]["target"], "hoyolab");
 
         let rev_req = json!({ "action": "mark_reverted", "id": "imp_test_1" });
         let rev = handle_import_history_command(rev_req.as_object(), &tmp).unwrap();
         assert_eq!(rev["snapshots"][0]["reverted"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn all_six_directions_and_target_undo_snapshot_roundtrip() {
+        use gh_core::cross_map_import::Affine2D;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_crossmap_6dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let aff_app = appsample_seed_affines(7)[0];
+        let ky_af = Affine2D {
+            ax: 0.25,
+            bx: -950.0,
+            cy: 0.25,
+            dy: -200.0,
+        };
+        let tp_coords = [
+            (-1000.0, -800.0),
+            (1200.0, -600.0),
+            (-800.0, 900.0),
+            (1400.0, 1100.0),
+            (200.0, 100.0),
+        ];
+        let mut ky_anchors = Vec::new();
+        let mut hoyo_pts = Vec::new();
+        for (i, &(kx, ky)) in tp_coords.iter().enumerate() {
+            let (hx, hy) = ky_af.apply(kx, ky);
+            ky_anchors.push(json!({
+                "id": 1000 + i as i64,
+                "title": "传送锚点",
+                "x": kx,
+                "y": ky,
+                "map_id": 7,
+                "area_code": "A:DQ:YUANXIAGONG",
+                "primary_group": "Teleport",
+                "all_groups": ["Teleport"],
+                "item_names": "传送锚点",
+                "is_underground": false
+            }));
+            hoyo_pts.push(json!({
+                "id": 5000 + i as i64,
+                "label_id": 3,
+                "x_pos": hx,
+                "y_pos": hy
+            }));
+        }
+        let (hx, hy) = ky_af.apply(400.0, 300.0);
+        hoyo_pts.push(json!({
+            "id": 77001,
+            "label_id": 17,
+            "x_pos": hx,
+            "y_pos": hy
+        }));
+        let (app_lng, app_lat) = aff_app.inverse_apply(hx, hy);
+        let app_catalog = json!([{
+            "id": 9001,
+            "type": "o17",
+            "mid": 7,
+            "level": 5,
+            "lng": app_lng,
+            "lat": app_lat,
+            "meta": ""
+        }]);
+        let ky_targets = json!([{
+            "id": 3001,
+            "title": "普通宝箱",
+            "x": 400.0,
+            "y": 300.0,
+            "map_id": 7,
+            "area_code": "A:DQ:YUANXIAGONG",
+            "primary_group": "CommonChest",
+            "all_groups": ["CommonChest"],
+            "item_names": "普通的宝箱",
+            "is_underground": false
+        }]);
+        let hoyo_by_map = json!({
+            "7": { "data": { "point_list": hoyo_pts } }
+        });
+
+        // 1. Same source == target rejected
+        let same_err = execute_cross_map_import_preview(
+            json!({ "source": "appsample", "target": "appsample" })
+                .as_object()
+                .unwrap(),
+            &tmp,
+        )
+        .await;
+        assert!(same_err.is_err());
+
+        // 2. appsample -> hoyolab
+        let a2h = execute_cross_map_import_preview(
+            json!({
+                "source": "appsample",
+                "target": "hoyolab",
+                "found_ids": [9001],
+                "markers": app_catalog,
+                "hoyolab_points_by_map": hoyo_by_map
+            })
+            .as_object()
+            .unwrap(),
+            &tmp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(a2h["target"], "hoyolab");
+        assert_eq!(a2h["maps"][0]["exact_ids"], json!([77001]));
+
+        // 3. hoyolab -> appsample
+        let h2a = execute_cross_map_import_preview(
+            json!({
+                "source": "hoyolab",
+                "target": "appsample",
+                "source_marked_by_map": { "7": [77001] },
+                "appsample_target_catalog": app_catalog,
+                "hoyolab_points_by_map": hoyo_by_map
+            })
+            .as_object()
+            .unwrap(),
+            &tmp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(h2a["source"], "hoyolab");
+        assert_eq!(h2a["target"], "appsample");
+        assert_eq!(h2a["maps"][0]["exact_ids"], json!([9001]));
+
+        // 4. hoyolab -> kongying
+        let h2k = execute_cross_map_import_preview(
+            json!({
+                "source": "hoyolab",
+                "target": "kongying",
+                "source_marked_by_map": { "7": [77001] },
+                "kongying_anchors": ky_anchors,
+                "kongying_target_markers": ky_targets,
+                "hoyolab_points_by_map": hoyo_by_map
+            })
+            .as_object()
+            .unwrap(),
+            &tmp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(h2k["target"], "kongying");
+        assert_eq!(h2k["maps"][0]["high_ids"], json!([3001]));
+
+        // 5. appsample -> kongying
+        let a2k = execute_cross_map_import_preview(
+            json!({
+                "source": "appsample",
+                "target": "kongying",
+                "found_ids": [9001],
+                "markers": app_catalog,
+                "kongying_anchors": ky_anchors,
+                "kongying_target_markers": ky_targets,
+                "hoyolab_points_by_map": hoyo_by_map
+            })
+            .as_object()
+            .unwrap(),
+            &tmp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(a2k["maps"][0]["high_ids"], json!([3001]));
+
+        // 6. kongying -> hoyolab & kongying -> appsample
+        let k2h = execute_cross_map_import_preview(
+            json!({
+                "source": "kongying",
+                "target": "hoyolab",
+                "kongying_anchors": ky_anchors,
+                "kongying_user_markers": ky_targets,
+                "hoyolab_points_by_map": hoyo_by_map
+            })
+            .as_object()
+            .unwrap(),
+            &tmp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(k2h["maps"][0]["high_ids"], json!([77001]));
+
+        let k2a = execute_cross_map_import_preview(
+            json!({
+                "source": "kongying",
+                "target": "appsample",
+                "kongying_anchors": ky_anchors,
+                "kongying_user_markers": ky_targets,
+                "appsample_target_catalog": app_catalog,
+                "hoyolab_points_by_map": hoyo_by_map
+            })
+            .as_object()
+            .unwrap(),
+            &tmp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(k2a["maps"][0]["high_ids"], json!([9001]));
+
+        // Undo snapshot preserves explicit target ("kongying")
+        let save_req = json!({
+            "action": "save",
+            "snapshot": {
+                "id": "imp_test_ky",
+                "created_at": 1700000100,
+                "source": "hoyolab",
+                "target": "kongying",
+                "total_applied": 1,
+                "maps": { "7": [3001] }
+            }
+        });
+        let saved = handle_import_history_command(save_req.as_object(), &tmp).unwrap();
+        assert_eq!(saved["snapshot"]["target"], "kongying");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

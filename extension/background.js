@@ -1399,7 +1399,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     const method = (msg.method || 'GET').toUpperCase();
     const timeoutMs = path.startsWith('/cross_map_import_preview')
-      ? 90000
+      ? 120000
       : (path.startsWith('/cross_map_export')
           ? 30000
           : ((path.startsWith('/trigger_diagnostic') || path.startsWith('/attach_diagnostic_browser'))
@@ -1489,10 +1489,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!tab || typeof tab.id !== 'number') {
         return { ok: false, noTab: true, error: 'No open Appsample tab found' };
       }
+      const includeCatalog = Boolean(msg.includeCatalog);
+      const checkOnly = Boolean(msg.checkOnly);
       const results = await EXT.scripting.executeScript({
         target: { tabId: tab.id },
         world: 'MAIN',
-        func: () => {
+        args: [includeCatalog, checkOnly],
+        func: async (wantCatalog, wantCheckOnly) => {
           const toIntList = (src) => {
             const out = new Set();
             if (!src) return [];
@@ -1517,7 +1520,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return Array.from(out);
           };
 
-          const findFiberRoots = () => {
+          const findAppContext = () => {
+            const lc = document.querySelector('.leaflet-container');
+            if (lc) {
+              const fk = Object.keys(lc).find(
+                (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+              );
+              let node = fk ? lc[fk] : null;
+              let depth = 0;
+              while (node && depth < 25) {
+                const val = node.memoizedProps && node.memoizedProps.value;
+                if (val && typeof val === 'object' && val.store && val.catalog) {
+                  return val;
+                }
+                node = node.return;
+                depth += 1;
+              }
+            }
+
             const candidates = [
               document,
               document.documentElement,
@@ -1534,50 +1554,74 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 }
               }
             }
-            return roots;
+            if (roots.length > 0) {
+              const queue = [...roots];
+              const visited = new Set();
+              let steps = 0;
+              while (queue.length > 0 && steps < 8000) {
+                const node = queue.shift();
+                if (!node || typeof node !== 'object' || visited.has(node)) continue;
+                visited.add(node);
+                steps += 1;
+
+                const val = node.memoizedProps && node.memoizedProps.value;
+                if (val && typeof val === 'object' && val.store && val.catalog) {
+                  return val;
+                }
+                if (node.child) queue.push(node.child);
+                if (node.sibling) queue.push(node.sibling);
+                if (node.return) queue.push(node.return);
+              }
+            }
+            return null;
           };
 
+          const appCtx = findAppContext();
           let foundIds = [];
-          let catalogAll = null;
           let sourceMode = 'none';
+          const catalogAll =
+            (appCtx &&
+              appCtx.catalog &&
+              (appCtx.catalog.allMarkers || appCtx.catalog.officialMarkers || appCtx.catalog.all)) ||
+            null;
 
-          const roots = findFiberRoots();
-          if (roots.length > 0) {
-            const queue = [...roots];
-            const visited = new Set();
-            let steps = 0;
-            while (queue.length > 0 && steps < 8000) {
-              const node = queue.shift();
-              if (!node || typeof node !== 'object' || visited.has(node)) continue;
-              visited.add(node);
-              steps += 1;
-
-              const val = node.memoizedProps && node.memoizedProps.value;
-              if (val && typeof val === 'object') {
-                if (val.store && typeof val.store.getState === 'function') {
-                  try {
-                    const st = val.store.getState();
-                    if (st && st.found) {
-                      const ids = toIntList(st.found);
-                      if (ids.length >= foundIds.length) {
-                        foundIds = ids;
-                        sourceMode = 'react_fiber';
-                      }
-                    }
-                  } catch (e) {}
-                }
-                if (val.catalog && Array.isArray(val.catalog.all) && val.catalog.all.length > 0) {
-                  catalogAll = val.catalog.all;
+          if (appCtx && appCtx.store && typeof appCtx.store.getState === 'function') {
+            try {
+              const st = appCtx.store.getState();
+              if (st && st.found) {
+                const ids = toIntList(st.found);
+                if (ids.length > 0) {
+                  foundIds = ids;
+                  sourceMode = 'react_fiber';
                 }
               }
-              if (foundIds.length > 0 && catalogAll) break;
-              if (node.child) queue.push(node.child);
-              if (node.sibling) queue.push(node.sibling);
-              if (node.return) queue.push(node.return);
-            }
+            } catch (e) {}
           }
 
-          // Fallback for guest / localStorage progress
+          let loggedIn = false;
+          try {
+            if (
+              appCtx &&
+              appCtx.progress &&
+              appCtx.progress.deps &&
+              typeof appCtx.progress.deps.ensureCloud === 'function'
+            ) {
+              const cloud = await appCtx.progress.deps.ensureCloud();
+              const user = cloud && typeof cloud.currentUser === 'function' ? cloud.currentUser() : null;
+              if (user && user.uid) {
+                loggedIn = true;
+                if (foundIds.length === 0 && typeof cloud.loadFound === 'function') {
+                  const cloudFound = await cloud.loadFound(user.uid);
+                  const ids = toIntList(cloudFound);
+                  if (ids.length > 0) {
+                    foundIds = ids;
+                    sourceMode = 'firebase_cloud';
+                  }
+                }
+              }
+            }
+          } catch (e) {}
+
           if (foundIds.length === 0) {
             try {
               const rawLocal = localStorage.getItem('gim-local-markers');
@@ -1592,48 +1636,111 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             } catch (e) {}
           }
 
-          // Keep only user's marked markers + o3 Teleports (for live Multi-Affine refinement)
-          // so IPC + localhost JSON stays compact (~200 KB instead of 12 MB).
+          const catalogReady = Boolean(Array.isArray(catalogAll) && catalogAll.length > 0);
+          if (wantCheckOnly) {
+            return {
+              ok: true,
+              loggedIn,
+              sourceMode,
+              foundCount: foundIds.length,
+              foundIds,
+              catalogReady
+            };
+          }
+
           const foundSet = new Set(foundIds);
+          const minLevel =
+            Number(
+              appCtx &&
+                appCtx.data &&
+                appCtx.data.config &&
+                appCtx.data.config.rules &&
+                appCtx.data.config.rules.progressMinLevel
+            ) || 5;
+
+          const readMarker = (m) => {
+            if (!m || typeof m !== 'object') return null;
+            const id = Number(m.id);
+            if (!Number.isInteger(id)) return null;
+            const typeStr = String(m.type || '');
+            const level = Number(m.level ?? 0) || 0;
+            const include = wantCatalog
+              ? foundSet.has(id) || typeStr === 'o3' || level >= minLevel
+              : foundSet.has(id) || typeStr === 'o3';
+            if (!include) return null;
+            const lng = Number(m.lng !== undefined ? m.lng : m.position ? m.position.x : NaN);
+            const lat = Number(m.lat !== undefined ? m.lat : m.position ? m.position.y : NaN);
+            if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null;
+            const rawMid = Number(m.mapId ?? m.mid ?? m.map_id ?? m.map ?? 2);
+            const mid = Number.isInteger(rawMid) && rawMid > 0 ? rawMid : 2;
+            let meta = String(m.meta || '');
+            if (!meta && m.layer && typeof m.layer === 'object') {
+              const gid = Number(m.layer.groupId || 0);
+              const fid = Number(m.layer.floorId || 0);
+              if (gid > 0 || fid > 0) {
+                meta = `l=0|${gid}|${fid}`;
+              }
+            }
+            return { id, type: typeStr, mid, level, lng, lat, meta };
+          };
+
+          if (wantCatalog) {
+            const colId = [];
+            const colType = [];
+            const colMid = [];
+            const colLevel = [];
+            const colLng = [];
+            const colLat = [];
+            const colMeta = [];
+            if (Array.isArray(catalogAll)) {
+              for (const m of catalogAll) {
+                const row = readMarker(m);
+                if (!row) continue;
+                colId.push(row.id);
+                colType.push(row.type);
+                colMid.push(row.mid);
+                colLevel.push(row.level);
+                colLng.push(row.lng);
+                colLat.push(row.lat);
+                colMeta.push(row.meta);
+              }
+            }
+            return {
+              ok: true,
+              loggedIn,
+              sourceMode,
+              catalogReady,
+              foundCount: foundIds.length,
+              catalogCount: colId.length,
+              foundIds,
+              markers: {
+                encoding: { delta: [] },
+                data: {
+                  id: colId,
+                  type: colType,
+                  mid: colMid,
+                  level: colLevel,
+                  lng: colLng,
+                  lat: colLat,
+                  meta: colMeta
+                }
+              }
+            };
+          }
+
           const markers = [];
           if (Array.isArray(catalogAll)) {
             for (const m of catalogAll) {
-              if (!m || typeof m !== 'object') continue;
-              const id = Number(m.id);
-              if (!Number.isInteger(id)) continue;
-              const typeStr = String(m.type || '');
-              if (!foundSet.has(id) && typeStr !== 'o3') continue;
-              const lng = Number(
-                m.lng !== undefined ? m.lng : (m.position ? m.position.x : NaN)
-              );
-              const lat = Number(
-                m.lat !== undefined ? m.lat : (m.position ? m.position.y : NaN)
-              );
-              if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue;
-              const mid = Number(m.mapId ?? m.mid ?? m.map_id ?? m.map ?? 2);
-              let meta = String(m.meta || '');
-              if (!meta && m.layer && typeof m.layer === 'object') {
-                const gid = Number(m.layer.groupId || 0);
-                const fid = Number(m.layer.floorId || 0);
-                if (gid > 0 || fid > 0) {
-                  meta = `l=0|${gid}|${fid}`;
-                }
-              }
-              markers.push({
-                id,
-                type: typeStr,
-                mid: Number.isInteger(mid) && mid > 0 ? mid : 2,
-                level: Number(m.level ?? 0) || 0,
-                lng,
-                lat,
-                meta
-              });
+              const row = readMarker(m);
+              if (row) markers.push(row);
             }
           }
 
           return {
             ok: true,
+            loggedIn,
             sourceMode,
+            catalogReady,
             foundCount: foundIds.length,
             catalogCount: markers.length,
             foundIds,
@@ -1645,7 +1752,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!payload || !payload.ok) {
         return { ok: false, error: 'Failed to inspect Appsample tab state' };
       }
-      return payload;
+      return { ...payload, tabId: tab.id };
     })().then(sendResponse).catch((err) => {
       sendResponse({ ok: false, error: (err && err.message) ? err.message : 'Appsample tab read failed' });
     });
@@ -1694,9 +1801,239 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!payload || !payload.ok) {
         return { ok: false, error: 'Failed to read Kongying Tavern tab' };
       }
-      return payload;
+      return { ...payload, tabId: tab.id };
     })().then(sendResponse).catch((err) => {
       sendResponse({ ok: false, error: (err && err.message) ? err.message : 'Kongying tab read failed' });
+    });
+    return true;
+  }
+
+  if (msg.kind === 'APPSAMPLE_BATCH_MARK') {
+    (async () => {
+      const tabs = await new Promise((res) => {
+        chrome.tabs.query({ url: 'https://genshin-impact-map.appsample.com/*' }, (list) => {
+          void chrome.runtime.lastError;
+          res(Array.isArray(list) ? list : []);
+        });
+      });
+      const tab =
+        (typeof msg.tabId === 'number' && tabs.find((t) => t && t.id === msg.tabId)) ||
+        tabs.find((t) => t && t.active) ||
+        tabs[0];
+      if (!tab || typeof tab.id !== 'number') {
+        return { ok: false, noTab: true, error: 'Appsample tab was closed' };
+      }
+      const markerIds = Array.isArray(msg.markerIds)
+        ? Array.from(
+            new Set(
+              msg.markerIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+            )
+          )
+        : [];
+      const isDelete = Boolean(msg.isDelete);
+      if (markerIds.length === 0) {
+        return { ok: true, appliedCount: 0 };
+      }
+      const results = await EXT.scripting.executeScript({
+        target: { tabId: tab.id },
+        world: 'MAIN',
+        args: [markerIds, isDelete],
+        func: async (ids, del) => {
+          const findAppContext = () => {
+            const lc = document.querySelector('.leaflet-container');
+            if (lc) {
+              const fk = Object.keys(lc).find(
+                (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+              );
+              let node = fk ? lc[fk] : null;
+              let depth = 0;
+              while (node && depth < 25) {
+                const val = node.memoizedProps && node.memoizedProps.value;
+                if (val && typeof val === 'object' && val.progress && val.progress.deps) {
+                  return val;
+                }
+                node = node.return;
+                depth += 1;
+              }
+            }
+            const candidates = [
+              document,
+              document.documentElement,
+              document.getElementById('__next'),
+              document.getElementById('root'),
+              document.body,
+              ...(document.body ? Array.from(document.body.children).slice(0, 8) : [])
+            ].filter(Boolean);
+            for (const el of candidates) {
+              for (const key of Object.keys(el)) {
+                if (!key.startsWith('__reactContainer$') && !key.startsWith('__reactFiber$')) {
+                  continue;
+                }
+                const queue = [el[key]];
+                const visited = new Set();
+                let steps = 0;
+                while (queue.length > 0 && steps < 8000) {
+                  const node = queue.shift();
+                  if (!node || typeof node !== 'object' || visited.has(node)) continue;
+                  visited.add(node);
+                  steps += 1;
+                  const val = node.memoizedProps && node.memoizedProps.value;
+                  if (val && typeof val === 'object' && val.progress && val.progress.deps) {
+                    return val;
+                  }
+                  if (node.child) queue.push(node.child);
+                  if (node.sibling) queue.push(node.sibling);
+                  if (node.return) queue.push(node.return);
+                }
+              }
+            }
+            return null;
+          };
+
+          const appCtx = findAppContext();
+          if (
+            !appCtx ||
+            !appCtx.progress ||
+            !appCtx.progress.deps ||
+            typeof appCtx.progress.deps.ensureCloud !== 'function'
+          ) {
+            return { ok: false, error: 'Appsample progress API not ready on tab' };
+          }
+          const cloud = await appCtx.progress.deps.ensureCloud();
+          const user = cloud && typeof cloud.currentUser === 'function' ? cloud.currentUser() : null;
+          if (!user || !user.uid) {
+            return {
+              ok: false,
+              authRequired: true,
+              error: 'Please sign in on the Appsample tab first'
+            };
+          }
+          const existing = typeof cloud.loadFound === 'function' ? await cloud.loadFound(user.uid) : [];
+          const nextSet = new Set(Array.from(existing || [], (x) => String(x)));
+          const idStrings = ids.map(String);
+          for (const s of idStrings) {
+            if (del) nextSet.delete(s);
+            else nextSet.add(s);
+          }
+          if (typeof cloud.replaceFound !== 'function') {
+            return { ok: false, error: 'Appsample replaceFound API unavailable' };
+          }
+          await cloud.replaceFound(user.uid, Array.from(nextSet));
+
+          if (del) {
+            try {
+              const rawLocal = localStorage.getItem('gim-local-markers');
+              if (rawLocal) {
+                const parsed = JSON.parse(rawLocal);
+                const delSet = new Set(idStrings);
+                if (Array.isArray(parsed)) {
+                  localStorage.setItem(
+                    'gim-local-markers',
+                    JSON.stringify(parsed.filter((v) => !delSet.has(String(v))))
+                  );
+                } else if (parsed && Array.isArray(parsed.found)) {
+                  parsed.found = parsed.found.filter((v) => !delSet.has(String(v)));
+                  localStorage.setItem('gim-local-markers', JSON.stringify(parsed));
+                }
+              }
+            } catch (e) {}
+          }
+
+          if (typeof appCtx.progress.applyFound === 'function') {
+            appCtx.progress.applyFound(idStrings, !del);
+          }
+          return { ok: true, appliedCount: idStrings.length, totalFound: nextSet.size };
+        }
+      });
+      const payload = results && results[0] && results[0].result;
+      return payload || { ok: false, error: 'Appsample batch write failed' };
+    })().then(sendResponse).catch((err) => {
+      sendResponse({ ok: false, error: (err && err.message) ? err.message : 'Appsample batch failed' });
+    });
+    return true;
+  }
+
+  if (msg.kind === 'KONGYING_BATCH_MARK') {
+    (async () => {
+      const tabs = await new Promise((res) => {
+        chrome.tabs.query({ url: ['https://v3.yuanshen.site/*', 'https://yuanshen.site/*'] }, (list) => {
+          void chrome.runtime.lastError;
+          res(Array.isArray(list) ? list : []);
+        });
+      });
+      const tab =
+        (typeof msg.tabId === 'number' && tabs.find((t) => t && t.id === msg.tabId)) ||
+        tabs.find((t) => t && t.active) ||
+        tabs[0];
+      if (!tab || typeof tab.id !== 'number') {
+        return { ok: false, noTab: true, error: 'Kongying Tavern tab was closed' };
+      }
+      const markerIds = Array.isArray(msg.markerIds)
+        ? Array.from(
+            new Set(
+              msg.markerIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+            )
+          )
+        : [];
+      const isDelete = Boolean(msg.isDelete);
+      if (markerIds.length === 0) {
+        return { ok: true, appliedCount: 0 };
+      }
+      const results = await EXT.scripting.executeScript({
+        target: { tabId: tab.id },
+        world: 'MAIN',
+        args: [markerIds, isDelete],
+        func: (ids, del) => {
+          const set = new Set();
+          try {
+            const raw = localStorage.getItem('marked_layers');
+            if (raw) {
+              const arr = JSON.parse(raw);
+              if (Array.isArray(arr)) {
+                for (const item of arr) {
+                  const n = Number(item);
+                  if (Number.isInteger(n) && n > 0) set.add(n);
+                }
+              }
+            }
+          } catch (e) {}
+          for (const id of ids) {
+            if (del) set.delete(id);
+            else set.add(id);
+          }
+          const sorted = Array.from(set).sort((a, b) => a - b);
+          try {
+            localStorage.setItem('marked_layers', JSON.stringify(sorted));
+          } catch (e) {
+            return { ok: false, error: 'Failed to persist marked_layers' };
+          }
+          try {
+            const qapp = document.querySelector('#q-app');
+            const router =
+              qapp &&
+              qapp.__vue_app__ &&
+              qapp.__vue_app__.config &&
+              qapp.__vue_app__.config.globalProperties &&
+              qapp.__vue_app__.config.globalProperties.$router;
+            const matched =
+              router && router.currentRoute && router.currentRoute.value && router.currentRoute.value.matched;
+            if (Array.isArray(matched)) {
+              for (const r of matched) {
+                const def = r && r.instances && r.instances.default;
+                if (def && typeof def.refresh_layergroup === 'function') {
+                  def.refresh_layergroup();
+                  break;
+                }
+              }
+            }
+          } catch (e) {}
+          return { ok: true, appliedCount: ids.length, totalMarked: sorted.length };
+        }
+      });
+      const payload = results && results[0] && results[0].result;
+      return payload || { ok: false, error: 'Kongying batch write failed' };
+    })().then(sendResponse).catch((err) => {
+      sendResponse({ ok: false, error: (err && err.message) ? err.message : 'Kongying batch failed' });
     });
     return true;
   }

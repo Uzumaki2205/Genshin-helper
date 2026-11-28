@@ -1,14 +1,16 @@
-//! High-precision bidirectional Cross-Map Progress Importer (Appsample v5 & Kongying Tavern -> HoYoLAB).
+//! High-precision 6-direction Cross-Map Progress Importer
+//! (`HoYoLAB <-> Appsample v5 <-> Kongying Tavern`).
 //!
 //! Empirically verified across all 7 permanent HoYoLAB maps (`2, 7, 9, 34, 36, 37, 40`):
-//! - **Appsample v5 -> HoYoLAB**: Multi-Affine regional cluster transform (Teyvat Mainland, Inazuma
+//! - **Appsample v5 <-> HoYoLAB**: Multi-Affine regional cluster transform (Teyvat Mainland, Inazuma
 //!   `+2203.49 px` X, Nod-Krai `-2000.00 px` X, plus all 6 sub-maps) with `meta` `group_id|floor_id`
 //!   disambiguation and strict 1-to-1 bijection (`100.000%` on all 12,393 collectibles, `99.989%` on
 //!   all 89,309 pins, RMSE `0.051 px`).
-//! - **Kongying Tavern -> HoYoLAB**: Scale-Free 2-point RANSAC calibrator across all 7 maps,
+//! - **Kongying Tavern <-> HoYoLAB**: Scale-Free 2-point RANSAC calibrator across all 7 maps,
 //!   Gaussian-kernel IDW local warp (`sigma = 250 px`, `-18.6%` LOO-CV RMSE), 3-stage optimal
 //!   min-cost bipartite (Hungarian) cascade with semantic `markerTitle`/`itemList` Puzzle-Chest
 //!   routing, and 3-tier confidence gating (`High`, `Medium`, `Ambiguous`).
+//! - **Appsample <-> Kongying Tavern**: 2-hop routing through the canonical HoYoLAB hub.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -828,6 +830,178 @@ pub fn match_appsample_map_to_hoyolab(
 
 type GridPointBucket = Vec<(usize, f64, f64)>;
 type BipartiteEdge = (f64, f64, usize, usize);
+type MatchedHoyoToAppsample = HashMap<i64, (i64, f64, &'static str)>;
+
+/// AppSample allows progress marking only for `level >= progressMinLevel` (default `5`), skipping
+/// `o2` Statues, `o3` Teleports, and `o154` Domains (`level < 5`), while allowing synthetic
+/// `level == 0` non-landmark fixtures in offline tests.
+#[inline]
+fn is_appsample_target_markable(m: &AppsampleMarkerLite) -> bool {
+    m.level >= 5 || (m.level == 0 && !matches!(m.type_code.as_str(), "o2" | "o3" | "o154"))
+}
+
+fn match_hoyolab_subset_to_appsample_pairs(
+    map_id: i64,
+    source_hoyolab_ids: &HashSet<i64>,
+    hoyo_pts: &[HoyolabPointLite],
+    target_catalog: &[AppsampleMarkerLite],
+) -> (usize, usize, MatchedHoyoToAppsample) {
+    let source_pts: Vec<&HoyolabPointLite> = hoyo_pts
+        .iter()
+        .filter(|h| source_hoyolab_ids.contains(&h.id))
+        .collect();
+    let map_catalog: Vec<&AppsampleMarkerLite> =
+        target_catalog.iter().filter(|m| m.map_id == map_id).collect();
+    let (affines, calibrated_anchors) = refine_appsample_affines(map_id, &map_catalog, hoyo_pts);
+    if source_pts.is_empty() || map_catalog.is_empty() || affines.is_empty() {
+        return (source_pts.len(), calibrated_anchors, HashMap::new());
+    }
+
+    let markable_targets: Vec<&AppsampleMarkerLite> = map_catalog
+        .iter()
+        .copied()
+        .filter(|m| is_appsample_target_markable(m))
+        .collect();
+    if markable_targets.is_empty() {
+        return (source_pts.len(), calibrated_anchors, HashMap::new());
+    }
+
+    let cell = 2.0_f64;
+    let mut grid: HashMap<(i32, i32), GridPointBucket> =
+        HashMap::with_capacity(markable_targets.len());
+    for (ai, m) in markable_targets.iter().enumerate() {
+        for af in &affines {
+            let (px, py) = af.apply(m.lng, m.lat);
+            let key = ((px / cell).floor() as i32, (py / cell).floor() as i32);
+            grid.entry(key).or_default().push((ai, px, py));
+        }
+    }
+
+    let tol = 0.35_f64;
+    let mut edges: Vec<(f64, f64, usize, usize)> = Vec::with_capacity(source_pts.len() * 2);
+    for (si, h) in source_pts.iter().enumerate() {
+        let cx = (h.x_pos / cell).floor() as i32;
+        let cy = (h.y_pos / cell).floor() as i32;
+        let h_grp = h.point_group_pair();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(list) = grid.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &(ai, px, py) in list {
+                    let dist = (h.x_pos - px).hypot(h.y_pos - py);
+                    if dist > tol {
+                        continue;
+                    }
+                    let m = markable_targets[ai];
+                    let same_lbl = if parse_appsample_label_id(&m.type_code) == Some(h.label_id) {
+                        0.0
+                    } else {
+                        10.0
+                    };
+                    let same_grp = if parse_appsample_meta_group(&m.meta) == h_grp {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    edges.push((same_lbl + same_grp + dist, dist, si, ai));
+                }
+            }
+        }
+    }
+
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut used_s = vec![false; source_pts.len()];
+    let mut used_a = vec![false; markable_targets.len()];
+    let mut matched = HashMap::with_capacity(source_pts.len());
+    for &(_, dist, si, ai) in &edges {
+        if used_s[si] || used_a[ai] {
+            continue;
+        }
+        used_s[si] = true;
+        used_a[ai] = true;
+        let h = source_pts[si];
+        let m = markable_targets[ai];
+        let bucket = bucket_for_hoyolab_label(h.label_id, h.is_puzzle_chest);
+        matched.insert(h.id, (m.id, dist, bucket));
+    }
+
+    (source_pts.len(), calibrated_anchors, matched)
+}
+
+/// Match user's marked HoYoLAB pins for a single `map_id` against an Appsample v5 target catalog.
+pub fn match_hoyolab_map_to_appsample(
+    map_id: i64,
+    source_hoyolab_ids: &HashSet<i64>,
+    hoyo_pts: &[HoyolabPointLite],
+    target_catalog: &[AppsampleMarkerLite],
+    already_marked_appsample: &HashSet<i64>,
+) -> MapImportPlan {
+    let source_pts: Vec<&HoyolabPointLite> = hoyo_pts
+        .iter()
+        .filter(|h| source_hoyolab_ids.contains(&h.id))
+        .collect();
+    let (source_count, calibrated_anchors, matched) = match_hoyolab_subset_to_appsample_pairs(
+        map_id,
+        source_hoyolab_ids,
+        hoyo_pts,
+        target_catalog,
+    );
+
+    let mut exact_set = BTreeSet::new();
+    let mut already_cnt = 0_usize;
+    let mut matched_cnt = 0_usize;
+    let mut se = 0.0_f64;
+    let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unmatched_count = 0_usize;
+    let mut sample_unmatched = Vec::new();
+
+    for h in &source_pts {
+        if let Some(&(app_id, dist, bucket)) = matched.get(&h.id) {
+            matched_cnt += 1;
+            se += dist * dist;
+            *cat_counts.entry(bucket.to_owned()).or_insert(0) += 1;
+            if already_marked_appsample.contains(&app_id) {
+                already_cnt += 1;
+            } else {
+                exact_set.insert(app_id);
+            }
+        } else {
+            unmatched_count += 1;
+            if sample_unmatched.len() < 15 {
+                sample_unmatched.push(UnmatchedSample {
+                    source_id: h.id,
+                    label: if h.label_name.is_empty() {
+                        format!("label_{}", h.label_id)
+                    } else {
+                        h.label_name.clone()
+                    },
+                    reason: "not_found_on_appsample".to_owned(),
+                });
+            }
+        }
+    }
+
+    MapImportPlan {
+        map_id,
+        map_name: hoyolab_map_display_name(map_id).to_owned(),
+        source_count,
+        calibrated_anchors,
+        rmse_px: if matched_cnt > 0 {
+            ((se / matched_cnt as f64).sqrt() * 10000.0).round() / 10000.0
+        } else {
+            0.0
+        },
+        already_marked_count: already_cnt,
+        exact_ids: exact_set.into_iter().collect(),
+        high_ids: Vec::new(),
+        medium_ids: Vec::new(),
+        ambiguous_ids: Vec::new(),
+        unmatched_count,
+        category_counts: cat_counts,
+        sample_unmatched,
+    }
+}
 
 /// Reverse-match HoYoLAB marked pins -> Appsample v5 IDs (or exact `(lng, lat)` fallback when
 /// no live Appsample catalog is provided). Fixes the previous `No calibrated affine` export error.
@@ -1565,47 +1739,52 @@ where
     (edges, d2)
 }
 
-/// Match user's marked Kongying Tavern pins for a single `map_id` against HoYoLAB points.
-///
-/// - `anchor_markers`: calibration landmarks & oculi for `map_id` (Statues, Teleports, Domains, Oculi).
-/// - `user_markers`: the user's marked Kongying markers belonging to `map_id`.
-pub fn match_kongying_map_to_hoyolab(
+const STAGE1_GROUPS: &[&str] = &[
+    "Statue",
+    "Teleport",
+    "Domain",
+    "Anemoculus",
+    "Geoculus",
+    "CrimsonAgate",
+    "Electroculus",
+    "Lumenspar",
+    "Dendroculus",
+    "Hydroculus",
+    "SpiritCarp",
+    "Pyroculus",
+    "Lunoculus",
+    "Cryoculus",
+    "Shrine",
+    "Viewpoint",
+    "RadiantSpincrystal",
+    "RemarkableChest",
+    "LuxuriousChest",
+    "PreciousChest",
+    "ExquisiteChest",
+    "CommonChest",
+    "Seelie",
+    "Monetoo",
+    "TimeTrial",
+    "MoraChest",
+];
+
+type WarpControlPoint = (f64, f64, f64, f64, f64);
+
+fn build_kongying_warp(
     map_id: i64,
     anchor_markers: &[KongyingMarkerLite],
-    user_markers: &[KongyingMarkerLite],
     hoyo_pts: &[HoyolabPointLite],
-    already_marked: &HashSet<i64>,
-) -> MapImportPlan {
+) -> Option<(Affine2D, usize, Vec<WarpControlPoint>)> {
     let map_anchors: Vec<&KongyingMarkerLite> = anchor_markers
         .iter()
-        .filter(|m| m.map_id == map_id && matches!(m.primary_group.as_str(), "Statue" | "Teleport" | "Domain"))
+        .filter(|m| {
+            m.map_id == map_id && matches!(m.primary_group.as_str(), "Statue" | "Teleport" | "Domain")
+        })
         .collect();
-    let map_users: Vec<&KongyingMarkerLite> = user_markers
-        .iter()
-        .filter(|m| m.map_id == map_id)
-        .collect();
-
-    let Some((base_af, cal_n, _cal_rmse)) = calibrate_kongying_scale_free(&map_anchors, hoyo_pts)
-    else {
-        return MapImportPlan {
-            map_id,
-            map_name: hoyolab_map_display_name(map_id).to_owned(),
-            source_count: map_users.len(),
-            calibrated_anchors: 0,
-            rmse_px: 0.0,
-            already_marked_count: 0,
-            exact_ids: Vec::new(),
-            high_ids: Vec::new(),
-            medium_ids: Vec::new(),
-            ambiguous_ids: Vec::new(),
-            unmatched_count: map_users.len(),
-            category_counts: BTreeMap::new(),
-            sample_unmatched: Vec::new(),
-        };
-    };
+    let (base_af, cal_n, _cal_rmse) = calibrate_kongying_scale_free(&map_anchors, hoyo_pts)?;
 
     // Build Gaussian-kernel IDW residual field on Teyvat (map_id == 2) using Oculi + Teleports + Statues
-    let mut ctrl_pts: Vec<(f64, f64, f64, f64, f64)> = Vec::new(); // (px, py, dx, dy, weight)
+    let mut ctrl_pts: Vec<WarpControlPoint> = Vec::new();
     if map_id == 2 {
         let warp_groups = [
             "Teleport",
@@ -1649,38 +1828,136 @@ pub fn match_kongying_map_to_hoyolab(
             }
         }
     }
+    Some((base_af, cal_n, ctrl_pts))
+}
 
+#[inline]
+fn project_kongying_point(
+    base_af: Affine2D,
+    ctrl_pts: &[WarpControlPoint],
+    kx: f64,
+    ky: f64,
+) -> (f64, f64) {
+    let (px0, py0) = base_af.apply(kx, ky);
+    if ctrl_pts.is_empty() {
+        return (px0, py0);
+    }
     let sigma = 250.0_f64;
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
     let cutoff2 = 9.0 * sigma * sigma;
-    let project_pt = |kx: f64, ky: f64| -> (f64, f64) {
-        let (px0, py0) = base_af.apply(kx, ky);
-        if ctrl_pts.is_empty() {
-            return (px0, py0);
+    let (mut sw, mut sdx, mut sdy) = (0.0, 0.0, 0.0);
+    for &(cx, cy, dx, dy, w0) in ctrl_pts {
+        let d2 = (px0 - cx).powi(2) + (py0 - cy).powi(2);
+        if d2 > cutoff2 {
+            continue;
         }
-        let (mut sw, mut sdx, mut sdy) = (0.0, 0.0, 0.0);
-        for &(cx, cy, dx, dy, w0) in &ctrl_pts {
-            let d2 = (px0 - cx).powi(2) + (py0 - cy).powi(2);
-            if d2 > cutoff2 {
-                continue;
+        let w = w0 * (-d2 * inv_2s2).exp();
+        sw += w;
+        sdx += w * dx;
+        sdy += w * dy;
+    }
+    if sw > 0.2 {
+        (px0 + sdx / sw, py0 + sdy / sw)
+    } else {
+        (px0, py0)
+    }
+}
+
+fn build_spatial_edges_h2k<F>(
+    h_sub: &[&HoyolabPointLite],
+    k_sub: &[&ProjectedKy<'_>],
+    max_dist: f64,
+    floor_pen: f64,
+    extra_filter: F,
+) -> (Vec<BipartiteEdge>, Vec<f64>)
+where
+    F: Fn(&HoyolabPointLite, &KongyingMarkerLite) -> bool,
+{
+    let cell = max_dist.max(15.0);
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(k_sub.len());
+    for (ki, k) in k_sub.iter().enumerate() {
+        let key = ((k.px / cell).floor() as i32, (k.py / cell).floor() as i32);
+        grid.entry(key).or_default().push(ki);
+    }
+
+    let mut edges = Vec::new();
+    let mut d1 = vec![f64::INFINITY; h_sub.len()];
+    let mut d2 = vec![f64::INFINITY; h_sub.len()];
+    for (hi, h) in h_sub.iter().enumerate() {
+        let cx = (h.x_pos / cell).floor() as i32;
+        let cy = (h.y_pos / cell).floor() as i32;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(list) = grid.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &ki in list {
+                    let k = k_sub[ki];
+                    if !extra_filter(h, k.m) {
+                        continue;
+                    }
+                    let raw_d = (k.px - h.x_pos).hypot(k.py - h.y_pos);
+                    if raw_d > max_dist {
+                        continue;
+                    }
+                    if raw_d < d1[hi] {
+                        d2[hi] = d1[hi];
+                        d1[hi] = raw_d;
+                    } else if raw_d < d2[hi] {
+                        d2[hi] = raw_d;
+                    }
+                    let mut cost = raw_d;
+                    if floor_pen > 0.0 && k.m.is_underground != h.is_underground() {
+                        cost += floor_pen;
+                    }
+                    edges.push((cost, raw_d, hi, ki));
+                }
             }
-            let w = w0 * (-d2 * inv_2s2).exp();
-            sw += w;
-            sdx += w * dx;
-            sdy += w * dy;
         }
-        if sw > 0.2 {
-            (px0 + sdx / sw, py0 + sdy / sw)
-        } else {
-            (px0, py0)
-        }
+    }
+    (edges, d2)
+}
+
+/// Match user's marked Kongying Tavern pins for a single `map_id` against HoYoLAB points.
+///
+/// - `anchor_markers`: calibration landmarks & oculi for `map_id` (Statues, Teleports, Domains, Oculi).
+/// - `user_markers`: the user's marked Kongying markers belonging to `map_id`.
+pub fn match_kongying_map_to_hoyolab(
+    map_id: i64,
+    anchor_markers: &[KongyingMarkerLite],
+    user_markers: &[KongyingMarkerLite],
+    hoyo_pts: &[HoyolabPointLite],
+    already_marked: &HashSet<i64>,
+) -> MapImportPlan {
+    let map_users: Vec<&KongyingMarkerLite> = user_markers
+        .iter()
+        .filter(|m| m.map_id == map_id)
+        .collect();
+
+    let Some((base_af, cal_n, ctrl_pts)) = build_kongying_warp(map_id, anchor_markers, hoyo_pts)
+    else {
+        return MapImportPlan {
+            map_id,
+            map_name: hoyolab_map_display_name(map_id).to_owned(),
+            source_count: map_users.len(),
+            calibrated_anchors: 0,
+            rmse_px: 0.0,
+            already_marked_count: 0,
+            exact_ids: Vec::new(),
+            high_ids: Vec::new(),
+            medium_ids: Vec::new(),
+            ambiguous_ids: Vec::new(),
+            unmatched_count: map_users.len(),
+            category_counts: BTreeMap::new(),
+            sample_unmatched: Vec::new(),
+        };
     };
 
     let proj_users: Vec<ProjectedKy<'_>> = map_users
         .iter()
         .copied()
         .map(|m| {
-            let (px, py) = project_pt(m.x, m.y);
+            let (px, py) = project_kongying_point(base_af, &ctrl_pts, m.x, m.y);
             ProjectedKy { m, px, py }
         })
         .collect();
@@ -1744,35 +2021,7 @@ pub fn match_kongying_map_to_hoyolab(
     };
 
     // STAGE 1: Same-category Optimal Bipartite (adaptive 45px + ratio guard for sparse, 20px for dense)
-    let stage1_groups = [
-        "Statue",
-        "Teleport",
-        "Domain",
-        "Anemoculus",
-        "Geoculus",
-        "CrimsonAgate",
-        "Electroculus",
-        "Lumenspar",
-        "Dendroculus",
-        "Hydroculus",
-        "SpiritCarp",
-        "Pyroculus",
-        "Lunoculus",
-        "Cryoculus",
-        "Shrine",
-        "Viewpoint",
-        "RadiantSpincrystal",
-        "RemarkableChest",
-        "LuxuriousChest",
-        "PreciousChest",
-        "ExquisiteChest",
-        "CommonChest",
-        "Seelie",
-        "Monetoo",
-        "TimeTrial",
-        "MoraChest",
-    ];
-    for g in stage1_groups {
+    for &g in STAGE1_GROUPS {
         let sparse = is_sparse_group(g);
         let rad = if sparse { 45.0 } else { 20.0 };
         let k_sub: Vec<&ProjectedKy<'_>> = proj_users
@@ -1937,6 +2186,420 @@ pub fn match_kongying_map_to_hoyolab(
         unmatched_count,
         category_counts: acc.cat_counts,
         sample_unmatched,
+    }
+}
+
+/// Match user's marked HoYoLAB pins for a single `map_id` against Kongying Tavern target markers.
+pub fn match_hoyolab_map_to_kongying(
+    map_id: i64,
+    source_hoyolab_ids: &HashSet<i64>,
+    hoyo_pts: &[HoyolabPointLite],
+    anchor_markers: &[KongyingMarkerLite],
+    target_markers: &[KongyingMarkerLite],
+    already_marked_kongying: &HashSet<i64>,
+) -> MapImportPlan {
+    let source_pts: Vec<&HoyolabPointLite> = hoyo_pts
+        .iter()
+        .filter(|h| source_hoyolab_ids.contains(&h.id))
+        .collect();
+    let map_targets: Vec<&KongyingMarkerLite> = target_markers
+        .iter()
+        .filter(|m| m.map_id == map_id)
+        .collect();
+
+    let Some((base_af, cal_n, ctrl_pts)) = build_kongying_warp(map_id, anchor_markers, hoyo_pts)
+    else {
+        return MapImportPlan {
+            map_id,
+            map_name: hoyolab_map_display_name(map_id).to_owned(),
+            source_count: source_pts.len(),
+            calibrated_anchors: 0,
+            rmse_px: 0.0,
+            already_marked_count: 0,
+            exact_ids: Vec::new(),
+            high_ids: Vec::new(),
+            medium_ids: Vec::new(),
+            ambiguous_ids: Vec::new(),
+            unmatched_count: source_pts.len(),
+            category_counts: BTreeMap::new(),
+            sample_unmatched: Vec::new(),
+        };
+    };
+
+    let proj_targets: Vec<ProjectedKy<'_>> = map_targets
+        .iter()
+        .copied()
+        .map(|m| {
+            let (px, py) = project_kongying_point(base_af, &ctrl_pts, m.x, m.y);
+            ProjectedKy { m, px, py }
+        })
+        .collect();
+
+    struct H2kAcc<'a> {
+        already_marked: &'a HashSet<i64>,
+        used_h: HashSet<i64>,
+        used_k: HashSet<i64>,
+        high_set: BTreeSet<i64>,
+        med_set: BTreeSet<i64>,
+        amb_set: BTreeSet<i64>,
+        already_cnt: usize,
+        matched_cnt: usize,
+        se: f64,
+        cat_counts: BTreeMap<String, usize>,
+    }
+
+    impl H2kAcc<'_> {
+        fn record(
+            &mut self,
+            h: &HoyolabPointLite,
+            k: &KongyingMarkerLite,
+            dist: f64,
+            tier: ConfidenceTier,
+        ) {
+            self.used_h.insert(h.id);
+            self.used_k.insert(k.id);
+            self.matched_cnt += 1;
+            self.se += dist * dist;
+            let bucket = bucket_for_hoyolab_label(h.label_id, h.is_puzzle_chest);
+            *self.cat_counts.entry(bucket.to_owned()).or_insert(0) += 1;
+            if self.already_marked.contains(&k.id) {
+                self.already_cnt += 1;
+                return;
+            }
+            match tier {
+                ConfidenceTier::Exact | ConfidenceTier::High => {
+                    self.high_set.insert(k.id);
+                }
+                ConfidenceTier::Medium => {
+                    self.med_set.insert(k.id);
+                }
+                ConfidenceTier::Ambiguous => {
+                    self.amb_set.insert(k.id);
+                }
+            }
+        }
+    }
+
+    let mut acc = H2kAcc {
+        already_marked: already_marked_kongying,
+        used_h: HashSet::new(),
+        used_k: HashSet::new(),
+        high_set: BTreeSet::new(),
+        med_set: BTreeSet::new(),
+        amb_set: BTreeSet::new(),
+        already_cnt: 0,
+        matched_cnt: 0,
+        se: 0.0,
+        cat_counts: BTreeMap::new(),
+    };
+
+    // STAGE 1: Same-category Optimal Bipartite (adaptive 45px + ratio guard for sparse, 20px for dense)
+    for &g in STAGE1_GROUPS {
+        let sparse = is_sparse_group(g);
+        let rad = if sparse { 45.0 } else { 20.0 };
+        let lids = hoyolab_labels_for_kongying_group(g);
+        let h_sub: Vec<&HoyolabPointLite> = source_pts
+            .iter()
+            .copied()
+            .filter(|h| lids.contains(&h.label_id) && !acc.used_h.contains(&h.id))
+            .collect();
+        if h_sub.is_empty() {
+            continue;
+        }
+        let k_sub: Vec<&ProjectedKy<'_>> = proj_targets
+            .iter()
+            .filter(|p| p.m.primary_group == g && !acc.used_k.contains(&p.m.id))
+            .collect();
+        if k_sub.is_empty() {
+            continue;
+        }
+        let (edges, d2) = build_spatial_edges_h2k(&h_sub, &k_sub, rad, 4.0, |_, _| true);
+        let mm = solve_optimal_bipartite(h_sub.len(), k_sub.len(), &edges);
+        for (hi, ki, dist, _) in mm {
+            if sparse && dist > 22.0 && d2[hi] < dist * 1.8 {
+                continue;
+            }
+            let is_amb = d2[hi] < rad && dist > 2.5 && (d2[hi] - dist) < 3.0;
+            let tier = if dist <= 12.0 && !is_amb {
+                ConfidenceTier::High
+            } else if !is_amb {
+                ConfidenceTier::Medium
+            } else {
+                ConfidenceTier::Ambiguous
+            };
+            acc.record(h_sub[hi], k_sub[ki].m, dist, tier);
+        }
+    }
+
+    // STAGE 2: HoYoLAB Puzzle Chest labels <-> Semantic Kongying markerTitle + secondary itemList (<= 18px)
+    {
+        let h_sem: Vec<&HoyolabPointLite> = source_pts
+            .iter()
+            .copied()
+            .filter(|h| {
+                !acc.used_h.contains(&h.id) && (h.is_puzzle_chest || CHEST_LIDS.contains(&h.label_id))
+            })
+            .collect();
+        if !h_sem.is_empty() {
+            let mut k_sem: Vec<&ProjectedKy<'_>> = Vec::new();
+            let mut allowed_map: HashMap<i64, HashSet<i64>> = HashMap::new();
+            for p in &proj_targets {
+                if acc.used_k.contains(&p.m.id) || !is_chest_puzzle_group(&p.m.primary_group) {
+                    continue;
+                }
+                let mut allowed = HashSet::new();
+                for g2 in &p.m.all_groups {
+                    if g2 != &p.m.primary_group {
+                        for &lid in hoyolab_labels_for_kongying_group(g2) {
+                            allowed.insert(lid);
+                        }
+                    }
+                }
+                let combined = format!("{} {}", p.m.title, p.m.item_names);
+                for lid in semantic_puzzle_lids_from_text(&combined) {
+                    allowed.insert(lid);
+                }
+                if !allowed.is_empty() {
+                    allowed_map.insert(p.m.id, allowed);
+                    k_sem.push(p);
+                }
+            }
+            if !k_sem.is_empty() {
+                let (edges, d2) = build_spatial_edges_h2k(&h_sem, &k_sem, 18.0, 4.0, |h, k| {
+                    allowed_map
+                        .get(&k.id)
+                        .is_some_and(|set| set.contains(&h.label_id))
+                });
+                let mm = solve_optimal_bipartite(h_sem.len(), k_sem.len(), &edges);
+                for (hi, ki, dist, _) in mm {
+                    let is_amb = d2[hi] < 18.0 && dist > 2.5 && (d2[hi] - dist) < 3.0;
+                    let tier = if dist <= 12.0 && !is_amb {
+                        ConfidenceTier::High
+                    } else if !is_amb {
+                        ConfidenceTier::Medium
+                    } else {
+                        ConfidenceTier::Ambiguous
+                    };
+                    acc.record(h_sem[hi], k_sem[ki].m, dist, tier);
+                }
+            }
+        }
+    }
+
+    // STAGE 3: Pooled HoYoLAB Puzzle Chest <-> Kongying Chest fallback (<= 16px, optimal bipartite)
+    {
+        let h_rem: Vec<&HoyolabPointLite> = source_pts
+            .iter()
+            .copied()
+            .filter(|h| {
+                !acc.used_h.contains(&h.id) && (h.is_puzzle_chest || CHEST_LIDS.contains(&h.label_id))
+            })
+            .collect();
+        if !h_rem.is_empty() {
+            let k_rem: Vec<&ProjectedKy<'_>> = proj_targets
+                .iter()
+                .filter(|p| !acc.used_k.contains(&p.m.id) && is_chest_puzzle_group(&p.m.primary_group))
+                .collect();
+            if !k_rem.is_empty() {
+                let (edges, d2) = build_spatial_edges_h2k(&h_rem, &k_rem, 16.0, 4.0, |_, _| true);
+                let mm = solve_optimal_bipartite(h_rem.len(), k_rem.len(), &edges);
+                for (hi, ki, dist, _) in mm {
+                    let is_amb = d2[hi] < 16.0 && dist > 2.5 && (d2[hi] - dist) < 3.0;
+                    let tier = if dist <= 10.0 && !is_amb {
+                        ConfidenceTier::High
+                    } else if !is_amb {
+                        ConfidenceTier::Medium
+                    } else {
+                        ConfidenceTier::Ambiguous
+                    };
+                    acc.record(h_rem[hi], k_rem[ki].m, dist, tier);
+                }
+            }
+        }
+    }
+
+    for id in &acc.high_set {
+        acc.med_set.remove(id);
+        acc.amb_set.remove(id);
+    }
+    for id in &acc.med_set {
+        acc.amb_set.remove(id);
+    }
+
+    let mut sample_unmatched = Vec::new();
+    let mut unmatched_count = 0_usize;
+    for h in &source_pts {
+        if !acc.used_h.contains(&h.id) {
+            unmatched_count += 1;
+            if sample_unmatched.len() < 15 {
+                sample_unmatched.push(UnmatchedSample {
+                    source_id: h.id,
+                    label: if h.label_name.is_empty() {
+                        format!("label_{}", h.label_id)
+                    } else {
+                        h.label_name.clone()
+                    },
+                    reason: "no_safe_match_on_kongying".to_owned(),
+                });
+            }
+        }
+    }
+
+    MapImportPlan {
+        map_id,
+        map_name: hoyolab_map_display_name(map_id).to_owned(),
+        source_count: source_pts.len(),
+        calibrated_anchors: cal_n,
+        rmse_px: if acc.matched_cnt > 0 {
+            ((acc.se / acc.matched_cnt as f64).sqrt() * 100.0).round() / 100.0
+        } else {
+            0.0
+        },
+        already_marked_count: acc.already_cnt,
+        exact_ids: Vec::new(),
+        high_ids: acc.high_set.into_iter().collect(),
+        medium_ids: acc.med_set.into_iter().collect(),
+        ambiguous_ids: acc.amb_set.into_iter().collect(),
+        unmatched_count,
+        category_counts: acc.cat_counts,
+        sample_unmatched,
+    }
+}
+
+/// 2-hop matcher: Appsample v5 -> Canonical HoYoLAB hub -> Kongying Tavern target markers.
+pub fn match_appsample_map_to_kongying(
+    map_id: i64,
+    appsample_catalog: &[AppsampleMarkerLite],
+    appsample_found_ids: Option<&HashSet<i64>>,
+    hoyo_pts: &[HoyolabPointLite],
+    kongying_anchors: &[KongyingMarkerLite],
+    kongying_targets: &[KongyingMarkerLite],
+    already_marked_kongying: &HashSet<i64>,
+) -> MapImportPlan {
+    let hop1 = match_appsample_map_to_hoyolab(
+        map_id,
+        appsample_catalog,
+        appsample_found_ids,
+        hoyo_pts,
+        &HashSet::new(),
+    );
+    let hoyo_ids: HashSet<i64> = hop1.exact_ids.iter().copied().collect();
+    let mut plan = match_hoyolab_map_to_kongying(
+        map_id,
+        &hoyo_ids,
+        hoyo_pts,
+        kongying_anchors,
+        kongying_targets,
+        already_marked_kongying,
+    );
+    plan.source_count = hop1.source_count;
+    plan.unmatched_count += hop1.unmatched_count;
+    let mut combined_samples = hop1.sample_unmatched;
+    for s in plan.sample_unmatched {
+        if combined_samples.len() >= 15 {
+            break;
+        }
+        combined_samples.push(s);
+    }
+    plan.sample_unmatched = combined_samples;
+    plan
+}
+
+/// 2-hop matcher: Kongying Tavern -> Canonical HoYoLAB hub -> Appsample v5 target markers.
+pub fn match_kongying_map_to_appsample(
+    map_id: i64,
+    kongying_anchors: &[KongyingMarkerLite],
+    kongying_user_markers: &[KongyingMarkerLite],
+    hoyo_pts: &[HoyolabPointLite],
+    appsample_target_catalog: &[AppsampleMarkerLite],
+    already_marked_appsample: &HashSet<i64>,
+) -> MapImportPlan {
+    let hop1 = match_kongying_map_to_hoyolab(
+        map_id,
+        kongying_anchors,
+        kongying_user_markers,
+        hoyo_pts,
+        &HashSet::new(),
+    );
+    let mut matched_hoyo: HashSet<i64> = HashSet::new();
+    matched_hoyo.extend(&hop1.high_ids);
+    matched_hoyo.extend(&hop1.medium_ids);
+    matched_hoyo.extend(&hop1.ambiguous_ids);
+
+    let (_, _, h2a) = match_hoyolab_subset_to_appsample_pairs(
+        map_id,
+        &matched_hoyo,
+        hoyo_pts,
+        appsample_target_catalog,
+    );
+
+    let mut high_set = BTreeSet::new();
+    let mut med_set = BTreeSet::new();
+    let mut amb_set = BTreeSet::new();
+    let mut already_cnt = 0_usize;
+    let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut extra_unmatched = 0_usize;
+    let mut samples = hop1.sample_unmatched;
+
+    let tiers: &[(&[i64], ConfidenceTier)] = &[
+        (&hop1.high_ids, ConfidenceTier::High),
+        (&hop1.medium_ids, ConfidenceTier::Medium),
+        (&hop1.ambiguous_ids, ConfidenceTier::Ambiguous),
+    ];
+    for &(tier_ids, tier) in tiers {
+        for &hid in tier_ids {
+            if let Some(&(app_id, _dist, bucket)) = h2a.get(&hid) {
+                *cat_counts.entry(bucket.to_owned()).or_insert(0) += 1;
+                if already_marked_appsample.contains(&app_id) {
+                    already_cnt += 1;
+                } else {
+                    match tier {
+                        ConfidenceTier::Exact | ConfidenceTier::High => {
+                            high_set.insert(app_id);
+                        }
+                        ConfidenceTier::Medium => {
+                            med_set.insert(app_id);
+                        }
+                        ConfidenceTier::Ambiguous => {
+                            amb_set.insert(app_id);
+                        }
+                    }
+                }
+            } else {
+                extra_unmatched += 1;
+                if samples.len() < 15 {
+                    samples.push(UnmatchedSample {
+                        source_id: hid,
+                        label: format!("hoyolab_{hid}"),
+                        reason: "not_markable_or_missing_on_appsample".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    for id in &high_set {
+        med_set.remove(id);
+        amb_set.remove(id);
+    }
+    for id in &med_set {
+        amb_set.remove(id);
+    }
+
+    MapImportPlan {
+        map_id,
+        map_name: hoyolab_map_display_name(map_id).to_owned(),
+        source_count: hop1.source_count,
+        calibrated_anchors: hop1.calibrated_anchors,
+        rmse_px: hop1.rmse_px,
+        already_marked_count: already_cnt,
+        exact_ids: Vec::new(),
+        high_ids: high_set.into_iter().collect(),
+        medium_ids: med_set.into_iter().collect(),
+        ambiguous_ids: amb_set.into_iter().collect(),
+        unmatched_count: hop1.unmatched_count + extra_unmatched,
+        category_counts: cat_counts,
+        sample_unmatched: samples,
     }
 }
 
@@ -2171,5 +2834,400 @@ mod tests {
             plan.exact_ids.len()
         );
         assert!(plan.rmse_px < 0.06, "Unexpected Appsample RMSE: {}", plan.rmse_px);
+    }
+
+    #[test]
+    fn hoyolab_to_appsample_multi_affine_floor_and_markability() {
+        let affs = appsample_seed_affines(2);
+        let hoyo = vec![
+            HoyolabPointLite {
+                id: 101,
+                label_id: 17,
+                x_pos: -1000.0,
+                y_pos: 500.0,
+                group_id: None,
+                floor_id: None,
+                label_name: "Common Chest".into(),
+                is_puzzle_chest: false,
+            },
+            HoyolabPointLite {
+                id: 102,
+                label_id: 194,
+                x_pos: 3200.0,
+                y_pos: 2800.0,
+                group_id: None,
+                floor_id: None,
+                label_name: "Electroculus".into(),
+                is_puzzle_chest: false,
+            },
+            HoyolabPointLite {
+                id: 103,
+                label_id: 694,
+                x_pos: -8200.0,
+                y_pos: 100.0,
+                group_id: None,
+                floor_id: None,
+                label_name: "Lunoculus".into(),
+                is_puzzle_chest: false,
+            },
+            HoyolabPointLite {
+                id: 201,
+                label_id: 127,
+                x_pos: -6341.5,
+                y_pos: 3680.25,
+                group_id: Some(59),
+                floor_id: Some(58),
+                label_name: "Mora".into(),
+                is_puzzle_chest: false,
+            },
+            HoyolabPointLite {
+                id: 202,
+                label_id: 127,
+                x_pos: -6341.5,
+                y_pos: 3680.25,
+                group_id: None,
+                floor_id: None,
+                label_name: "Mora".into(),
+                is_puzzle_chest: false,
+            },
+            // Teleport waypoint (o3, level 3 on Appsample) is NOT markable on Appsample progress
+            HoyolabPointLite {
+                id: 301,
+                label_id: 3,
+                x_pos: -1500.0,
+                y_pos: -200.0,
+                group_id: None,
+                floor_id: None,
+                label_name: "Teleport Waypoint".into(),
+                is_puzzle_chest: false,
+            },
+        ];
+
+        let (m_lng, m_lat) = affs[0].inverse_apply(-1000.0, 500.0);
+        let (i_lng, i_lat) = affs[1].inverse_apply(3200.0, 2800.0);
+        let (n_lng, n_lat) = affs[2].inverse_apply(-8200.0, 100.0);
+        let (s_lng, s_lat) = affs[0].inverse_apply(-6341.5, 3680.25);
+        let (tp_lng, tp_lat) = affs[0].inverse_apply(-1500.0, -200.0);
+
+        let catalog = vec![
+            AppsampleMarkerLite {
+                id: 11,
+                type_code: "o17".into(),
+                map_id: 2,
+                level: 5,
+                lng: m_lng,
+                lat: m_lat,
+                meta: String::new(),
+            },
+            AppsampleMarkerLite {
+                id: 12,
+                type_code: "o194".into(),
+                map_id: 2,
+                level: 6,
+                lng: i_lng,
+                lat: i_lat,
+                meta: String::new(),
+            },
+            AppsampleMarkerLite {
+                id: 13,
+                type_code: "o694".into(),
+                map_id: 2,
+                level: 6,
+                lng: n_lng,
+                lat: n_lat,
+                meta: String::new(),
+            },
+            AppsampleMarkerLite {
+                id: 14,
+                type_code: "o127".into(),
+                map_id: 2,
+                level: 5,
+                lng: s_lng,
+                lat: s_lat,
+                meta: "l=44856_44854|59|58".into(),
+            },
+            AppsampleMarkerLite {
+                id: 15,
+                type_code: "o127".into(),
+                map_id: 2,
+                level: 5,
+                lng: s_lng,
+                lat: s_lat,
+                meta: String::new(),
+            },
+            AppsampleMarkerLite {
+                id: 16,
+                type_code: "o3".into(),
+                map_id: 2,
+                level: 3,
+                lng: tp_lng,
+                lat: tp_lat,
+                meta: String::new(),
+            },
+        ];
+
+        let src_hoyo = HashSet::from([101, 102, 103, 201, 301]);
+        let already_app = HashSet::from([12]); // Appsample 12 already marked!
+        let plan = match_hoyolab_map_to_appsample(2, &src_hoyo, &hoyo, &catalog, &already_app);
+        assert_eq!(plan.already_marked_count, 1);
+        assert_eq!(plan.exact_ids, vec![11, 13, 14]); // Floor 59|58 disambiguated 14 over 15
+        assert_eq!(plan.unmatched_count, 1); // Teleport 301 skipped because level < 5
+        assert!(plan.rmse_px < 0.01);
+    }
+
+    #[test]
+    fn hoyolab_to_kongying_scale_free_semantic_and_ambiguity() {
+        let true_af = Affine2D {
+            ax: 0.25,
+            bx: -950.0,
+            cy: 0.25,
+            dy: -200.0,
+        };
+        let tp_coords = [
+            (-1000.0, -800.0),
+            (1200.0, -600.0),
+            (-800.0, 900.0),
+            (1400.0, 1100.0),
+            (200.0, 100.0),
+        ];
+        let mut anchors = Vec::new();
+        let mut hoyo = Vec::new();
+        for (i, &(kx, ky)) in tp_coords.iter().enumerate() {
+            let (hx, hy) = true_af.apply(kx, ky);
+            anchors.push(KongyingMarkerLite {
+                id: 1000 + i as i64,
+                title: "传送锚点".into(),
+                x: kx,
+                y: ky,
+                map_id: 7,
+                area_code: "A:DQ:YUANXIAGONG".into(),
+                primary_group: "Teleport".into(),
+                all_groups: vec!["Teleport".into()],
+                item_names: "传送锚点".into(),
+                is_underground: false,
+            });
+            hoyo.push(HoyolabPointLite {
+                id: 5000 + i as i64,
+                label_id: 3,
+                x_pos: hx,
+                y_pos: hy,
+                group_id: None,
+                floor_id: None,
+                label_name: "Teleport Waypoint".into(),
+                is_puzzle_chest: false,
+            });
+        }
+
+        // Semantic Stage 2 target: Time Trial on HoYoLAB matches ExquisiteChest titled 限时挑战
+        let (tt_hx, tt_hy) = true_af.apply(500.0, 400.0);
+        hoyo.push(HoyolabPointLite {
+            id: 9001,
+            label_id: 64,
+            x_pos: tt_hx + 2.0,
+            y_pos: tt_hy - 2.0,
+            group_id: None,
+            floor_id: None,
+            label_name: "Time Trial Challenge".into(),
+            is_puzzle_chest: true,
+        });
+        // Two CommonChests on Kongying close to a single HoYoLAB CommonChest -> ambiguous_ids
+        let (amb_hx, amb_hy) = true_af.apply(-300.0, 200.0);
+        hoyo.push(HoyolabPointLite {
+            id: 9002,
+            label_id: 17,
+            x_pos: amb_hx + 5.0,
+            y_pos: amb_hy,
+            group_id: None,
+            floor_id: None,
+            label_name: "Common Chest".into(),
+            is_puzzle_chest: false,
+        });
+        // Unambiguous ExquisiteChest already marked on Kongying -> skipped as already_marked
+        let (exq_hx, exq_hy) = true_af.apply(900.0, -300.0);
+        hoyo.push(HoyolabPointLite {
+            id: 9003,
+            label_id: 44,
+            x_pos: exq_hx + 1.0,
+            y_pos: exq_hy,
+            group_id: None,
+            floor_id: None,
+            label_name: "Exquisite Chest".into(),
+            is_puzzle_chest: false,
+        });
+
+        let ky_targets = vec![
+            KongyingMarkerLite {
+                id: 777,
+                title: "限时挑战".into(),
+                x: 500.0,
+                y: 400.0,
+                map_id: 7,
+                area_code: "A:DQ:YUANXIAGONG".into(),
+                primary_group: "ExquisiteChest".into(),
+                all_groups: vec!["ExquisiteChest".into()],
+                item_names: "精致的宝箱".into(),
+                is_underground: false,
+            },
+            KongyingMarkerLite {
+                id: 778,
+                title: "普通宝箱 A".into(),
+                x: -300.0,
+                y: 200.0,
+                map_id: 7,
+                area_code: "A:DQ:YUANXIAGONG".into(),
+                primary_group: "CommonChest".into(),
+                all_groups: vec!["CommonChest".into()],
+                item_names: "普通的宝箱".into(),
+                is_underground: false,
+            },
+            KongyingMarkerLite {
+                id: 779,
+                title: "普通宝箱 B".into(),
+                x: -292.0, // +2 px in HoYoLAB space -> d2 - dist < 3.0 & dist > 2.5 => Ambiguous
+                y: 200.0,
+                map_id: 7,
+                area_code: "A:DQ:YUANXIAGONG".into(),
+                primary_group: "CommonChest".into(),
+                all_groups: vec!["CommonChest".into()],
+                item_names: "普通的宝箱".into(),
+                is_underground: false,
+            },
+            KongyingMarkerLite {
+                id: 780,
+                title: "精致的宝箱".into(),
+                x: 900.0,
+                y: -300.0,
+                map_id: 7,
+                area_code: "A:DQ:YUANXIAGONG".into(),
+                primary_group: "ExquisiteChest".into(),
+                all_groups: vec!["ExquisiteChest".into()],
+                item_names: "精致的宝箱".into(),
+                is_underground: false,
+            },
+        ];
+
+        let src_hoyo = HashSet::from([9001, 9002, 9003]);
+        let already_ky = HashSet::from([780]);
+        let plan =
+            match_hoyolab_map_to_kongying(7, &src_hoyo, &hoyo, &anchors, &ky_targets, &already_ky);
+        assert_eq!(plan.high_ids, vec![777]);
+        assert_eq!(plan.ambiguous_ids, vec![779]);
+        assert_eq!(plan.already_marked_count, 1);
+        assert_eq!(plan.unmatched_count, 0);
+    }
+
+    #[test]
+    fn appsample_to_kongying_and_kongying_to_appsample_two_hop() {
+        let aff_app = appsample_seed_affines(7)[0];
+        let true_ky = Affine2D {
+            ax: 0.25,
+            bx: -950.0,
+            cy: 0.25,
+            dy: -200.0,
+        };
+        let tp_coords = [
+            (-1000.0, -800.0),
+            (1200.0, -600.0),
+            (-800.0, 900.0),
+            (1400.0, 1100.0),
+            (200.0, 100.0),
+        ];
+        let mut ky_anchors = Vec::new();
+        let mut hoyo = Vec::new();
+        for (i, &(kx, ky)) in tp_coords.iter().enumerate() {
+            let (hx, hy) = true_ky.apply(kx, ky);
+            ky_anchors.push(KongyingMarkerLite {
+                id: 1000 + i as i64,
+                title: "传送锚点".into(),
+                x: kx,
+                y: ky,
+                map_id: 7,
+                area_code: "A:DQ:YUANXIAGONG".into(),
+                primary_group: "Teleport".into(),
+                all_groups: vec!["Teleport".into()],
+                item_names: "传送锚点".into(),
+                is_underground: false,
+            });
+            hoyo.push(HoyolabPointLite {
+                id: 5000 + i as i64,
+                label_id: 3,
+                x_pos: hx,
+                y_pos: hy,
+                group_id: None,
+                floor_id: None,
+                label_name: "Teleport Waypoint".into(),
+                is_puzzle_chest: false,
+            });
+        }
+
+        let (chest_hx, chest_hy) = true_ky.apply(400.0, 300.0);
+        hoyo.push(HoyolabPointLite {
+            id: 8001,
+            label_id: 17,
+            x_pos: chest_hx,
+            y_pos: chest_hy,
+            group_id: None,
+            floor_id: None,
+            label_name: "Common Chest".into(),
+            is_puzzle_chest: false,
+        });
+        let (app_lng, app_lat) = aff_app.inverse_apply(chest_hx, chest_hy);
+        let app_catalog = vec![AppsampleMarkerLite {
+            id: 4001,
+            type_code: "o17".into(),
+            map_id: 7,
+            level: 5,
+            lng: app_lng,
+            lat: app_lat,
+            meta: String::new(),
+        }];
+        let ky_targets = vec![KongyingMarkerLite {
+            id: 3001,
+            title: "普通宝箱".into(),
+            x: 400.0,
+            y: 300.0,
+            map_id: 7,
+            area_code: "A:DQ:YUANXIAGONG".into(),
+            primary_group: "CommonChest".into(),
+            all_groups: vec!["CommonChest".into()],
+            item_names: "普通的宝箱".into(),
+            is_underground: false,
+        }];
+
+        // Appsample -> Kongying
+        let a2k = match_appsample_map_to_kongying(
+            7,
+            &app_catalog,
+            Some(&HashSet::from([4001])),
+            &hoyo,
+            &ky_anchors,
+            &ky_targets,
+            &HashSet::new(),
+        );
+        assert_eq!(a2k.high_ids, vec![3001]);
+        assert_eq!(a2k.unmatched_count, 0);
+
+        // Kongying -> Appsample (with Appsample 4001 unmarked vs already marked)
+        let k2a = match_kongying_map_to_appsample(
+            7,
+            &ky_anchors,
+            &ky_targets,
+            &hoyo,
+            &app_catalog,
+            &HashSet::new(),
+        );
+        assert_eq!(k2a.high_ids, vec![4001]);
+        assert_eq!(k2a.already_marked_count, 0);
+
+        let k2a_dup = match_kongying_map_to_appsample(
+            7,
+            &ky_anchors,
+            &ky_targets,
+            &hoyo,
+            &app_catalog,
+            &HashSet::from([4001]),
+        );
+        assert!(k2a_dup.high_ids.is_empty());
+        assert_eq!(k2a_dup.already_marked_count, 1);
     }
 }

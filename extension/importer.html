@@ -41,7 +41,7 @@
         <div class="status-item">
           <span id="dot-hoyolab" class="dot is-warn"></span>
           <div>
-            <div class="status-label" data-i18n="importer.status.hoyolab_label">Tab HoYoLAB Interactive Map</div>
+            <div id="label-target" class="status-label" data-i18n="importer.status.hoyolab_label">Tab HoYoLAB Interactive Map</div>
             <div id="text-hoyolab" class="status-val" data-i18n="importer.status.checking">Đang kiểm tra...</div>
           </div>
         </div>
@@ -58,22 +58,47 @@
 
     <!-- Main 2-Column Workspace -->
     <main class="imp-grid">
-      <!-- Left: Source Selector -->
+      <!-- Left: Source -> Target Selector -->
       <section class="card source-card">
         <div class="section-head">
           <span class="step-badge">1</span>
-          <h2 data-i18n="importer.step1.title">Chọn nguồn dữ liệu của bạn</h2>
+          <h2 data-i18n="importer.step1.title">Chọn hướng đồng bộ &amp; nguồn dữ liệu</h2>
         </div>
 
-        <div class="source-tabs" role="tablist">
-          <button id="src-tab-appsample" type="button" class="src-tab is-active" role="tab" aria-selected="true" data-source="appsample">
-            <span class="src-tab-name">Appsample</span>
-            <span class="src-tab-pill is-emerald">100% Collectibles</span>
-          </button>
-          <button id="src-tab-kongying" type="button" class="src-tab" role="tab" aria-selected="false" data-source="kongying">
-            <span class="src-tab-name">Kongying Tavern</span>
-            <span class="src-tab-pill is-sky">99.8% Oculi · 96% Chests</span>
-          </button>
+        <div class="direction-box">
+          <div class="dir-row">
+            <span class="dir-label" data-i18n="importer.direction.from">Từ (Nguồn)</span>
+            <div class="dir-pills" role="group">
+              <button id="src-tab-hoyolab" type="button" class="dir-pill" data-src="hoyolab" data-i18n="importer.provider.hoyolab">HoYoLAB</button>
+              <button id="src-tab-appsample" type="button" class="dir-pill is-active" data-src="appsample" data-i18n="importer.provider.appsample">Appsample</button>
+              <button id="src-tab-kongying" type="button" class="dir-pill" data-src="kongying" data-i18n="importer.provider.kongying">Kongying Tavern</button>
+            </div>
+          </div>
+
+          <div class="dir-swap-wrap">
+            <button id="btn-swap-direction" type="button" class="btn-swap" data-i18n-title="importer.direction.swap_title" aria-label="Swap">⇄</button>
+          </div>
+
+          <div class="dir-row">
+            <span class="dir-label" data-i18n="importer.direction.to">Sang (Đích)</span>
+            <div class="dir-pills" role="group">
+              <button id="tgt-tab-hoyolab" type="button" class="dir-pill is-active" data-tgt="hoyolab" data-i18n="importer.provider.hoyolab">HoYoLAB</button>
+              <button id="tgt-tab-appsample" type="button" class="dir-pill" data-tgt="appsample" data-i18n="importer.provider.appsample">Appsample</button>
+              <button id="tgt-tab-kongying" type="button" class="dir-pill" data-tgt="kongying" data-i18n="importer.provider.kongying">Kongying Tavern</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- HoYoLAB Source Panel -->
+        <div id="panel-hoyolab" class="source-panel" hidden>
+          <p class="panel-desc" data-i18n="importer.hoyolab.desc">
+            Mở tab HoYoLAB Interactive Map đã đăng nhập, rồi bấm nút bên dưới để đọc toàn bộ ghim đã đánh dấu trên cả 7 bản đồ cố định.
+          </p>
+          <div class="action-row">
+            <button id="btn-read-hoyolab" type="button" class="btn btn-primary btn-full">
+              <span class="btn-label" data-i18n="importer.hoyolab.read_tab_btn">Đọc tiến độ từ tab HoYoLAB đang mở</span>
+            </button>
+          </div>
         </div>
 
         <!-- Appsample Panel -->
@@ -119,7 +144,7 @@
       <section class="card preview-card">
         <div class="section-head">
           <span class="step-badge">2</span>
-          <h2 data-i18n="importer.step2.title">Xem trước &amp; Đồng bộ sang HoYoLAB</h2>
+          <h2 id="step2-title" data-i18n="importer.step2.title">Xem trước &amp; Đồng bộ</h2>
         </div>
 
         <div id="preview-empty" class="empty-state">
@@ -201,13 +226,16 @@
           <!-- Sync Controls & Progress -->
           <div class="sync-controls">
             <button id="btn-start-sync" type="button" class="btn btn-primary">
-              <span class="btn-label" data-i18n="importer.sync.start_btn">Đồng bộ sang HoYoLAB</span>
+              <span class="btn-label" data-i18n="importer.sync.start_btn">Đồng bộ sang đích</span>
+            </button>
+            <button id="btn-download-kongying" type="button" class="btn btn-secondary" hidden>
+              <span class="btn-label" data-i18n="importer.sync.download_ky_btn">Tải file Data_KYJG (.json)</span>
             </button>
             <button id="btn-cancel-sync" type="button" class="btn btn-danger" hidden>
               <span class="btn-label" data-i18n="importer.sync.cancel_btn">Dừng lại</span>
             </button>
             <button id="btn-reload-map" type="button" class="btn btn-secondary" hidden>
-              <span class="btn-label" data-i18n="importer.sync.reload_map_btn">Tải lại tab HoYoLAB</span>
+              <span class="btn-label" data-i18n="importer.sync.reload_map_btn">Tải lại tab đích</span>
             </button>
           </div>
 
