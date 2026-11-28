@@ -802,6 +802,8 @@
       const titleEl = infoWin.querySelector('p.font-semibold, h3, h4');
       const title = (titleEl && titleEl.textContent && titleEl.textContent.trim()) ||
         String(m.title || appsampleCategoryLabel(ctx, m.type) || `Pin ${rawId}`);
+      const ugFloor = (m.layer && typeof m.layer === 'object' && Number(m.layer.floorId) > 0)
+        ? Number(m.layer.floorId) : 0;
       return {
         container: infoWin,
         anchorEl: infoWin.querySelector('footer') || infoWin,
@@ -813,7 +815,9 @@
           name: title,
           category: appsampleCategoryLabel(ctx, m.type),
           label_id: lid,
-          is_underground: Boolean(m.sid && Number(m.sid) > 0)
+          is_underground: ugFloor > 0,
+          floor_id: ugFloor > 0 ? String(ugFloor) : null,
+          floor_name: ugFloor > 0 ? 'B1' : ''
         }
       };
     },
@@ -856,6 +860,7 @@
   let lastNearbyPos = null;
   let lastLanPinsFp = '';
   let lastLanPinsTs = 0;
+  let lastLanPinsPos = null;
   let lockedTarget = null;
   let compactUiEnabled = false;
   let navMarkChain = Promise.resolve();
@@ -1490,14 +1495,46 @@
       }
     }).catch(() => {});
 
-    pushLanPinsSnapshot(mapId, allVisible, force || filterChanged, userInitiated);
+    pushLanPinsSnapshot(mapId, allVisible, force || filterChanged, userInitiated, refLat, refLng, sig);
     return true;
   }
 
-  function pushLanPinsSnapshot(mapId, visiblePins, force, userInitiated) {
+  function selectLanPinsForSnapshot(visiblePins, refLat, refLng, maxPins = 2000) {
+    if (!Array.isArray(visiblePins) || visiblePins.length <= maxPins) {
+      return visiblePins || [];
+    }
+    const unmarked = [];
+    const marked = [];
+    for (const p of visiblePins) {
+      const d2 = (Number.isFinite(p.lat) && Number.isFinite(p.lng))
+        ? (p.lat - refLat) ** 2 + (p.lng - refLng) ** 2
+        : Infinity;
+      if (p.marked) marked.push({ pin: p, d2 });
+      else unmarked.push({ pin: p, d2 });
+    }
+    unmarked.sort((a, b) => a.d2 - b.d2);
+    marked.sort((a, b) => a.d2 - b.d2);
+    // Reserve up to 400 slots for nearby marked pins (LAN Undo) without starving unmarked pins.
+    const markedReserve = Math.min(marked.length, 400);
+    const unmarkedTake = Math.min(unmarked.length, maxPins - markedReserve);
+    const markedTake = Math.min(marked.length, maxPins - unmarkedTake);
+    return unmarked.slice(0, unmarkedTake).concat(marked.slice(0, markedTake)).map((x) => x.pin);
+  }
+
+  function pushLanPinsSnapshot(mapId, visiblePins, force, userInitiated, refLat = null, refLng = null, filterSig = '') {
+    const MAX_LAN_PINS = 2000;
     const now = Date.now();
-    if (!force && now - lastLanPinsTs < 2500) return;
-    const limited = visiblePins.slice(0, 2000);
+    const hasRef = Number.isFinite(refLat) && Number.isFinite(refLng);
+    const movedFar = visiblePins.length > MAX_LAN_PINS && hasRef && (
+      !lastLanPinsPos ||
+      lastLanPinsPos.mapId !== mapId ||
+      Math.hypot(refLat - lastLanPinsPos.lat, refLng - lastLanPinsPos.lng) > 200
+    );
+    if (!force && !movedFar && now - lastLanPinsTs < 2500) return;
+
+    const limited = hasRef
+      ? selectLanPinsForSnapshot(visiblePins, refLat, refLng, MAX_LAN_PINS)
+      : visiblePins.slice(0, MAX_LAN_PINS);
     const names = [];
     const nameIdx = new Map();
     const catMap = new Map();
@@ -1518,21 +1555,36 @@
         catMap.set(lid, { id: lid, name: p.category || nm, count: 0 });
       }
       catMap.get(lid).count += 1;
+      const floorId = (p.floor_id !== null && p.floor_id !== undefined && String(p.floor_id).trim() !== '' && String(p.floor_id).trim() !== '0')
+        ? String(p.floor_id).trim()
+        : null;
+      const isUg = p.is_underground ? 1 : 0;
+      const iconSign = Number.isFinite(p.icon_sign) ? Number(p.icon_sign) : (isUg ? 1 : 0);
+      const zLevel = Number.isFinite(p.z_level) ? Number(p.z_level) : 0;
       packed.push([
         p.id,
         Number(p.lat.toFixed(2)),
         Number(p.lng.toFixed(2)),
         lid,
-        ni,
+        floorId,
         p.marked ? 1 : 0,
-        p.is_underground ? 1 : 0,
-        p.floor_id || ''
+        ni,
+        isUg,
+        iconSign,
+        zLevel
       ]);
     }
-    const fp = `${activeAdapter.id}:${mapId}:${packed.length}:${markedCount}`;
-    if (!force && fp === lastLanPinsFp) return;
+    const firstId = packed.length > 0 ? packed[0][0] : '';
+    const lastId = packed.length > 0 ? packed[packed.length - 1][0] : '';
+    const fp = `${activeAdapter.id}:${mapId}:${filterSig}:${packed.length}:${markedCount}:${firstId}:${lastId}`;
+    if (!force && fp === lastLanPinsFp) {
+      lastLanPinsTs = now;
+      if (hasRef) lastLanPinsPos = { mapId, lat: refLat, lng: refLng };
+      return;
+    }
     lastLanPinsFp = fp;
     lastLanPinsTs = now;
+    if (hasRef) lastLanPinsPos = { mapId, lat: refLat, lng: refLng };
 
     extRequest('/lan_pins', {
       method: 'POST',
@@ -1544,7 +1596,7 @@
         user_initiated: Boolean(userInitiated),
         map_id: mapId,
         names,
-        categories: Array.from(catMap.values()).sort((a, b) => b.count - a.count),
+        categories: Array.from(catMap.values()).sort((a, b) => b.count - a.count || a.id - b.id),
         pins: packed
       }
     }).catch(() => {});

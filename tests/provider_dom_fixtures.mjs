@@ -1038,6 +1038,178 @@ async function main() {
       JSON.stringify(asCommunityRes)
     );
 
+    // /lan_pins canonical 10-element schema + >2000 distance/unmarked prioritization (shiinro bug fix)
+    const asLanSchemaAndCapRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+      const CT = window.GHCoordTransform;
+      const tf = CT.getTransform('appsample', 2);
+
+      // Part 1: verify canonical 10-element tuple columns on existing /lan_pins snapshot
+      const lanReqs0 = window.__ghRequests.filter((r) => r.path === '/lan_pins');
+      const last0 = lanReqs0[lanReqs0.length - 1] && lanReqs0[lanReqs0.length - 1].body;
+      const row301 = last0 && Array.isArray(last0.pins) ? last0.pins.find((r) => r[0] === 'appsample:301') : null;
+      const row20413 = last0 && Array.isArray(last0.pins) ? last0.pins.find((r) => r[0] === 'appsample:20413') : null;
+      const schemaOk = Boolean(
+        last0 &&
+        row301 && row301.length === 10 &&
+        row301[3] === 5 && row301[4] === null && row301[5] === 0 &&
+        last0.names[row301[6]] === 'Anemoculus' &&
+        row301[7] === 0 && row301[8] === 0 && row301[9] === 0 &&
+        row20413 && row20413.length === 10 &&
+        row20413[3] === 111 && row20413[4] === '10' && row20413[5] === 0 &&
+        last0.names[row20413[6]] === 'Book' &&
+        row20413[7] === 1 && row20413[8] === 1 && row20413[9] === 0
+      );
+
+      // Part 2: reproduce shiinro's AppSample >2000 marker truncation (2200 Mondstadt o17 + 1900 marked Snezhnaya + 5 tail uncollected Snezhnaya)
+      const origState = h.store.getState();
+      const origMarkers = origState.markers;
+      const origTypes = [...origState.types];
+      const origFound = new Set(origState.found);
+      const origAllMarkers = h.catalog.allMarkers;
+      const origMsgMarkers = Object.assign({}, (h.appCtx && h.appCtx.data && h.appCtx.data.messages && h.appCtx.data.messages.markers) || {});
+
+      let capOk = false;
+      let jumpOk = false;
+      let diag = {};
+      try {
+        const mondFwd = CT.forward(tf, 1500, -2000);
+        const snezFwd = CT.forward(tf, -4977, -7600);
+        const bigMarkers = [];
+        for (let i = 0; i < 2200; i++) {
+          bigMarkers.push({
+            id: String(800000 + i),
+            type: 'o17',
+            mapId: 2,
+            level: 5,
+            position: { x: mondFwd[0] + (i % 50) * 0.0001, y: mondFwd[1] + Math.floor(i / 50) * 0.0001 }
+          });
+        }
+        const bigFound = new Set();
+        for (let i = 0; i < 1900; i++) {
+          const mid = String(850000 + i);
+          bigFound.add(mid);
+          bigMarkers.push({
+            id: mid,
+            type: 'o17',
+            mapId: 2,
+            level: 5,
+            position: { x: snezFwd[0] + (i % 40) * 0.00002, y: snezFwd[1] + Math.floor(i / 40) * 0.00002 }
+          });
+        }
+        const tailTargets = [
+          { id: '990001', type: 'o44', title: 'Exquisite Chest', layer: null },
+          { id: '990002', type: 'o45', title: 'Precious Chest', layer: null },
+          { id: '990003', type: 'o269', title: 'Remarkable Chest', layer: { groupId: 235, floorId: 349 } },
+          { id: '990004', type: 'o77', title: 'Mini Puzzle', layer: { groupId: 235, floorId: 349 } },
+          { id: '990005', type: 'o836', title: 'Prime Ice Construct', layer: { groupId: 236, floorId: 351 } }
+        ];
+        for (let i = 0; i < tailTargets.length; i++) {
+          const t = tailTargets[i];
+          bigMarkers.push({
+            id: t.id,
+            type: t.type,
+            mapId: 2,
+            level: 5,
+            title: t.title,
+            position: { x: snezFwd[0] + (i + 1) * 0.0002, y: snezFwd[1] - (i + 1) * 0.0002 },
+            ...(t.layer ? { layer: t.layer } : {})
+          });
+        }
+
+        h.catalog.allMarkers = bigMarkers;
+        h.store.setState({ markers: bigMarkers, types: ['o17', 'o44', 'o45', 'o269', 'o77', 'o836'], found: bigFound });
+        await new Promise((r) => setTimeout(r, 360));
+
+        const reqBeforeSnez = window.__ghRequests.filter((r) => r.path === '/lan_pins').length;
+        window.__ghSendServerEvent({
+          type: 'LIVE_POSITION',
+          map_id: 2,
+          lat: -7600,
+          lng: -4977,
+          heading: 90,
+          camera_heading: 90
+        });
+        await new Promise((r) => setTimeout(r, 120));
+
+        const lanAfterSnez = window.__ghRequests.filter((r) => r.path === '/lan_pins');
+        const snezReq = lanAfterSnez.length > reqBeforeSnez ? lanAfterSnez[lanAfterSnez.length - 1].body : null;
+        const snezMap = new Map((snezReq && Array.isArray(snezReq.pins) ? snezReq.pins : []).map((r) => [r[0], r]));
+        const r44 = snezMap.get('appsample:990001');
+        const r45 = snezMap.get('appsample:990002');
+        const r269 = snezMap.get('appsample:990003');
+        const r77 = snezMap.get('appsample:990004');
+        const r836 = snezMap.get('appsample:990005');
+        capOk = Boolean(
+          snezReq &&
+          Array.isArray(snezReq.pins) && snezReq.pins.length === 2000 &&
+          r44 && r44[3] === 44 && r44[4] === null && r44[7] === 0 &&
+          r45 && r45[3] === 45 && r45[4] === null && r45[7] === 0 &&
+          r269 && r269[3] === 269 && r269[4] === '349' && r269[7] === 1 && r269[8] === 1 && snezReq.names[r269[6]] === 'Remarkable Chest' &&
+          r77 && r77[3] === 77 && r77[4] === '349' && r77[7] === 1 &&
+          r836 && r836[3] === 836 && r836[4] === '351' && r836[7] === 1
+        );
+
+        // Teleport back to Mondstadt immediately (< 2500 ms) -> movedFar bypasses throttle and updates firstId
+        await new Promise((r) => setTimeout(r, 360));
+        const reqBeforeJump = lanAfterSnez.length;
+        window.__ghSendServerEvent({
+          type: 'LIVE_POSITION',
+          map_id: 2,
+          lat: -2000,
+          lng: 1500,
+          heading: 0,
+          camera_heading: 0
+        });
+        await new Promise((r) => setTimeout(r, 120));
+        const lanAfterJump = window.__ghRequests.filter((r) => r.path === '/lan_pins');
+        const jumpReq = lanAfterJump.length > reqBeforeJump ? lanAfterJump[lanAfterJump.length - 1].body : null;
+        jumpOk = Boolean(
+          jumpReq &&
+          Array.isArray(jumpReq.pins) && jumpReq.pins.length === 2000 &&
+          snezReq && snezReq.pins.length > 0 &&
+          jumpReq.pins[0][0] !== snezReq.pins[0][0]
+        );
+        diag = {
+          snezCount: snezReq ? snezReq.pins.length : 0,
+          snezFirst: snezReq && snezReq.pins[0] ? snezReq.pins[0][0] : null,
+          jumpFirst: jumpReq && jumpReq.pins[0] ? jumpReq.pins[0][0] : null,
+          r269,
+          hasAll5: Boolean(r44 && r45 && r269 && r77 && r836)
+        };
+      } finally {
+        h.catalog.allMarkers = origAllMarkers;
+        h.store.setState({ markers: origMarkers, types: origTypes, found: origFound });
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      return { ok: schemaOk && capOk && jumpOk, schemaOk, capOk, jumpOk, diag };
+    })()`);
+    record('appsample_lan_pins_schema_and_distance_cap', asLanSchemaAndCapRes.ok, JSON.stringify(asLanSchemaAndCapRes));
+
+    // AppSample popup getOpenPopupPin: uses m.layer.floorId instead of legacy m.sid
+    const asPopupFloorRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+      const beforeNav = window.__ghRequests.filter((r) => r.path === '/nav_command').length;
+      h.renderInfoWindow('18596');
+      await new Promise((r) => setTimeout(r, 80));
+      const navBtn = document.getElementById('gh-popup-navigate-btn');
+      if (navBtn) navBtn.click();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const navReqs = window.__ghRequests.filter((r) => r.path === '/nav_command').slice(beforeNav);
+      const lockReq = navReqs.find((r) => r.body && r.body.action === 'lock_target');
+      const pin = lockReq && lockReq.body && lockReq.body.pin;
+      const ok = Boolean(pin && pin.id === 'appsample:18596' && pin.is_underground === true && pin.floor_id === '5');
+
+      // Cleanup lock & popup
+      window.__ghSendServerEvent({ type: 'TARGET_LOCK_UPDATED', locked_target: null });
+      h.renderInfoWindow(null);
+      await new Promise((r) => setTimeout(r, 40));
+      return { ok, pin };
+    })()`);
+    record('appsample_popup_underground_floor', asPopupFloorRes.ok, JSON.stringify(asPopupFloorRes));
+
     // (e) Target lock clearing on AppSample
     const asLockRes = await page.eval(`(async () => {
       window.__ghSendServerEvent({
@@ -1568,6 +1740,35 @@ async function main() {
       return { ok: allNamespaced && noLandmarks && invMatch, count: pins.length, allNamespaced, noLandmarks, invMatch };
     })()`);
     record('kongying_pin_namespacing_and_inverse_coords', kyPinsRes.ok, JSON.stringify(kyPinsRes));
+
+    // Kongying /lan_pins canonical 10-element tuple schema
+    const kyLanSchemaRes = await page.eval(`(() => {
+      const lanReqs = window.__ghRequests.filter((r) => r.path === '/lan_pins');
+      const last = lanReqs[lanReqs.length - 1] && lanReqs[lanReqs.length - 1].body;
+      const rows = (last && Array.isArray(last.pins)) ? last.pins : [];
+      const row1288 = rows.find((r) => r[0] === 'kongying:1288');
+      const ok = Boolean(
+        last &&
+        last.provider_id === 'kongying' &&
+        last.map_id === 2 &&
+        rows.length === 6 &&
+        rows.every((r) =>
+          Array.isArray(r) &&
+          r.length === 10 &&
+          typeof r[0] === 'string' && r[0].startsWith('kongying:') &&
+          typeof r[1] === 'number' && typeof r[2] === 'number' &&
+          typeof r[3] === 'number' &&
+          (r[4] === null || typeof r[4] === 'string') &&
+          (r[5] === 0 || r[5] === 1) &&
+          typeof r[6] === 'number' && typeof last.names[r[6]] === 'string' && last.names[r[6]].length > 0 &&
+          (r[7] === 0 || r[7] === 1) &&
+          typeof r[8] === 'number' && typeof r[9] === 'number'
+        ) &&
+        row1288 && row1288[4] === null && row1288[7] === 0 && row1288[8] === 0
+      );
+      return { ok, count: rows.length, row1288 };
+    })()`);
+    record('kongying_lan_pins_schema', kyLanSchemaRes.ok, JSON.stringify(kyLanSchemaRes));
 
     // Kongying target lock clearing + routing isolation + mark/unmark in localStorage
     const kyMarkAndLockRes = await page.eval(`(async () => {

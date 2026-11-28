@@ -3203,4 +3203,41 @@ mod tests {
             "expected solid radar card interior, got only {opaque_pixels} opaque pixels"
         );
     }
+
+    #[test]
+    fn parse_radar_pins_payload_handles_appsample_namespaced_multitype_and_floors() {
+        let payload = serde_json::json!({
+            "map_id": 2,
+            "provider_id": "appsample",
+            "names": ["Remarkable Chest", "Mini Puzzle", "Prime Ice Construct", "Exquisite Chest"],
+            "pins": [
+                ["appsample:107208", -7535.55, -4967.48, 269, "349", 0, 0, 1, 1, 0],
+                ["appsample:107396", -7550.10, -4970.20, 77, "349", 0, 1, 1, 1, 0],
+                ["appsample:107348", -7610.25, -4985.10, 836, "351", 0, 2, 1, 1, 0],
+                ["appsample:2907", -1995.0, 1505.0, 44, null, 0, 3, 0, 0, 0]
+            ]
+        });
+        let (mid, pins) = parse_radar_pins_payload(&payload);
+        assert_eq!(mid, 2);
+        assert_eq!(pins.len(), 4);
+
+        assert_eq!(pins[0].id, "appsample:107208");
+        assert_eq!(pins[0].label_id, 269);
+        assert_eq!(pins[0].floor_id.as_deref(), Some("349"));
+        assert!(pins[0].is_underground && pins[0].icon_sign == 1);
+
+        assert_eq!(pins[1].label_id, 77);
+        assert_eq!(pins[2].label_id, 836);
+        assert_eq!(pins[2].floor_id.as_deref(), Some("351"));
+
+        assert_eq!(pins[3].label_id, 44);
+        assert_eq!(pins[3].floor_id, None);
+        assert!(!pins[3].is_underground && pins[3].icon_sign == 0);
+
+        // Underground player on floor "349": pins on "349" match; floor "351" & surface differ.
+        assert!(is_pin_same_floor(&pins[0], true, Some("349")));
+        assert!(is_pin_same_floor(&pins[1], true, Some("349")));
+        assert!(!is_pin_same_floor(&pins[2], true, Some("349")));
+        assert!(!is_pin_same_floor(&pins[3], true, Some("349")));
+    }
 }
