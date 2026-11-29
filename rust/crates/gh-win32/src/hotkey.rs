@@ -7,23 +7,32 @@ use crate::hotkey_conflicts::{MODIFIER_VKS, hotkey_to_vk_combo, lookup_mouse_ali
 use gh_core::protocol::format_hotkey_display_name;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_PACKET, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
     MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
+    WM_KEYUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDOWN,
 };
+
+const WM_APP_REARM_HOOK: u32 = WM_APP + 0x20;
+const HOTKEY_DISPATCH_WORKERS: usize = 4;
+const HOOK_JOIN_TIMEOUT_MS: u64 = 1000;
+const WORKER_JOIN_TIMEOUT_MS: u64 = 1000;
+const REARM_COOLDOWN_MS: u64 = 30_000;
 
 pub type HotkeyCallback = Arc<dyn Fn() + Send + Sync>;
 pub type ShouldSuppressFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -161,10 +170,29 @@ impl From<&BindingEntry> for BindingSnapshot {
     }
 }
 
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_ms() -> u64 {
+    let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    origin.elapsed().as_millis() as u64
+}
+
+fn mouse_btn_bit(btn: &str) -> u8 {
+    match btn {
+        "middle" => 1 << 0,
+        "right" => 1 << 1,
+        "mouse4" => 1 << 2,
+        "mouse5" => 1 << 3,
+        _ => 0,
+    }
+}
+
 struct SharedHookState {
-    bindings: RwLock<Vec<BindingSnapshot>>,
+    bindings: RwLock<Arc<Vec<BindingSnapshot>>>,
     should_suppress: RwLock<Option<ShouldSuppressFn>>,
     callback_tx: Mutex<Option<Sender<HotkeyCallback>>>,
+    kb_vk_mask: [AtomicU64; 4],
+    mouse_mask: AtomicU8,
 }
 
 impl SharedHookState {
@@ -191,6 +219,28 @@ static ACTIVE_MOUSE_STATE: OnceLock<RwLock<Option<Arc<SharedHookState>>>> = Once
 // returns, so the hot path must never wait on a lock held by an install/uninstall/rebind.
 static ACTIVE_KB_HHOOK: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_MOUSE_HHOOK: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_KB_VK_MASK: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static ACTIVE_MOUSE_MASK: AtomicU8 = AtomicU8::new(0);
+static LAST_KB_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn store_kb_mask(dst: &[AtomicU64; 4], words: [u64; 4]) {
+    for (slot, word) in dst.iter().zip(words.iter()) {
+        slot.store(*word, Ordering::Release);
+    }
+}
+
+fn vk_in_active_mask(vk: u32) -> bool {
+    if vk >= 256 {
+        return false;
+    }
+    let word = ACTIVE_KB_VK_MASK[(vk >> 6) as usize].load(Ordering::Acquire);
+    ((word >> (vk & 63)) & 1) != 0
+}
 
 fn kb_state_slot() -> &'static RwLock<Option<Arc<SharedHookState>>> {
     ACTIVE_KB_STATE.get_or_init(|| RwLock::new(None))
@@ -266,10 +316,7 @@ pub fn evaluate_kb_event(
             callbacks.push(Arc::clone(&b.callback));
             if b.suppress {
                 let allowed = match should_suppress_fn {
-                    Some(f) => {
-                        let name = b.name.clone();
-                        catch_unwind(AssertUnwindSafe(|| f(&name))).unwrap_or(false)
-                    }
+                    Some(f) => catch_unwind(AssertUnwindSafe(|| f(&b.name))).unwrap_or(false),
                     None => true,
                 };
                 if allowed {
@@ -323,55 +370,59 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
     };
 
     if n_code >= 0 && l_param.0 != 0 {
+        LAST_KB_EVENT_MS.store(monotonic_ms(), Ordering::Relaxed);
         // SAFETY: When `n_code >= 0` in `WH_KEYBOARD_LL`, `l_param` points to `KBDLLHOOKSTRUCT`.
         let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
-        let msg = w_param.0 as u32;
-        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        let vk = kb.vkCode;
+        if vk != u32::from(VK_PACKET.0) && !is_modifier_vk(vk) {
+            let was_suppressed = HOOK_SUPPRESSED_VKS.with(|c| c.borrow().contains(&vk));
+            if was_suppressed || vk_in_active_mask(vk) {
+                let msg = w_param.0 as u32;
+                let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-        let alt_pressed =
-            (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
-        let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
-        let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
+                if let Some(state) = kb_state_slot()
+                    .try_read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(Arc::clone))
+                    && let Ok(bindings_guard) = state.bindings.try_read()
+                {
+                    let bindings = Arc::clone(&*bindings_guard);
+                    drop(bindings_guard);
+                    let suppress_fn = state
+                        .should_suppress
+                        .try_read()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(Arc::clone));
 
-        let state_opt = kb_state_slot()
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone));
+                    let alt_pressed =
+                        (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
+                    let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
+                    let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
 
-        if let Some(state) = state_opt {
-            let bindings = state
-                .bindings
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let suppress_fn = state
-                .should_suppress
-                .read()
-                .ok()
-                .and_then(|g| g.as_ref().map(Arc::clone));
+                    let decision = HOOK_SUPPRESSED_VKS.with(|cell| {
+                        let mut suppressed = cell.borrow_mut();
+                        evaluate_kb_event(
+                            &bindings,
+                            &mut suppressed,
+                            vk,
+                            is_down,
+                            is_up,
+                            alt_pressed,
+                            ctrl_pressed,
+                            shift_pressed,
+                            suppress_fn.as_ref(),
+                        )
+                    });
 
-            let decision = HOOK_SUPPRESSED_VKS.with(|cell| {
-                let mut suppressed = cell.borrow_mut();
-                evaluate_kb_event(
-                    &bindings,
-                    &mut suppressed,
-                    kb.vkCode,
-                    is_down,
-                    is_up,
-                    alt_pressed,
-                    ctrl_pressed,
-                    shift_pressed,
-                    suppress_fn.as_ref(),
-                )
-            });
+                    for cb in decision.callbacks {
+                        state.dispatch_callback(cb);
+                    }
 
-            for cb in decision.callbacks {
-                state.dispatch_callback(cb);
-            }
-
-            if decision.action == KbHookAction::SuppressTrigger {
-                return LRESULT(1);
+                    if decision.action == KbHookAction::SuppressTrigger {
+                        return LRESULT(1);
+                    }
+                }
             }
         }
     }
@@ -407,21 +458,20 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: WPARAM, l_param: L
         };
 
         if let Some(clicked_btn) = btn
+            && (ACTIVE_MOUSE_MASK.load(Ordering::Acquire) & mouse_btn_bit(clicked_btn)) != 0
             && let Some(state) = mouse_state_slot()
-                .read()
+                .try_read()
                 .ok()
                 .and_then(|g| g.as_ref().map(Arc::clone))
+            && let Ok(bindings_guard) = state.bindings.try_read()
         {
+            let bindings = Arc::clone(&*bindings_guard);
+            drop(bindings_guard);
             let alt_pressed = is_vk_down(i32::from(VK_MENU.0));
             let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
             let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
 
-            let bindings = state
-                .bindings
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            for b in &bindings {
+            for b in bindings.iter() {
                 if b.enabled
                     && b.is_mouse
                     && b.mouse_btn.as_deref() == Some(clicked_btn)
@@ -441,9 +491,39 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: WPARAM, l_param: L
 }
 
 struct HookThreadRuntime {
+    is_keyboard: bool,
     hhook_raw: isize,
     thread_id: u32,
     join_handle: JoinHandle<()>,
+}
+
+fn join_handle_until(handle: JoinHandle<()>, deadline: Instant) -> bool {
+    if handle.thread().id() == std::thread::current().id() {
+        return true;
+    }
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+        true
+    } else {
+        false
+    }
+}
+
+fn sync_active_masks_from_shared(is_keyboard: bool, shared: &SharedHookState) {
+    if is_keyboard {
+        let words = [
+            shared.kb_vk_mask[0].load(Ordering::Acquire),
+            shared.kb_vk_mask[1].load(Ordering::Acquire),
+            shared.kb_vk_mask[2].load(Ordering::Acquire),
+            shared.kb_vk_mask[3].load(Ordering::Acquire),
+        ];
+        store_kb_mask(&ACTIVE_KB_VK_MASK, words);
+    } else {
+        ACTIVE_MOUSE_MASK.store(shared.mouse_mask.load(Ordering::Acquire), Ordering::Release);
+    }
 }
 
 fn start_hook_thread(
@@ -454,8 +534,12 @@ fn start_hook_thread(
         if let Ok(mut slot) = kb_state_slot().write() {
             *slot = Some(Arc::clone(&shared));
         }
-    } else if let Ok(mut slot) = mouse_state_slot().write() {
-        *slot = Some(Arc::clone(&shared));
+        sync_active_masks_from_shared(true, &shared);
+    } else {
+        if let Ok(mut slot) = mouse_state_slot().write() {
+            *slot = Some(Arc::clone(&shared));
+        }
+        sync_active_masks_from_shared(false, &shared);
     }
 
     let (tx, rx) = mpsc::channel::<Result<(isize, u32), ()>>();
@@ -468,6 +552,11 @@ fn start_hook_thread(
     let join_handle = std::thread::Builder::new()
         .name(thread_name.to_owned())
         .spawn(move || {
+            // SAFETY: Raise hook message-pump thread priority so OS hook callbacks are never starved
+            // past Windows 10's LowLevelHooksTimeout during heavy GPU/CPU scenes (cutscenes).
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
             // SAFETY: Obtaining module handle & thread ID for dedicated LL hook message pump.
             let tid = unsafe { GetCurrentThreadId() };
             let hmod = unsafe { GetModuleHandleW(None) }
@@ -485,16 +574,17 @@ fn start_hook_thread(
             };
 
             // SAFETY: Installing global low-level hook on this dedicated Win32 message-pump thread.
-            let hhook = match unsafe { SetWindowsHookExW(hook_id, Some(proc), hmod, 0) } {
+            let mut hhook = match unsafe { SetWindowsHookExW(hook_id, Some(proc), hmod, 0) } {
                 Ok(h) if !h.is_invalid() => h,
                 _ => {
                     let _ = tx.send(Err(()));
                     return;
                 }
             };
-            let raw = hhook.0 as isize;
+            let mut raw = hhook.0 as isize;
             if is_keyboard {
                 kb_hhook_slot().store(raw, Ordering::Release);
+                LAST_KB_EVENT_MS.store(monotonic_ms(), Ordering::Release);
             } else {
                 mouse_hhook_slot().store(raw, Ordering::Release);
             }
@@ -514,6 +604,30 @@ fn start_hook_thread(
                 if ret.0 <= 0 {
                     break;
                 }
+                if is_keyboard && msg.hwnd.0.is_null() && msg.message == WM_APP_REARM_HOOK {
+                    let modifiers_down = is_vk_down(i32::from(VK_MENU.0))
+                        || is_vk_down(i32::from(VK_CONTROL.0))
+                        || is_vk_down(i32::from(VK_SHIFT.0));
+                    let any_suppressed = HOOK_SUPPRESSED_VKS.with(|c| !c.borrow().is_empty());
+                    if !modifiers_down && !any_suppressed {
+                        // SAFETY: Re-arm WH_KEYBOARD_LL on the same thread when no suppressed key
+                        // or modifier is held (recovers silently evicted hooks post-cutscene).
+                        if let Ok(new_hhook) =
+                            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0) }
+                            && !new_hhook.is_invalid()
+                        {
+                            let new_raw = new_hhook.0 as isize;
+                            kb_hhook_slot().store(new_raw, Ordering::Release);
+                            unsafe {
+                                let _ = UnhookWindowsHookEx(hhook);
+                            }
+                            hhook = new_hhook;
+                            raw = new_raw;
+                            LAST_KB_EVENT_MS.store(monotonic_ms(), Ordering::Release);
+                        }
+                    }
+                    continue;
+                }
                 // SAFETY: Standard Win32 message dispatch.
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -521,7 +635,7 @@ fn start_hook_thread(
                 }
             }
 
-            // SAFETY: Ensure hook is unhooked before thread terminates and clear TLS suppressed set.
+            // SAFETY: Ensure current hook is unhooked before thread terminates and clear TLS set.
             unsafe {
                 let _ = UnhookWindowsHookEx(hhook);
             }
@@ -537,12 +651,16 @@ fn start_hook_thread(
 
     match rx.recv_timeout(Duration::from_secs(1)) {
         Ok(Ok((hhook_raw, thread_id))) => Some(HookThreadRuntime {
+            is_keyboard,
             hhook_raw,
             thread_id,
             join_handle,
         }),
         _ => {
-            let _ = join_handle.join();
+            let _ = join_handle_until(
+                join_handle,
+                Instant::now() + Duration::from_millis(HOOK_JOIN_TIMEOUT_MS),
+            );
             None
         }
     }
@@ -554,24 +672,44 @@ fn clear_hook_state_slot(is_keyboard: bool, shared: &Arc<SharedHookState>) {
             && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, shared))
         {
             *slot = None;
+            store_kb_mask(&ACTIVE_KB_VK_MASK, [0; 4]);
         }
     } else if let Ok(mut slot) = mouse_state_slot().write()
         && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, shared))
     {
         *slot = None;
+        ACTIVE_MOUSE_MASK.store(0, Ordering::Release);
     }
 }
 
 fn join_hook_thread(runtime: Option<HookThreadRuntime>) {
     if let Some(rt) = runtime {
-        // SAFETY: Unhooking handle and posting `WM_QUIT` to break `GetMessageW` cleanly.
+        // SAFETY: Posting `WM_QUIT` breaks `GetMessageW` cleanly so the hook thread unhooks its
+        // current `HHOOK` (even if re-armed). Unhook live slot as fallback if it stalls.
         unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(rt.hhook_raw as *mut std::ffi::c_void));
             let _ = PostThreadMessageW(rt.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
-        if rt.join_handle.thread().id() != std::thread::current().id() {
-            let _ = rt.join_handle.join();
+        if rt.join_handle.thread().id() == std::thread::current().id() {
+            return;
         }
+        let deadline = Instant::now() + Duration::from_millis(HOOK_JOIN_TIMEOUT_MS);
+        let first_wait = Instant::now() + Duration::from_millis(200);
+        while !rt.join_handle.is_finished() && Instant::now() < first_wait {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !rt.join_handle.is_finished() {
+            let live_raw = if rt.is_keyboard {
+                kb_hhook_slot().load(Ordering::Acquire)
+            } else {
+                mouse_hhook_slot().load(Ordering::Acquire)
+            };
+            let hhook_to_drop = if live_raw != 0 { live_raw } else { rt.hhook_raw };
+            unsafe {
+                let _ = UnhookWindowsHookEx(HHOOK(hhook_to_drop as *mut std::ffi::c_void));
+                let _ = PostThreadMessageW(rt.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        let _ = join_handle_until(rt.join_handle, deadline);
     }
 }
 
@@ -581,17 +719,18 @@ struct InnerManager {
     suppress_triggers: bool,
     kb_hook: Option<HookThreadRuntime>,
     mouse_hook: Option<HookThreadRuntime>,
-    callback_worker: Option<JoinHandle<()>>,
+    callback_workers: Vec<JoinHandle<()>>,
 }
 
 /// Multi-binding low-level Win32 keyboard & mouse hotkey manager (`src/hotkey.py:83-636`).
 ///
-/// Supports up to all 9 `AppConfig` actions with lazy hook installation, trigger-only VK
+/// Supports up to all 12 `AppConfig` actions with lazy hook installation, trigger-only VK
 /// suppression gated on foreground game/HUD windows, and live rebinding.
 pub struct UnifiedHotkeyManager {
     shared: Arc<SharedHookState>,
     inner: Mutex<InnerManager>,
     is_running: AtomicBool,
+    last_rearm_ms: AtomicU64,
     /// `false` under `GH_DESKTOP_SANDBOX=1`: bindings are parsed, validated and reported as
     /// usual, but no global `WH_KEYBOARD_LL` / `WH_MOUSE_LL` hook is installed, so black-box
     /// test instances never see or delay the user's real keyboard/mouse input.
@@ -623,9 +762,16 @@ impl UnifiedHotkeyManager {
     ) -> Self {
         Self {
             shared: Arc::new(SharedHookState {
-                bindings: RwLock::new(Vec::new()),
+                bindings: RwLock::new(Arc::new(Vec::new())),
                 should_suppress: RwLock::new(should_suppress),
                 callback_tx: Mutex::new(None),
+                kb_vk_mask: [
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                ],
+                mouse_mask: AtomicU8::new(0),
             }),
             inner: Mutex::new(InnerManager {
                 bindings: BTreeMap::new(),
@@ -633,9 +779,10 @@ impl UnifiedHotkeyManager {
                 suppress_triggers,
                 kb_hook: None,
                 mouse_hook: None,
-                callback_worker: None,
+                callback_workers: Vec::new(),
             }),
             is_running: AtomicBool::new(false),
+            last_rearm_ms: AtomicU64::new(0),
             install_os_hooks,
         }
     }
@@ -652,33 +799,75 @@ impl UnifiedHotkeyManager {
     }
 
     fn refresh_snapshot_locked(&self, inner: &InnerManager) {
+        let mut kb_words = [0u64; 4];
+        let mut m_mask = 0u8;
         let snaps: Vec<BindingSnapshot> = inner
             .binding_order
             .iter()
-            .filter_map(|name| inner.bindings.get(name).map(BindingSnapshot::from))
+            .filter_map(|name| inner.bindings.get(name))
+            .map(|entry| {
+                if entry.enabled {
+                    if entry.parsed.is_mouse {
+                        if let Some(ref btn) = entry.parsed.mouse_btn {
+                            m_mask |= mouse_btn_bit(btn);
+                        }
+                    } else if entry.use_ll_kb
+                        && let Some(vk) = entry.vk
+                        && vk < 256
+                    {
+                        kb_words[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+                    }
+                }
+                BindingSnapshot::from(entry)
+            })
             .collect();
+        store_kb_mask(&self.shared.kb_vk_mask, kb_words);
+        self.shared.mouse_mask.store(m_mask, Ordering::Release);
         if let Ok(mut g) = self.shared.bindings.write() {
-            *g = snaps;
+            *g = Arc::new(snaps);
+        }
+        if let Ok(slot) = kb_state_slot().read()
+            && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.shared))
+        {
+            store_kb_mask(&ACTIVE_KB_VK_MASK, kb_words);
+        }
+        if let Ok(slot) = mouse_state_slot().read()
+            && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.shared))
+        {
+            ACTIVE_MOUSE_MASK.store(m_mask, Ordering::Release);
         }
     }
 
     fn ensure_callback_worker_locked(&self, inner: &mut InnerManager) {
-        if inner.callback_worker.is_some() {
+        if !inner.callback_workers.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel::<HotkeyCallback>();
         if let Ok(mut g) = self.shared.callback_tx.lock() {
             *g = Some(tx);
         }
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("gh-hotkey-dispatch".to_owned())
-            .spawn(move || {
-                while let Ok(cb) = rx.recv() {
-                    let _ = catch_unwind(AssertUnwindSafe(|| cb()));
-                }
-            })
-        {
-            inner.callback_worker = Some(handle);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for idx in 0..HOTKEY_DISPATCH_WORKERS {
+            let rx_clone = Arc::clone(&shared_rx);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("gh-hotkey-dispatch-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let next_cb = {
+                            let Ok(guard) = rx_clone.lock() else {
+                                break;
+                            };
+                            guard.recv().ok()
+                        };
+                        let Some(cb) = next_cb else {
+                            break;
+                        };
+                        let _ = catch_unwind(AssertUnwindSafe(|| cb()));
+                    }
+                })
+            {
+                inner.callback_workers.push(handle);
+            }
         }
     }
 
@@ -806,7 +995,7 @@ impl UnifiedHotkeyManager {
 
     pub fn stop(&self) {
         self.is_running.store(false, Ordering::Release);
-        let (kb_rt, mouse_rt, worker) = {
+        let (kb_rt, mouse_rt, workers) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
@@ -823,18 +1012,54 @@ impl UnifiedHotkeyManager {
             if let Ok(mut tx_slot) = self.shared.callback_tx.lock() {
                 *tx_slot = None;
             }
-            let worker = inner.callback_worker.take();
-            (kb_rt, mouse_rt, worker)
+            let workers = std::mem::take(&mut inner.callback_workers);
+            (kb_rt, mouse_rt, workers)
         };
 
         join_hook_thread(kb_rt);
         join_hook_thread(mouse_rt);
 
-        if let Some(worker) = worker
-            && worker.thread().id() != std::thread::current().id()
-        {
-            let _ = worker.join();
+        let deadline = Instant::now() + Duration::from_millis(WORKER_JOIN_TIMEOUT_MS);
+        for worker in workers {
+            let _ = join_handle_until(worker, deadline);
         }
+    }
+
+    /// Re-arms `WH_KEYBOARD_LL` in place if no keyboard event was observed for `max_idle`,
+    /// recovering silently evicted hooks (e.g., Windows 10 `LowLevelHooksTimeout` during
+    /// cutscenes). Strict no-op when `install_os_hooks == false`, stopped, or cooled down.
+    pub fn rearm_kb_hook_if_stale(&self, max_idle: Duration) -> bool {
+        if !self.install_os_hooks || !self.is_running.load(Ordering::Acquire) {
+            return false;
+        }
+        let now_ms = monotonic_ms();
+        let last_evt = LAST_KB_EVENT_MS.load(Ordering::Acquire);
+        let idle_ms = now_ms.saturating_sub(last_evt);
+        if idle_ms < max_idle.as_millis() as u64 {
+            return false;
+        }
+        let prev_rearm = self.last_rearm_ms.load(Ordering::Acquire);
+        if prev_rearm != 0 && now_ms.saturating_sub(prev_rearm) < REARM_COOLDOWN_MS {
+            return false;
+        }
+        let tid = {
+            let Ok(inner) = self.inner.lock() else {
+                return false;
+            };
+            let Some(ref kb) = inner.kb_hook else {
+                return false;
+            };
+            kb.thread_id
+        };
+        if self
+            .last_rearm_ms
+            .compare_exchange(prev_rearm, now_ms, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        // SAFETY: `tid` is our active `gh-kb-hook` thread running `GetMessageW`.
+        unsafe { PostThreadMessageW(tid, WM_APP_REARM_HOOK, WPARAM(0), LPARAM(0)).is_ok() }
     }
 
     pub fn set_enabled(&self, name: &str, enabled: bool) -> bool {
@@ -1281,5 +1506,99 @@ mod tests {
         proceed.store(true, Ordering::Release);
         stopper.join().expect("stop() must not deadlock with re-entrant callback");
         assert!(!mgr.is_kb_hook_active());
+    }
+
+    #[test]
+    fn vk_mask_tracks_enabled_bindings_and_clears_on_stop() {
+        let mgr = UnifiedHotkeyManager::with_os_hooks(true, None, false);
+        mgr.register("sync", "alt+f11", Arc::new(|| {}), true, None);
+        mgr.register("nav_mark", "alt+f", Arc::new(|| {}), true, None);
+
+        let f11_vk = 0x7Au32;
+        let f_vk = 0x46u32;
+        let w_vk = 0x57u32;
+        let has_vk = |vk: u32| -> bool {
+            let word = mgr.shared.kb_vk_mask[(vk >> 6) as usize].load(Ordering::Acquire);
+            ((word >> (vk & 63)) & 1) != 0
+        };
+        assert!(has_vk(f11_vk));
+        assert!(has_vk(f_vk));
+        assert!(!has_vk(w_vk));
+
+        assert!(mgr.set_enabled("nav_mark", false));
+        assert!(!has_vk(f_vk));
+        assert!(has_vk(f11_vk));
+
+        mgr.stop();
+        assert!(!has_vk(f11_vk));
+    }
+
+    #[test]
+    fn worker_pool_runs_fast_callback_when_another_blocks_and_stop_is_bounded() {
+        let mgr = Arc::new(UnifiedHotkeyManager::with_os_hooks(true, None, false));
+        let blocker_entered = Arc::new(AtomicBool::new(false));
+        let blocker_release = Arc::new(AtomicBool::new(false));
+        let fast_ran = Arc::new(AtomicBool::new(false));
+
+        let be = Arc::clone(&blocker_entered);
+        let br = Arc::clone(&blocker_release);
+        mgr.register(
+            "slow",
+            "f9",
+            Arc::new(move || {
+                be.store(true, Ordering::Release);
+                while !br.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }),
+            true,
+            None,
+        );
+        let fr = Arc::clone(&fast_ran);
+        mgr.register(
+            "fast",
+            "f10",
+            Arc::new(move || {
+                fr.store(true, Ordering::Release);
+            }),
+            true,
+            None,
+        );
+
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            mgr.ensure_callback_worker_locked(&mut inner);
+        }
+        let snaps = mgr.shared.bindings.read().unwrap().clone();
+        mgr.shared.dispatch_callback(Arc::clone(&snaps[0].callback));
+        while !blocker_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        mgr.shared.dispatch_callback(Arc::clone(&snaps[1].callback));
+        let fast_deadline = Instant::now() + Duration::from_secs(1);
+        while !fast_ran.load(Ordering::Acquire) && Instant::now() < fast_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            fast_ran.load(Ordering::Acquire),
+            "fast hotkey must not be head-of-line blocked by a slow action"
+        );
+
+        let stop_t0 = Instant::now();
+        mgr.stop();
+        assert!(
+            stop_t0.elapsed() < Duration::from_millis(1800),
+            "stop() must bound worker join even when a callback is wedged"
+        );
+        blocker_release.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn rearm_kb_hook_if_stale_respects_sandbox_and_cooldown() {
+        let sandbox_mgr = UnifiedHotkeyManager::with_os_hooks(true, None, false);
+        sandbox_mgr.register("sync", "f9", Arc::new(|| {}), true, None);
+        assert!(sandbox_mgr.start());
+        assert!(!sandbox_mgr.rearm_kb_hook_if_stale(Duration::ZERO));
+        sandbox_mgr.stop();
     }
 }

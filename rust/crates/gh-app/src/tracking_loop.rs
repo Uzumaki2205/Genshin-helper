@@ -1785,6 +1785,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let worker = TrackingWorker::spawn();
     let mut hires_timer = HighResTimer::new();
     let mut window_attached = false;
+    let mut was_game_fg = false;
+    let mut was_paused_or_cutscene = false;
     let mut last_res: Option<(i32, i32)> = None;
     let mut uipi_checked_hwnd: Option<isize> = None;
     let mut last_full_step_mono: Option<Instant> = None;
@@ -1865,6 +1867,9 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             if window_attached {
                 tracing::warn!("Genshin Impact window lost. Waiting for window...");
                 window_attached = false;
+                was_game_fg = false;
+                was_paused_or_cutscene = false;
+                state.suppress_ctx.set_game_hwnd(None);
                 {
                     let mut gs = state.game_state.lock().unwrap_or_else(|e| e.into_inner());
                     gs.hwnd = None;
@@ -1917,6 +1922,8 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             gs.hwnd = Some(hwnd);
             gs.rect = Some(game_rect);
         }
+        state.suppress_ctx.set_game_hwnd(Some(hwnd));
+        state.suppress_ctx.set_nav_hud_hwnd(state.nav_hud.hwnd());
 
         if width < 800 || height < 500 {
             state
@@ -2011,6 +2018,12 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         }
 
         let is_fg = WindowFinder::is_window_foreground(hwnd);
+        if is_fg && !was_game_fg {
+            state
+                .hotkey_mgr
+                .rearm_kb_hook_if_stale(Duration::from_secs(20));
+        }
+        was_game_fg = is_fg;
         let sm_state = state
             .state_machine
             .lock()
@@ -2292,6 +2305,13 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             locate_res,
             &mut hide_mmap_overlay,
         );
+        let now_paused = !rt.last_pose_tracking();
+        if was_paused_or_cutscene && !now_paused && is_fg {
+            state
+                .hotkey_mgr
+                .rearm_kb_hook_if_stale(Duration::from_secs(20));
+        }
+        was_paused_or_cutscene = now_paused;
 
         if let Some(ref srec) = session_rec_opt {
             let mut kept = false;

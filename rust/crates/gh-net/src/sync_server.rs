@@ -708,8 +708,12 @@ impl SyncServer {
         if let Some(tx) = shutdown_tx {
             let _ = tx.send(true);
         }
-        if let Some(task) = server_task {
-            let _ = task.await;
+        if let Some(mut task) = server_task
+            && tokio::time::timeout(Duration::from_millis(1500), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
         }
     }
 
@@ -798,7 +802,16 @@ impl SyncServer {
             let _ = tx.send(());
         }
         if let Some(thread) = bg_thread {
-            let _ = thread.join();
+            if thread.thread().id() == std::thread::current().id() {
+                return;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -7076,5 +7089,32 @@ mod tests {
             ev_stale.get("owner_tab_id").is_none(),
             "expired owner (>22s) must not be stamped: {ev_stale}"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_completes_promptly_with_idle_keepalive_connection() {
+        use std::io::Write;
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start SyncServer");
+
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect keepalive");
+        tcp.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+            .expect("write GET /status");
+        tcp.flush().expect("flush");
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Intentionally keep `tcp` open to simulate an idle browser keep-alive connection.
+        let t0 = std::time::Instant::now();
+        srv.stop().await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(2500),
+            "SyncServer::stop() hung with open keep-alive socket: {:?}",
+            t0.elapsed()
+        );
+        drop(tcp);
     }
 }

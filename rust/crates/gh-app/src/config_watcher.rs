@@ -51,6 +51,9 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         state
             .hotkey_mgr
             .set_suppress_triggers(new_cfg.hotkey_suppress_conflicts);
+        state
+            .suppress_ctx
+            .set_enabled(new_cfg.hotkey_suppress_conflicts);
     }
 
     let mut nav_labels_changed = false;
@@ -259,30 +262,32 @@ pub fn check_config_file_once(
     state: &Arc<AppState>,
     last_mtime: &mut Option<(SystemTime, u64)>,
 ) -> bool {
-    let _io_guard = state
-        .config_io_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(stamp) = crate::state::read_config_file_stamp(&state.config_path) else {
-        return false;
-    };
-    if *last_mtime == Some(stamp) {
-        return false;
-    }
-    *last_mtime = Some(stamp);
-    if *state
-        .last_self_saved_mtime
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        == Some(stamp)
-    {
-        return false;
-    }
-
-    match AppConfig::load_from_file(&state.config_path) {
-        Ok(new_cfg) => {
-            !apply_reloaded_config(state, new_cfg).is_empty()
+    let loaded = {
+        let _io_guard = state
+            .config_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(stamp) = crate::state::read_config_file_stamp(&state.config_path) else {
+            return false;
+        };
+        if *last_mtime == Some(stamp) {
+            return false;
         }
+        *last_mtime = Some(stamp);
+        if *state
+            .last_self_saved_mtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == Some(stamp)
+        {
+            return false;
+        }
+        AppConfig::load_from_file(&state.config_path)
+    };
+    // Release config_io_lock BEFORE applying changes so apply_radar_enabled / UI shutdown
+    // cannot AB-BA deadlock with GH_RadarLayoutCb -> mutate_and_save_config.
+    match loaded {
+        Ok(new_cfg) => !apply_reloaded_config(state, new_cfg).is_empty(),
         Err(e) => {
             tracing::debug!("Config hot-reload parse skipped (retaining previous config): {e}");
             false

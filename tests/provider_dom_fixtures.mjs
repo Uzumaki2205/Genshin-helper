@@ -201,6 +201,54 @@ function buildMockBridgeAndMapScript() {
           data = window.__ghMockRouteExportDoc
             ? { ok: true, filename: window.__ghMockRouteExportDoc.filename || 'route.ghroute.json', doc: window.__ghMockRouteExportDoc.doc }
             : { ok: false, error: 'No active route' };
+        } else if (act === 'load' && rec.body && rec.body.document) {
+          const doc = rec.body.document;
+          const marked = new Set(Array.isArray(rec.body.marked_ids) ? rec.body.marked_ids.map(String) : []);
+          const secs = Array.isArray(doc.sections) ? doc.sections : [];
+          const secIdx = Number.isFinite(Number(rec.body.section_index)) ? Number(rec.body.section_index) : 0;
+          const sec = secs[secIdx] || secs[0] || { stops: [], edges: [] };
+          const secDone = (sec.stops || []).filter((s) => s.kind === 'collectible' && marked.has(String(s.id))).length;
+          const secTotal = (sec.stops || []).filter((s) => s.kind === 'collectible').length;
+          window.__ghMockRouteDoc = { doc, marked: Array.from(marked) };
+          window.__ghMockRouteState = {
+            ok: true,
+            active: true,
+            title: doc.title || 'Route',
+            map_id: doc.map_id || 2,
+            provider: (doc.source && doc.source.provider) || 'manual',
+            path_id: (doc.source && doc.source.path_id) || null,
+            active_section: secIdx,
+            section_count: secs.length || 1,
+            section_color: '#fde047',
+            section_done: secDone,
+            section_total: secTotal,
+            route_done: secDone,
+            route_total: secTotal,
+            active_edges: sec.edges || [],
+            active_stops: (sec.stops || []).map((s, idx) => ({
+              index: idx,
+              id: s.id,
+              kind: s.kind,
+              lat: s.lat,
+              lng: s.lng,
+              collected: marked.has(String(s.id))
+            }))
+          };
+          data = window.__ghMockRouteState;
+        } else if (act === 'sync_marked' && window.__ghMockRouteState && window.__ghMockRouteState.active) {
+          const marked = new Set(Array.isArray(rec.body.marked_ids) ? rec.body.marked_ids.map(String) : []);
+          const stops = (window.__ghMockRouteState.active_stops || []).map((s) => ({
+            ...s,
+            collected: marked.has(String(s.id))
+          }));
+          const secDone = stops.filter((s) => s.kind === 'collectible' && s.collected).length;
+          window.__ghMockRouteState = {
+            ...window.__ghMockRouteState,
+            section_done: secDone,
+            route_done: secDone,
+            active_stops: stops
+          };
+          data = window.__ghMockRouteState;
         } else if (act === 'clear') {
           window.__ghMockRouteState = { ok: true, active: false };
           data = window.__ghMockRouteState;
@@ -385,6 +433,9 @@ function buildAppSampleHtml(fixture) {
         overlay: { ...(fx.storeState.overlay || { mode: 'none' }) },
         selectedId: null,
         popupOpen: false,
+        shownRouteId: null,
+        community: [],
+        mine: [],
         markersComplete: fx.storeState.markersComplete,
         markers: fx.markers
       };
@@ -519,10 +570,19 @@ function buildAppSampleHtml(fixture) {
           else state.found.add(id);
         }
       };
+      const userMarkers = {
+        get: (id) => {
+          const rid = String(id || '');
+          const r = (state.community || []).find((x) => x && String(x.id) === rid) ||
+            (state.mine || []).find((x) => x && String(x.id) === rid) || null;
+          return r ? { marker: r, own: false } : null;
+        }
+      };
       const appCtx = {
         store,
         catalog,
         progress,
+        userMarkers,
         data: { mapKey: fx.storeState.mapKey, messages: fx.messages },
         mapSync
       };
@@ -1654,6 +1714,100 @@ async function main() {
       return { ok: viOk && enOk, viOk, enOk, viSnap, enSnap };
     })()`);
     record('appsample_language_updated', asLangRes.ok, JSON.stringify({ viOk: asLangRes.viOk, enOk: asLangRes.enOk }));
+
+    // (h7) AppSample native built-in farming route bridge: multi-section split, guide & marked sync, Stop suppression, and [Hide] clear
+    const asNativeRouteRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+      const st0 = h.store.getState();
+      const catalogMarkers = h.catalog.allMarkers;
+      const startTp = catalogMarkers.find((m) => m.type === 'o3' && Number(m.mapId) === 2);
+      const cols = catalogMarkers.filter((m) => m.type !== 'o2' && m.type !== 'o3' && m.type !== 'o154' && Number(m.mapId) === 2).slice(0, 3);
+      if (!startTp || cols.length < 2) {
+        return { ok: false, reason: 'insufficient fixture markers for route test' };
+      }
+
+      const routeRec = {
+        id: 100000076,
+        mapId: 2,
+        type: 'route',
+        title: 'Aberrant Chimeric Monsters farming route',
+        body: 'Test route note',
+        ownerName: 'D.L.',
+        position: { x: startTp.position.x, y: startTp.position.y },
+        props: {
+          points: [
+            { x: cols[0].position.x, y: cols[0].position.y, markerId: String(cols[0].id), markerType: String(cols[0].type) },
+            { x: (cols[0].position.x + cols[1].position.x) * 0.5, y: (cols[0].position.y + cols[1].position.y) * 0.5 },
+            { x: startTp.position.x + 0.01, y: startTp.position.y + 0.01, markerId: 'tp_mid_2', markerType: 'o2' },
+            { x: cols[1].position.x, y: cols[1].position.y, markerId: String(cols[1].id), markerType: String(cols[1].type) }
+          ]
+        }
+      };
+
+      const reqStart = window.__ghRequests.length;
+      h.store.setState({ community: [routeRec], shownRouteId: '100000076' });
+      await new Promise((r) => setTimeout(r, 120));
+
+      const afterShowReqs = window.__ghRequests.slice(reqStart);
+      const loadReq = afterShowReqs.find((r) => r.path === '/route' && r.body && r.body.action === 'load');
+      const doc = loadReq && loadReq.body && loadReq.body.document;
+      const bar = document.getElementById('gh-route-bar');
+      const loadOk = Boolean(
+        doc &&
+        doc.format === 'genshin-helper-route' &&
+        doc.source && doc.source.provider === 'appsample' &&
+        doc.source.path_id === '100000076' &&
+        Array.isArray(doc.sections) && doc.sections.length === 2 &&
+        doc.sections[0].stops[0].kind === 'teleport' &&
+        doc.sections[0].stops[0].id === 'appsample:' + startTp.id &&
+        doc.sections[0].stops[1].kind === 'collectible' &&
+        doc.sections[0].stops[1].id === 'appsample:' + cols[0].id &&
+        doc.sections[0].stops[2].kind === 'waypoint' &&
+        doc.sections[1].stops[0].kind === 'teleport' &&
+        doc.sections[1].stops[0].id === 'appsample:tp_mid_2' &&
+        doc.sections[1].stops[1].kind === 'collectible' &&
+        bar && bar.textContent.includes('Aberrant Chimeric Monsters') &&
+        document.body.classList.contains('gh-appsample-native-route')
+      );
+
+      // Marking first collectible in store syncs /route sync_marked with appsample:<id>
+      const reqMarkStart = window.__ghRequests.length;
+      const nextFound = new Set(h.store.getState().found);
+      nextFound.add(String(cols[0].id));
+      h.store.setState({ found: nextFound });
+      await new Promise((r) => setTimeout(r, 120));
+      const syncMarkedReq = window.__ghRequests.slice(reqMarkStart).find((r) => r.path === '/route' && r.body && r.body.action === 'sync_marked');
+      const markSyncOk = Boolean(
+        syncMarkedReq &&
+        Array.isArray(syncMarkedReq.body.marked_ids) &&
+        syncMarkedReq.body.marked_ids.includes('appsample:' + cols[0].id)
+      );
+
+      // Clicking Stop on route bar clears desktop route and suppresses auto-reload while shownRouteId stays active
+      const reqStopStart = window.__ghRequests.length;
+      bar?.querySelector('.is-stop')?.click();
+      await new Promise((r) => setTimeout(r, 120));
+      const stopClearReq = window.__ghRequests.slice(reqStopStart).find((r) => r.path === '/route' && r.body && r.body.action === 'clear');
+      await window.__GH_BRIDGE__.syncNativeRoute?.();
+      const reloadedAfterStop = window.__ghRequests.slice(reqStopStart).some((r) => r.path === '/route' && r.body && r.body.action === 'load');
+      const stopOk = Boolean(stopClearReq && !reloadedAfterStop && !document.getElementById('gh-route-bar'));
+
+      // Re-selecting or hiding via shownRouteId=null cleans up body class and clears if active again
+      const reqHideStart = window.__ghRequests.length;
+      h.store.setState({ shownRouteId: null });
+      await new Promise((r) => setTimeout(r, 80));
+      h.store.setState({ shownRouteId: '100000076' });
+      await new Promise((r) => setTimeout(r, 120));
+      const reselectedLoad = window.__ghRequests.slice(reqHideStart).some((r) => r.path === '/route' && r.body && r.body.action === 'load');
+      const reqHide2Start = window.__ghRequests.length;
+      h.store.setState({ shownRouteId: null });
+      await new Promise((r) => setTimeout(r, 120));
+      const hideClear = window.__ghRequests.slice(reqHide2Start).some((r) => r.path === '/route' && r.body && r.body.action === 'clear');
+      const hideOk = Boolean(reselectedLoad && hideClear && !document.body.classList.contains('gh-appsample-native-route'));
+
+      return { ok: loadOk && markSyncOk && stopOk && hideOk, loadOk, markSyncOk, stopOk, hideOk };
+    })()`);
+    record('appsample_native_farming_route_sync', asNativeRouteRes.ok, JSON.stringify(asNativeRouteRes));
 
     // =========================================================================
     // 2. Kongying v3 Offline Fixture Suite (b, c, e, f, g)

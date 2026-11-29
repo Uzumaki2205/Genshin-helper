@@ -15,7 +15,8 @@
 
 use crate::fonts::{FontWeightRole, HudFonts, TextAlign, TextEffect, TextStyle};
 use crate::layered::{
-    LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost, query_monitor_bounds,
+    LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost, join_with_timeout,
+    query_monitor_bounds,
 };
 use crate::nav_hud::{HoverFadeController, wrap_deg_signed};
 use cosmic_text::{Ellipsize, Wrap};
@@ -1791,7 +1792,12 @@ impl RadarUiState {
             (g.rel_rect, g.zoom, g.opacity)
         };
         if let Some(ref cb) = self.on_layout_saved {
-            cb(rel, zoom, opacity);
+            let cb = Arc::clone(cb);
+            // Dispatch off UI thread so config_io_lock / config.write() cannot block WM_EXITSIZEMOVE
+            // or deadlock with config_watcher / shutdown_radar joining the UI thread.
+            let _ = thread::Builder::new()
+                .name("GH_RadarLayoutCb".to_owned())
+                .spawn(move || cb(rel, zoom, opacity));
         }
     }
 }
@@ -2169,6 +2175,10 @@ impl RadarMapController {
         self.host.raw_hwnd()
     }
 
+    pub fn hwnd(&self) -> Option<isize> {
+        self.host.raw_hwnd()
+    }
+
     /// Tears down the Win32 layered window, UI thread, decoder thread, and all RGBA LRU caches
     /// cleanly so turning Radar OFF leaves 0 threads, 0 HWND, and 0 MB cached RAM behind.
     pub fn close(&self) {
@@ -2190,7 +2200,7 @@ impl RadarMapController {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = handle.join();
+            join_with_timeout(handle, Duration::from_millis(1500));
         }
         self.bank.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());

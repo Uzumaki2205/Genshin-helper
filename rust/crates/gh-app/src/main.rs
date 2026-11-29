@@ -18,7 +18,8 @@ use gh_app::session_recorder::{
     validate_ffmpeg_path,
 };
 use gh_app::state::{
-    AppState, GameState, NavMarkConfirm, RouteState, WINDOW_TITLES, get_hotkey_field,
+    AppState, GameState, HotkeySuppressContext, NavMarkConfirm, RouteState, WINDOW_TITLES,
+    get_hotkey_field,
 };
 use gh_app::tracking_loop::run_tracking_loop;
 use gh_app::tracking_stack::{TrackingStackOptions, build_tracking_stack};
@@ -41,7 +42,7 @@ use gh_net::lan_companion::{LanCompanionConfig, LanCompanionServer};
 use gh_net::pin_guide::{HoYoLABLabelCatalog, LabelCatalogConfig, PinGuideFetcher, PinIconCache};
 use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer, SyncServerConfig};
 use gh_win32::audio::AudioFeedback;
-use gh_win32::capture::{DIB_POOL_SLOTS, ScreenCapturer, WindowFinder};
+use gh_win32::capture::{DIB_POOL_SLOTS, ScreenCapturer};
 use gh_win32::hotkey::UnifiedHotkeyManager;
 use gh_win32::hotkey_conflicts::HotkeyConflictAdvisor;
 use gh_win32::locale::Win32LocaleProvider;
@@ -341,41 +342,12 @@ async fn main() {
     // Create NavMiniHud and UnifiedHotkeyManager before wrapping in AppState
     let state_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::new(Mutex::new(None));
 
-    let state_slot_suppress = Arc::clone(&state_slot);
+    let suppress_ctx = Arc::new(HotkeySuppressContext::new(cfg.hotkey_suppress_conflicts));
+    let suppress_ctx_hook = Arc::clone(&suppress_ctx);
     let hotkey_mgr = Arc::new(UnifiedHotkeyManager::new(
         cfg.hotkey_suppress_conflicts,
         Some(Arc::new(move |_act: &str| {
-            let Some(st) = state_slot_suppress
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            else {
-                return false;
-            };
-            if !st
-                .config
-                .read()
-                .expect("config lock poisoned")
-                .hotkey_suppress_conflicts
-            {
-                return false;
-            }
-            let hwnd = st
-                .game_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .hwnd;
-            if let Some(hw) = hwnd
-                && WindowFinder::is_window_foreground(hw)
-            {
-                return true;
-            }
-            if let Some(hud_hw) = st.nav_hud.hwnd()
-                && WindowFinder::is_window_foreground(hud_hw)
-            {
-                return true;
-            }
-            false
+            suppress_ctx_hook.should_suppress()
         })),
     ));
 
@@ -496,6 +468,7 @@ async fn main() {
         audio: Arc::clone(&audio),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::clone(&hotkey_mgr),
+        suppress_ctx: Arc::clone(&suppress_ctx),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher,
         label_catalog,
@@ -960,7 +933,8 @@ async fn main() {
         }
     }
 
-    // Deterministic shutdown cleanup & Arc cycle breaking
+    // Deterministic shutdown cleanup: close topmost overlays & tray FIRST, bound all awaits/joins,
+    // and arm a hard watchdog so a wedged Win32/Tokio call can never leave a zombie mutex holder.
     let rec_opt = state
         .minimap_recorder
         .lock()
@@ -980,10 +954,28 @@ async fn main() {
         srec.join_timeout(Duration::from_secs(15));
     }
 
-    let _ = track_handle.await;
-    let _ = watch_handle.await;
-    let _ = update_handle.await;
+    let shutdown_done = Arc::new(AtomicBool::new(false));
+    let watchdog_done = Arc::clone(&shutdown_done);
+    let _ = std::thread::Builder::new()
+        .name("gh-shutdown-watchdog".to_owned())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !watchdog_done.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !watchdog_done.load(Ordering::Acquire) {
+                tracing::error!(
+                    "[Shutdown] Watchdog expired after 8s; forcing process exit to prevent zombie lock"
+                );
+                std::process::exit(0);
+            }
+        });
 
+    state.updater.cancel_download();
+    state.shutdown_radar();
+    state.mmap_overlay.close();
+    state.nav_hud.close();
+    state.hud_toast.close();
     if let Some(tray) = state
         .tray
         .lock()
@@ -992,10 +984,33 @@ async fn main() {
     {
         tray.close();
     }
+
+    let mut track_handle = track_handle;
+    if tokio::time::timeout(Duration::from_millis(1500), &mut track_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("[Shutdown] tracking_loop did not stop within 1500ms; aborting");
+        track_handle.abort();
+    }
+    let mut watch_handle = watch_handle;
+    if tokio::time::timeout(Duration::from_millis(1000), &mut watch_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("[Shutdown] config_watcher did not stop within 1000ms; aborting");
+        watch_handle.abort();
+    }
+    let mut update_handle = update_handle;
+    if tokio::time::timeout(Duration::from_millis(1000), &mut update_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("[Shutdown] update_scheduler did not stop within 1000ms; aborting");
+        update_handle.abort();
+    }
+
     state.lan_companion.stop_background();
-    state.shutdown_radar();
-    state.mmap_overlay.close();
-    state.nav_hud.close();
     state.guide_fetcher.stop();
     state.server.stop().await;
 
@@ -1008,7 +1023,6 @@ async fn main() {
 
     state.hotkey_mgr.stop();
     state.audio.close();
-    state.hud_toast.close();
     state.capturer.close();
     state.hd_provider.close();
     state.ug_provider.close();
@@ -1020,6 +1034,9 @@ async fn main() {
     if !state.server.should_skip_exit_update() {
         let _ = state.apply_pending_update_on_exit(false);
     }
+    shutdown_done.store(true, Ordering::Release);
+    // Avoid waiting forever on detached startup HTTP/spawn_blocking threads during Tokio drop.
+    std::process::exit(0);
 }
 
 #[cfg(test)]

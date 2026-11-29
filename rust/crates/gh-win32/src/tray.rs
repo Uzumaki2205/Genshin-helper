@@ -992,7 +992,16 @@ impl SystemTrayApp {
             thread_guard.take()
         };
         if let Some(h) = handle {
-            let _ = h.join();
+            if h.thread().id() == std::thread::current().id() {
+                return;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while !h.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
     }
 }

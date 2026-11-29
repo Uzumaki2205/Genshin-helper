@@ -1190,6 +1190,37 @@ impl DiagnosticManager {
             "hotkey_conflicts_summary": env_h.get("hotkey_conflicts_summary").cloned().unwrap_or_else(|| json!({})),
         });
 
+        let config_report = json!({
+            "hotkey_sync": cfg_snap.hotkey_sync,
+            "hotkey_switch": cfg_snap.hotkey_switch,
+            "hotkey_debug": cfg_snap.hotkey_debug,
+            "hotkey_nav_mark": cfg_snap.hotkey_nav_mark,
+            "hotkey_nav_undo": cfg_snap.hotkey_nav_undo,
+            "hotkey_nav_guide": cfg_snap.hotkey_nav_guide,
+            "hotkey_nav_guide_next": cfg_snap.hotkey_nav_guide_next,
+            "hotkey_nav_next": cfg_snap.hotkey_nav_next,
+            "hotkey_nav_layout": cfg_snap.hotkey_nav_layout,
+            "hotkey_nav_toggle": cfg_snap.hotkey_nav_toggle,
+            "hotkey_nav_unlock": cfg_snap.hotkey_nav_unlock,
+            "hotkey_radar_toggle": cfg_snap.hotkey_radar_toggle,
+            "hotkey_suppress_conflicts": cfg_snap.hotkey_suppress_conflicts,
+            "auto_sync_m": cfg_snap.auto_sync_m,
+            "minimap_tracking": cfg_snap.minimap_tracking,
+            "nav_hud_enabled": cfg_snap.nav_hud_enabled,
+            "nav_hud_position": cfg_snap.nav_hud_position,
+            "nav_hud_capture_visible": cfg_snap.nav_hud_capture_visible,
+            "nav_hud_guide_zoom_mode": cfg_snap.nav_hud_guide_zoom_mode,
+            "mmap_overlay_mode": cfg_snap.mmap_overlay_mode,
+            "radar_enabled": cfg_snap.radar_enabled,
+            "radar_zoom": cfg_snap.radar_zoom,
+            "radar_opacity": cfg_snap.radar_opacity,
+            "audio_enabled": cfg_snap.audio_enabled,
+            "audio_volume": cfg_snap.audio_volume,
+            "language": cfg_snap.language,
+            "chest_search_radius": cfg_snap.chest_search_radius,
+            "ws_port": cfg_snap.ws_port,
+        });
+
         let report_data = json!({
             "schema_version": 2,
             "timestamp": iso_ts,
@@ -1206,31 +1237,7 @@ impl DiagnosticManager {
             "cv_telemetry": cv_telemetry,
             "nav_state": nav_state,
             "engine_health": engine_health,
-            "config": {
-                "hotkey_sync": cfg_snap.hotkey_sync,
-                "hotkey_switch": cfg_snap.hotkey_switch,
-                "hotkey_debug": cfg_snap.hotkey_debug,
-                "hotkey_nav_mark": cfg_snap.hotkey_nav_mark,
-                "hotkey_nav_undo": cfg_snap.hotkey_nav_undo,
-                "hotkey_nav_guide": cfg_snap.hotkey_nav_guide,
-                "hotkey_nav_guide_next": cfg_snap.hotkey_nav_guide_next,
-                "hotkey_nav_next": cfg_snap.hotkey_nav_next,
-                "hotkey_nav_layout": cfg_snap.hotkey_nav_layout,
-                "hotkey_nav_toggle": cfg_snap.hotkey_nav_toggle,
-                "hotkey_suppress_conflicts": cfg_snap.hotkey_suppress_conflicts,
-                "auto_sync_m": cfg_snap.auto_sync_m,
-                "minimap_tracking": cfg_snap.minimap_tracking,
-                "nav_hud_enabled": cfg_snap.nav_hud_enabled,
-                "nav_hud_position": cfg_snap.nav_hud_position,
-                "nav_hud_capture_visible": cfg_snap.nav_hud_capture_visible,
-                "nav_hud_guide_zoom_mode": cfg_snap.nav_hud_guide_zoom_mode,
-                "mmap_overlay_mode": cfg_snap.mmap_overlay_mode,
-                "audio_enabled": cfg_snap.audio_enabled,
-                "audio_volume": cfg_snap.audio_volume,
-                "language": cfg_snap.language,
-                "chest_search_radius": cfg_snap.chest_search_radius,
-                "ws_port": cfg_snap.ws_port,
-            },
+            "config": config_report,
             "system": {
                 "os_name": os_env.os_name,
                 "os_build": os_env.build_number,
@@ -1942,6 +1949,24 @@ mod tests {
         assert!(bdir.join("07_pre_lost_frames").join("frame_00.png").is_file());
         assert!(bdir.join("07_pre_lost_frames").join("frame_02.png").is_file());
         assert!(bdir.join("07_pre_lost_frames").join("index.json").is_file());
+
+        let report_val: Value = serde_json::from_str(
+            &std::fs::read_to_string(bdir.join("03_report.json")).unwrap(),
+        )
+        .unwrap();
+        let cfg_rep = &report_val["config"];
+        for key in [
+            "radar_enabled",
+            "radar_zoom",
+            "radar_opacity",
+            "hotkey_radar_toggle",
+            "hotkey_nav_unlock",
+        ] {
+            assert!(
+                cfg_rep.get(key).is_some(),
+                "03_report.json config missing {key}"
+            );
+        }
 
         // Note-only save (create_zip = false) updates 05_user_note.txt WITHOUT creating .zip
         let note_only = mgr

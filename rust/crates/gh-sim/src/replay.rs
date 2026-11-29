@@ -19,7 +19,9 @@ use gh_app::diagnostics::{DiagnosticManager, MinimapPreLostRingBuffer};
 use gh_app::log_buffer::LogRingBuffer;
 use gh_app::mmap_view::{LocatorRegistrar, MMapViewEngine};
 use gh_app::session_recorder::{INITIAL_STATE_CALLBACK, NavFrameSnapshot, WEB_INPUTS_FILENAME};
-use gh_app::state::{AppState, GameState, NavMarkConfirm, RouteState, UiFrameSnapshot};
+use gh_app::state::{
+    AppState, GameState, HotkeySuppressContext, NavMarkConfirm, RouteState, UiFrameSnapshot,
+};
 use gh_app::tracking_loop::{
     LoopRuntimeState, PostTickContext, TickMode, TickParams, apply_tick_output,
     prepare_tick_locate, run_tick_worker,
@@ -814,6 +816,7 @@ fn build_offline_replay_state(
         audio: Arc::new(AudioFeedback::new(false, 0)),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
+        suppress_ctx: Arc::new(HotkeySuppressContext::new(false)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),
         label_catalog: offline_catalog,

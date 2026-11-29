@@ -1836,6 +1836,50 @@ impl NavigationController {
         self.clear_route_queue();
     }
 
+    /// Synchronizes collected state for collectible stops of the active `RouteDocument` without
+    /// altering non-route pins in `collected_ids`. Returns `true` if any route stop changed.
+    pub fn sync_route_marked_ids(&mut self, marked_ids: &[String]) -> bool {
+        let Some(ref doc) = self.active_route else {
+            return false;
+        };
+        let mut route_collectibles: HashSet<String> = HashSet::new();
+        for sec in &doc.sections {
+            for stop in &sec.stops {
+                if stop.kind == RouteStopKind::Collectible {
+                    route_collectibles.insert(stop.id.clone());
+                }
+            }
+        }
+        if route_collectibles.is_empty() {
+            return false;
+        }
+        let incoming: HashSet<&str> = marked_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut changed = false;
+        let mut any_unmarked = false;
+        for cid in route_collectibles {
+            if incoming.contains(cid.as_str()) {
+                if self.collected_ids.insert(cid) {
+                    changed = true;
+                }
+            } else if self.collected_ids.remove(&cid) {
+                changed = true;
+                any_unmarked = true;
+            }
+        }
+        if changed {
+            if any_unmarked {
+                self.route_index = 0;
+            }
+            let _ = self.sync_route_index_forward();
+        }
+        changed
+    }
+
     pub fn load_route_document(
         &mut self,
         doc: RouteDocument,
@@ -4871,5 +4915,88 @@ mod tests {
         assert!(nav.locked_target_pin().is_none());
         assert!(nav.user_locked_id().is_none());
         assert!(!nav.clear_user_locks());
+    }
+
+    #[test]
+    fn sync_route_marked_ids_updates_only_route_collectibles_and_advances_target() {
+        use crate::route_doc::{RouteSection, RouteSource, RouteStop};
+        let doc = RouteDocument {
+            title: "AppSample Test Route".to_owned(),
+            map_id: 2,
+            source: RouteSource {
+                provider: "appsample".to_owned(),
+                path_id: Some("100000076".to_owned()),
+                ..Default::default()
+            },
+            sections: vec![RouteSection {
+                index: 0,
+                name: "Section 1".to_owned(),
+                color: "#fde047".to_owned(),
+                stops: vec![
+                    RouteStop {
+                        id: "appsample:103581".to_owned(),
+                        kind: RouteStopKind::Teleport,
+                        lat: 100.0,
+                        lng: 100.0,
+                        label_id: 3,
+                        name: "Teleport".to_owned(),
+                        ..Default::default()
+                    },
+                    RouteStop {
+                        id: "appsample:103998".to_owned(),
+                        kind: RouteStopKind::Collectible,
+                        lat: 115.0,
+                        lng: 105.0,
+                        label_id: 845,
+                        name: "Monster 1".to_owned(),
+                        ..Default::default()
+                    },
+                    RouteStop {
+                        id: "appsample:103999".to_owned(),
+                        kind: RouteStopKind::Collectible,
+                        lat: 125.0,
+                        lng: 110.0,
+                        label_id: 845,
+                        name: "Monster 2".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                edges: vec![(0, 1), (1, 2)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut nav = NavigationController::new();
+        nav.collected_ids.insert("unrelated_pin".to_owned());
+        assert_eq!(nav.load_route_document(doc, None, &[]), Some(0));
+
+        // Teleport auto-passes -> targets Monster 1.
+        let _ = nav.advance_route_on_position(2, 100.0, 100.0);
+        assert_eq!(
+            nav.current_target().map(|p| p.id.as_str()),
+            Some("appsample:103998")
+        );
+
+        // Mark Monster 1 via web sync -> advances target to Monster 2, preserves unrelated pin.
+        assert!(nav.sync_route_marked_ids(&["appsample:103998".to_owned()]));
+        assert!(nav.collected_ids.contains("unrelated_pin"));
+        assert!(nav.is_route_stop_done("appsample:103998"));
+        assert_eq!(
+            nav.current_target().map(|p| p.id.as_str()),
+            Some("appsample:103999")
+        );
+
+        // Repeated identical call is a no-op.
+        assert!(!nav.sync_route_marked_ids(&["appsample:103998".to_owned()]));
+
+        // Unmark Monster 1 -> rewinds target back to Monster 1.
+        assert!(nav.sync_route_marked_ids(&[]));
+        assert!(nav.collected_ids.contains("unrelated_pin"));
+        assert!(!nav.is_route_stop_done("appsample:103998"));
+        assert_eq!(
+            nav.current_target().map(|p| p.id.as_str()),
+            Some("appsample:103998")
+        );
     }
 }

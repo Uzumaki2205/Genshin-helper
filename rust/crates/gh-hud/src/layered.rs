@@ -10,7 +10,7 @@ use gh_win32::game_settings::refresh_exclude_from_capture;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -718,10 +718,25 @@ struct HostShared {
     state: Mutex<HostMutable>,
     ready_cv: Condvar,
     state_cv: Condvar,
+    hwnd_atomic: AtomicIsize,
+    closed_atomic: AtomicBool,
     capture_visible: AtomicBool,
     wda_refresh_count: AtomicUsize,
     config: LayeredWindowConfig,
     class_name: String,
+}
+
+pub(crate) fn join_with_timeout(handle: JoinHandle<()>, timeout: Duration) {
+    if handle.thread().id() == thread::current().id() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
 }
 
 /// Safe UI-thread context passed to `LayeredHandler` callbacks inside `wndproc`.
@@ -1067,6 +1082,16 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_ID_WDA_REFRESH {
+                if state.inner.shared.closed_atomic.load(Ordering::Acquire) {
+                    if state.inner.wda_timer_active {
+                        // SAFETY: Valid HWND on owning UI thread.
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_ID_WDA_REFRESH);
+                        }
+                        state.inner.wda_timer_active = false;
+                    }
+                    return LRESULT(0);
+                }
                 state.inner.apply_wda(hwnd);
                 if state.inner.visible {
                     // SAFETY: Re-asserts topmost z-order without activating or moving.
@@ -1410,6 +1435,8 @@ impl LayeredWindowHost {
                 }),
                 ready_cv: Condvar::new(),
                 state_cv: Condvar::new(),
+                hwnd_atomic: AtomicIsize::new(0),
+                closed_atomic: AtomicBool::new(false),
                 capture_visible: AtomicBool::new(initial_cap),
                 wda_refresh_count: AtomicUsize::new(0),
                 config,
@@ -1611,13 +1638,16 @@ impl LayeredWindowHost {
 
         let closed_during_startup = {
             let mut guard = shared.state.lock().expect("layered host lock poisoned");
-            if guard.closed {
+            if guard.closed || shared.closed_atomic.load(Ordering::Acquire) {
                 guard.hwnd = 0;
+                shared.hwnd_atomic.store(0, Ordering::Release);
                 guard.ready_done = true;
                 shared.ready_cv.notify_all();
                 true
             } else {
-                guard.hwnd = hwnd.0 as isize;
+                let raw_hwnd = hwnd.0 as isize;
+                guard.hwnd = raw_hwnd;
+                shared.hwnd_atomic.store(raw_hwnd, Ordering::Release);
                 guard.ready_done = true;
                 shared.ready_cv.notify_all();
                 false
@@ -1644,6 +1674,7 @@ impl LayeredWindowHost {
 
         let mut guard = shared.state.lock().expect("layered host lock poisoned");
         guard.hwnd = 0;
+        shared.hwnd_atomic.store(0, Ordering::Release);
         guard.visible = false;
         guard.state_seq = guard.state_seq.wrapping_add(1);
         drop(guard);
@@ -1714,12 +1745,7 @@ impl LayeredWindowHost {
     }
 
     pub fn raw_hwnd(&self) -> Option<isize> {
-        let hwnd = self
-            .shared
-            .state
-            .lock()
-            .expect("layered host lock poisoned")
-            .hwnd;
+        let hwnd = self.shared.hwnd_atomic.load(Ordering::Acquire);
         (hwnd != 0).then_some(hwnd)
     }
 
@@ -1778,6 +1804,7 @@ impl LayeredWindowHost {
 
     /// Cleanly tears down the layered window, releases all GDI surfaces, and joins the UI thread.
     pub fn close(&self) {
+        self.shared.closed_atomic.store(true, Ordering::Release);
         let hwnd = {
             let mut guard = self.shared.state.lock().expect("layered host lock poisoned");
             guard.closed = true;
@@ -1800,8 +1827,9 @@ impl LayeredWindowHost {
             .expect("layered thread lock poisoned")
             .take();
         if let Some(h) = handle {
-            let _ = h.join();
+            join_with_timeout(h, Duration::from_millis(1500));
         }
+        self.shared.hwnd_atomic.store(0, Ordering::Release);
         let mut guard = self.shared.state.lock().expect("layered host lock poisoned");
         guard.hwnd = 0;
         guard.visible = false;

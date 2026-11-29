@@ -401,6 +401,7 @@
     40: '/frost_moon/'
   };
   const APPSAMPLE_LANDMARK_TYPES = new Set(['o2', 'o3', 'o154', 'entrance']);
+  const APPSAMPLE_TELEPORT_TYPES = new Set(['o2', 'o3', 'o154']);
   const APPSAMPLE_LANG_PREFIX_RE = /^\/(zh|ko|ja|ru|pt|es|id|fr|de)(?:\/|$)/i;
 
   // Mirrors the AppSample page: comments (and with them the summary and screenshots) show for
@@ -500,6 +501,234 @@
       if (fallbackMatch) return fallbackMatch;
     }
     return null;
+  }
+
+  function appsampleFindCatalogMarkerAt(ctx, mapId, pos) {
+    if (!ctx || !ctx.catalog || !pos) return null;
+    const px = Number(pos.x);
+    const py = Number(pos.y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+    const pool = ctx.catalog.officialMarkers || ctx.catalog.allMarkers || [];
+    let best = null;
+    let bestDist = 1e-4;
+    for (const m of pool) {
+      if (!m || m.id === undefined || !m.position) continue;
+      if (m.mapId !== undefined && Number(m.mapId) !== Number(mapId)) continue;
+      const mx = Number(m.position.x);
+      const my = Number(m.position.y);
+      if (!Number.isFinite(mx) || !Number.isFinite(my)) continue;
+      const d = Math.hypot(mx - px, my - py);
+      if (d < bestDist) {
+        bestDist = d;
+        best = m;
+      }
+    }
+    return best;
+  }
+
+  function appsampleResolveRouteRecord(ctx, routeId) {
+    const rid = String(routeId || '').trim();
+    if (!rid || !ctx) return null;
+    try {
+      if (ctx.appCtx && ctx.appCtx.userMarkers && typeof ctx.appCtx.userMarkers.get === 'function') {
+        const entry = ctx.appCtx.userMarkers.get(rid);
+        const rec = entry && (entry.marker || entry);
+        if (rec && rec.type === 'route') return rec;
+      }
+    } catch (e) {}
+    try {
+      const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
+      for (const list of [st.community, st.mine]) {
+        if (!Array.isArray(list)) continue;
+        const found = list.find((r) => r && String(r.id) === rid && r.type === 'route');
+        if (found) return found;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function buildAppSampleRouteDocument(ctx, rec, tf, curMapId) {
+    if (!ctx || !rec || !tf) return null;
+    const routeId = String(rec.id || '').trim();
+    const mapId = Number(rec.mapId || curMapId || 2);
+    if (!routeId || !Number.isFinite(mapId)) return null;
+
+    const rawPts = (rec.props && Array.isArray(rec.props.points)) ? rec.props.points : [];
+    const orderedRaw = [];
+    const firstPt = rawPts[0];
+    if (rec.position && Number.isFinite(Number(rec.position.x)) && Number.isFinite(Number(rec.position.y))) {
+      const sx = Number(rec.position.x);
+      const sy = Number(rec.position.y);
+      const startMarker = appsampleFindCatalogMarkerAt(ctx, mapId, { x: sx, y: sy });
+      if (startMarker) {
+        const smId = String(startMarker.id);
+        const sameAsFirst = firstPt && firstPt.markerId !== undefined && String(firstPt.markerId) === smId;
+        if (!sameAsFirst) {
+          orderedRaw.push({
+            x: sx,
+            y: sy,
+            markerId: smId,
+            markerType: String(startMarker.type || '')
+          });
+        }
+      } else {
+        const fx = firstPt ? Number(firstPt.x) : NaN;
+        const fy = firstPt ? Number(firstPt.y) : NaN;
+        const distFirst = (Number.isFinite(fx) && Number.isFinite(fy)) ? Math.hypot(fx - sx, fy - sy) : Infinity;
+        if (distFirst > 1e-5) {
+          orderedRaw.push({ x: sx, y: sy });
+        }
+      }
+    }
+    for (const pt of rawPts) {
+      if (!pt) continue;
+      orderedRaw.push(pt);
+    }
+    if (orderedRaw.length === 0) return null;
+
+    const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
+    const foundSet = st.found instanceof Set ? st.found : new Set(Array.isArray(st.found) ? st.found : []);
+    const markedSet = new Set();
+    const routeStopRawSet = new Set();
+    const communityMap = new Map();
+    const convertedStops = [];
+
+    for (let idx = 0; idx < orderedRaw.length; idx++) {
+      const pt = orderedRaw[idx];
+      const px = Number(pt.x);
+      const py = Number(pt.y);
+      if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+      const canon = CT.leafletToCanonical(tf, py, px);
+      if (!canon || !Number.isFinite(canon.lat) || !Number.isFinite(canon.lng)) continue;
+
+      const rawId = (pt.markerId !== undefined && pt.markerId !== null && String(pt.markerId).trim() !== '')
+        ? String(pt.markerId).trim()
+        : '';
+
+      if (rawId) {
+        const m = (ctx.catalog && typeof ctx.catalog.get === 'function') ? ctx.catalog.get(rawId) : null;
+        const typeCode = String(pt.markerType || (m && m.type) || '');
+        const lid = appsampleParseLabelId(typeCode) || 0;
+        const isTeleport = APPSAMPLE_TELEPORT_TYPES.has(typeCode);
+        const ugFloor = (m && m.layer && typeof m.layer === 'object' && Number(m.layer.floorId) > 0)
+          ? Number(m.layer.floorId)
+          : 0;
+        let imgUrl = '';
+        try {
+          if (m && ctx.catalog && typeof ctx.catalog.markerImageUrl === 'function') {
+            const rawImg = String(ctx.catalog.markerImageUrl(m) || '');
+            if (rawImg.startsWith('https://')) imgUrl = rawImg;
+          }
+        } catch (e) {}
+        const catName = appsampleCategoryLabel(ctx, typeCode);
+        const fullId = `appsample:${rawId}`;
+        if (!isTeleport) {
+          routeStopRawSet.add(rawId);
+          if (foundSet.has(rawId)) markedSet.add(fullId);
+          if (m && appsampleHasCommunityGuide(ctx, m) && typeCode) {
+            communityMap.set(fullId, typeCode);
+          }
+        }
+        convertedStops.push({
+          id: fullId,
+          kind: isTeleport ? 'teleport' : 'collectible',
+          lat: canon.lat,
+          lng: canon.lng,
+          label_id: lid,
+          floor_id: ugFloor > 0 ? String(ugFloor) : null,
+          floor_name: ugFloor > 0 ? 'B1' : '',
+          is_underground: ugFloor > 0,
+          name: String((m && (m.title || m.name)) || catName || (isTeleport ? 'Teleport' : `Pin ${rawId}`)),
+          note: (m && typeof m.description === 'string') ? m.description.trim() : '',
+          img_url: imgUrl,
+          video_url: ''
+        });
+      } else {
+        convertedStops.push({
+          id: `appsample:route:${routeId}:wp:${idx}`,
+          kind: 'waypoint',
+          lat: canon.lat,
+          lng: canon.lng,
+          label_id: 0,
+          floor_id: null,
+          floor_name: '',
+          is_underground: false,
+          name: `Waypoint ${idx + 1}`,
+          note: '',
+          img_url: '',
+          video_url: ''
+        });
+      }
+    }
+
+    if (convertedStops.length === 0) return null;
+
+    const rawSections = [];
+    let curStops = [];
+    let hasNonTeleport = false;
+    const pushSection = (stopsList) => {
+      if (!stopsList || stopsList.length === 0) return;
+      const edges = [];
+      for (let i = 0; i < stopsList.length - 1; i++) {
+        edges.push([i, i + 1]);
+      }
+      rawSections.push({
+        index: rawSections.length,
+        name: '',
+        color: '',
+        stops: stopsList,
+        edges
+      });
+    };
+
+    for (const stop of convertedStops) {
+      if (stop.kind === 'teleport') {
+        if (hasNonTeleport) {
+          pushSection(curStops);
+          curStops = [stop];
+          hasNonTeleport = false;
+        } else if (curStops.length === 0) {
+          curStops.push(stop);
+        } else {
+          curStops[curStops.length - 1] = stop;
+        }
+      } else {
+        if (curStops.length > 0 && curStops[curStops.length - 1].id === stop.id) {
+          continue;
+        }
+        curStops.push(stop);
+        hasNonTeleport = true;
+      }
+    }
+    if (curStops.length > 0 && (hasNonTeleport || rawSections.length === 0)) {
+      pushSection(curStops);
+    }
+    if (rawSections.length === 0) return null;
+
+    const communitySources = Array.from(communityMap.entries()).map(([pin_id, type_code]) => ({
+      pin_id,
+      type_code
+    }));
+
+    return {
+      doc: {
+        format: 'genshin-helper-route',
+        version: 1,
+        title: String(rec.title || `AppSample Route #${routeId}`).trim(),
+        description: String(rec.body || '').trim(),
+        map_id: mapId,
+        source: {
+          provider: 'appsample',
+          path_id: routeId,
+          share_url: `${window.location.origin}${window.location.pathname}?m=${encodeURIComponent(routeId)}`,
+          author: rec.ownerName ? String(rec.ownerName).trim() : undefined
+        },
+        sections: rawSections
+      },
+      markedIds: Array.from(markedSet),
+      communitySources,
+      routeStopRawIds: Array.from(routeStopRawSet)
+    };
   }
 
   const AppSampleAdapter = {
@@ -674,21 +903,43 @@
         let prevTypes = Array.isArray(initSt.types) ? initSt.types.join(',') : '';
         let prevFound = initSt.found instanceof Set ? initSt.found.size : (Array.isArray(initSt.found) ? initSt.found.length : 0);
         let prevMap = String(initSt.mapKey || '');
+        let prevRoute = initSt.shownRouteId !== undefined && initSt.shownRouteId !== null ? String(initSt.shownRouteId) : '';
+        let prevCommLen = Array.isArray(initSt.community) ? initSt.community.length : 0;
+        let prevMineLen = Array.isArray(initSt.mine) ? initSt.mine.length : 0;
         return ctx.store.subscribe((state) => {
           const tSig = Array.isArray(state && state.types) ? state.types.join(',') : '';
           const fSize = state && state.found instanceof Set ? state.found.size : (Array.isArray(state && state.found) ? state.found.length : 0);
           const mKey = String((state && state.mapKey) || '');
-          if (tSig !== prevTypes || fSize !== prevFound || mKey !== prevMap) {
-            const mapChanged = mKey !== prevMap;
-            const filterChanged = tSig !== prevTypes || mapChanged;
+          const rId = state && state.shownRouteId !== undefined && state.shownRouteId !== null ? String(state.shownRouteId) : '';
+          const cLen = Array.isArray(state && state.community) ? state.community.length : 0;
+          const mineLen = Array.isArray(state && state.mine) ? state.mine.length : 0;
+          const foundChanged = fSize !== prevFound;
+          const mapChanged = mKey !== prevMap;
+          const filterChanged = tSig !== prevTypes || mapChanged;
+          const routeChanged = rId !== prevRoute || (Boolean(rId) && (cLen !== prevCommLen || mineLen !== prevMineLen));
+          if (filterChanged || foundChanged || routeChanged) {
             prevTypes = tSig;
             prevFound = fSize;
             prevMap = mKey;
-            onChange({ filterChanged, mapChanged });
+            prevRoute = rId;
+            prevCommLen = cLen;
+            prevMineLen = mineLen;
+            onChange({ filterChanged, mapChanged, routeChanged, foundChanged });
           }
         });
       }
       return null;
+    },
+    getActiveNativeRoute(ctx) {
+      const st = ctx && ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : null;
+      const shownId = st && st.shownRouteId !== undefined && st.shownRouteId !== null
+        ? String(st.shownRouteId).trim()
+        : '';
+      if (!shownId) return null;
+      return {
+        routeId: shownId,
+        record: appsampleResolveRouteRecord(ctx, shownId)
+      };
     },
     async markPin(ctx, rawId, action) {
       const targetId = String(rawId || '').trim();
@@ -872,6 +1123,12 @@
   let activeCtx = null;
   let activeTspRoute = null;
   let activeWebRoute = null;
+  let lastSyncedNativeRouteSig = '';
+  let lastObservedNativeRouteId = '';
+  let userClearedNativeRouteId = '';
+  let lastSyncedNativeFoundSig = '';
+  let nativeRouteStopRawIds = [];
+  let nativeRouteSyncInFlight = false;
   let routeInspecting = false;
   let tspSvgEl = null;
   let tspMoveHandler = null;
@@ -1016,6 +1273,8 @@
         border-color: rgba(238, 130, 125, 0.65); background: rgba(127, 29, 29, 0.85); color: #FDE8E8;
       }
       body.gh-has-route-bar #gh-mini-toast { top: 62px; }
+      body.gh-appsample-native-route #gh-route-bar { top: 56px; }
+      body.gh-has-route-bar.gh-appsample-native-route #gh-mini-toast { top: 104px; }
       .gh-tsp-route-svg {
         position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; z-index: 450;
       }
@@ -1285,9 +1544,14 @@
     lastObservedMapId = activeAdapter.getCurrentMapId(activeCtx);
     bindDragUnpin(activeCtx);
     if (typeof activeAdapter.subscribe === 'function') {
-      storeUnsub = activeAdapter.subscribe(activeCtx, ({ filterChanged, mapChanged }) => {
+      storeUnsub = activeAdapter.subscribe(activeCtx, ({ filterChanged, mapChanged, routeChanged, foundChanged }) => {
         if (mapChanged) {
           syncRouteOverlayForMapChange(activeCtx);
+        }
+        if (routeChanged) {
+          syncNativeProviderRoute(activeCtx);
+        } else if (foundChanged) {
+          syncNativeRouteMarkedIds(activeCtx);
         }
         pushNearbyPins(activeCtx, { force: true, filterChanged: Boolean(filterChanged), userInitiated: true });
       });
@@ -1321,7 +1585,9 @@
         CT.setTransform(activeAdapter.id, mapId, resp.data.transform);
         lastCalibratedKey = key;
         pushNearbyPins(ctx, { force: true, filterChanged: false, userInitiated: false });
-        if (activeWebRoute && activeWebRoute.active) {
+        if (typeof activeAdapter.getActiveNativeRoute === 'function' && activeAdapter.getActiveNativeRoute(ctx)) {
+          syncNativeProviderRoute(ctx, { force: true, preserveSection: true, silent: true });
+        } else if (activeWebRoute && activeWebRoute.active) {
           renderWebRouteOverlay(ctx, activeWebRoute);
         } else if (activeTspRoute) {
           drawRouteOverlaySvg(ctx, activeTspRoute, 'tsp');
@@ -2112,6 +2378,9 @@
     stopBtn.className = 'gh-route-btn is-stop';
     stopBtn.textContent = tr('page.route.stop_btn', null, 'Stop');
     stopBtn.addEventListener('click', () => {
+      if (lastObservedNativeRouteId) {
+        userClearedNativeRouteId = lastObservedNativeRouteId;
+      }
       extRequest('/route', { method: 'POST', body: { action: 'clear' } })
         .then((resp) => {
           const res = resp && resp.ok ? resp.data : null;
@@ -2152,8 +2421,137 @@
         if (res && res.active) {
           handleRouteUpdatedEvent(res, { fit: false });
         }
+        const ctx = getLiveContext();
+        if (ctx) {
+          syncNativeProviderRoute(ctx);
+        }
       })
       .catch(() => {});
+  }
+
+  function syncNativeRouteMarkedIds(ctx) {
+    if (!ctx || !activeAdapter.isAlive(ctx)) return;
+    if (!activeWebRoute || !activeWebRoute.active || activeWebRoute.provider !== activeAdapter.id) return;
+    if (!Array.isArray(nativeRouteStopRawIds) || nativeRouteStopRawIds.length === 0) return;
+    const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : null;
+    if (!st) return;
+    const foundSet = st.found instanceof Set ? st.found : new Set(Array.isArray(st.found) ? st.found : []);
+    const markedIds = [];
+    for (const rawId of nativeRouteStopRawIds) {
+      if (foundSet.has(rawId)) markedIds.push(`${activeAdapter.id}:${rawId}`);
+    }
+    const foundSig = markedIds.join(',');
+    if (foundSig === lastSyncedNativeFoundSig) return;
+    lastSyncedNativeFoundSig = foundSig;
+    extRequest('/route', {
+      method: 'POST',
+      body: { action: 'sync_marked', marked_ids: markedIds }
+    })
+      .then((resp) => {
+        const res = resp && resp.ok ? resp.data : null;
+        if (res && res.active) {
+          handleRouteUpdatedEvent(res, { fit: false });
+        }
+      })
+      .catch(() => {});
+  }
+
+  async function syncNativeProviderRoute(ctx, opts = {}) {
+    if (!ctx || !activeAdapter.isAlive(ctx) || typeof activeAdapter.getActiveNativeRoute !== 'function') {
+      return false;
+    }
+    const activeInfo = activeAdapter.getActiveNativeRoute(ctx);
+    try {
+      if (document.body) {
+        document.body.classList.toggle('gh-appsample-native-route', activeAdapter.id === 'appsample' && Boolean(activeInfo));
+      }
+    } catch (e) {}
+
+    if (!activeInfo) {
+      const hadNative = Boolean(lastObservedNativeRouteId || lastSyncedNativeRouteSig);
+      lastObservedNativeRouteId = '';
+      userClearedNativeRouteId = '';
+      lastSyncedNativeRouteSig = '';
+      lastSyncedNativeFoundSig = '';
+      nativeRouteStopRawIds = [];
+      if (hadNative && activeWebRoute && activeWebRoute.active && activeWebRoute.provider === activeAdapter.id) {
+        try {
+          const resp = await extRequest('/route', { method: 'POST', body: { action: 'clear' } });
+          const res = resp && resp.ok ? resp.data : null;
+          handleRouteUpdatedEvent(res || { active: false });
+        } catch (e) {}
+      }
+      return false;
+    }
+
+    if (activeInfo.routeId !== lastObservedNativeRouteId) {
+      userClearedNativeRouteId = '';
+      lastObservedNativeRouteId = activeInfo.routeId;
+    }
+    if (!opts.ignoreStopSuppression && userClearedNativeRouteId === activeInfo.routeId) {
+      return false;
+    }
+    if (!activeInfo.record) {
+      return false;
+    }
+
+    const curMapId = activeAdapter.getCurrentMapId(ctx);
+    if (activeInfo.record.mapId !== undefined && Number(activeInfo.record.mapId) !== curMapId) {
+      return false;
+    }
+    const tf = CT.getTransform(activeAdapter.id, curMapId);
+    if (!tf) return false;
+
+    const built = buildAppSampleRouteDocument(ctx, activeInfo.record, tf, curMapId);
+    if (!built || !built.doc || !Array.isArray(built.doc.sections) || built.doc.sections.length === 0) {
+      return false;
+    }
+
+    const sig = `${activeAdapter.id}:${curMapId}:${activeInfo.routeId}:${built.doc.sections.length}:${tf.source || 'seed'}`;
+    if (!opts.force && sig === lastSyncedNativeRouteSig && activeWebRoute && activeWebRoute.active && activeWebRoute.provider === activeAdapter.id) {
+      syncNativeRouteMarkedIds(ctx);
+      return true;
+    }
+    if (nativeRouteSyncInFlight) return false;
+    nativeRouteSyncInFlight = true;
+    try {
+      if (!opts.silent) {
+        reportTabVisibility(true, false);
+      }
+      const resp = await extRequest('/route', {
+        method: 'POST',
+        body: {
+          action: 'load',
+          document: built.doc,
+          marked_ids: built.markedIds,
+          community_sources: built.communitySources,
+          preserve_section: Boolean(opts.preserveSection),
+          silent: Boolean(opts.silent)
+        }
+      });
+      const res = resp && resp.ok ? resp.data : null;
+      if (res && res.active) {
+        lastSyncedNativeRouteSig = sig;
+        nativeRouteStopRawIds = built.routeStopRawIds;
+        lastSyncedNativeFoundSig = built.markedIds.join(',');
+        userClearedNativeRouteId = '';
+        handleRouteUpdatedEvent(res, { fit: false });
+        if (!opts.silent) {
+          const capturedTitle = String(res.title || built.doc.title || 'Route');
+          const capturedSecs = Number(res.section_count || built.doc.sections.length || 1);
+          showLocalizedToast(
+            'page.route.captured_hint',
+            { title: capturedTitle, sections: capturedSecs },
+            `Synced route: ${capturedTitle} (${capturedSecs} sections) — Press M in-game for overlay`
+          );
+        }
+        return true;
+      }
+    } catch (e) {
+    } finally {
+      nativeRouteSyncInFlight = false;
+    }
+    return false;
   }
 
   function showDiagnosticNoteModal(folderName, hasWorldCoords = true, reason = '', meta = {}) {
@@ -3031,6 +3429,7 @@
     if (ctx) {
       syncRouteOverlayForMapChange(ctx);
       ensureCalibrated(ctx);
+      syncNativeProviderRoute(ctx);
       reportState();
       pushNearbyPins(ctx, { force: false, userInitiated: false });
     }
@@ -3088,6 +3487,7 @@
     },
     getActiveRoute: () => activeWebRoute,
     syncRouteOverlay: () => syncRouteOverlayForMapChange(getLiveContext()),
+    syncNativeRoute: () => syncNativeProviderRoute(getLiveContext(), { force: true }),
     getLanguage: () => (window.GHI18n ? window.GHI18n.getLang() : 'en'),
     setLanguage: (lang) => {
       if (window.GHI18n && typeof window.GHI18n.setLang === 'function') {
@@ -3136,7 +3536,12 @@
       routeBarEl.parentNode.removeChild(routeBarEl);
     }
     routeBarEl = null;
-    try { if (document.body) document.body.classList.remove('gh-has-route-bar'); } catch (e) {}
+    try {
+      if (document.body) {
+        document.body.classList.remove('gh-has-route-bar');
+        document.body.classList.remove('gh-appsample-native-route');
+      }
+    } catch (e) {}
     cleanupMapOverlays();
   };
 })();

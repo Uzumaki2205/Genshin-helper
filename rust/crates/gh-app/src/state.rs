@@ -37,6 +37,7 @@ use gh_hud::radar_map::{
     RadarScene, RadarTargetHint, parse_radar_pins_payload,
 };
 use gh_hud::toast::{HudToastOverlay, ToastKind};
+use gh_net::community_guide::CommunitySource;
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
 use gh_net::pin_guide::{
@@ -55,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime};
 use tokio::sync::watch;
@@ -295,6 +296,63 @@ pub fn read_config_file_stamp(path: &std::path::Path) -> Option<(SystemTime, u64
     Some((mtime, meta.len()))
 }
 
+/// Lock-free foreground/suppression state read synchronously inside `WH_KEYBOARD_LL`.
+/// Zero locks or heap allocations so OS hook callbacks never risk `LowLevelHooksTimeout`.
+#[derive(Debug, Default)]
+pub struct HotkeySuppressContext {
+    suppress_enabled: AtomicBool,
+    game_hwnd: AtomicIsize,
+    nav_hud_hwnd: AtomicIsize,
+    radar_hwnd: AtomicIsize,
+}
+
+impl HotkeySuppressContext {
+    pub fn new(suppress_enabled: bool) -> Self {
+        Self {
+            suppress_enabled: AtomicBool::new(suppress_enabled),
+            game_hwnd: AtomicIsize::new(0),
+            nav_hud_hwnd: AtomicIsize::new(0),
+            radar_hwnd: AtomicIsize::new(0),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.suppress_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.suppress_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_game_hwnd(&self, hwnd: Option<isize>) {
+        self.game_hwnd.store(hwnd.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn set_nav_hud_hwnd(&self, hwnd: Option<isize>) {
+        self.nav_hud_hwnd.store(hwnd.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn set_radar_hwnd(&self, hwnd: Option<isize>) {
+        self.radar_hwnd.store(hwnd.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn should_suppress(&self) -> bool {
+        if !self.suppress_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let game = self.game_hwnd.load(Ordering::Acquire);
+        if game != 0 && WindowFinder::is_window_foreground(game) {
+            return true;
+        }
+        let hud = self.nav_hud_hwnd.load(Ordering::Acquire);
+        if hud != 0 && WindowFinder::is_window_foreground(hud) {
+            return true;
+        }
+        let radar = self.radar_hwnd.load(Ordering::Acquire);
+        radar != 0 && WindowFinder::is_window_foreground(radar)
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub config_path: PathBuf,
@@ -333,6 +391,7 @@ pub struct AppState {
     pub audio: Arc<AudioFeedback>,
     pub tray: Mutex<Option<Arc<SystemTrayApp>>>,
     pub hotkey_mgr: Arc<UnifiedHotkeyManager>,
+    pub suppress_ctx: Arc<HotkeySuppressContext>,
     pub conflict_advisor: Arc<HotkeyConflictAdvisor>,
     pub guide_fetcher: PinGuideFetcher,
     pub label_catalog: HoYoLABLabelCatalog,
@@ -579,6 +638,8 @@ impl AppState {
             let out = mutator(&mut cfg);
             (cfg.clone(), out)
         };
+        self.suppress_ctx
+            .set_enabled(cfg_clone.hotkey_suppress_conflicts);
         let save_res = self.save_config_locked(&cfg_clone);
         (cfg_clone, out, save_res)
     }
@@ -1081,7 +1142,9 @@ impl AppState {
             }
             "load" | "import" => {
                 let doc = parse_route_auto(payload, Some(&self.maps_db))?;
-                let sec_idx = json_i64(req.get("section_index"))
+                let preserve_section = json_truthy(req.get("preserve_section"), false);
+                let silent = json_truthy(req.get("silent"), false);
+                let mut sec_idx = json_i64(req.get("section_index"))
                     .filter(|&v| v >= 0)
                     .map(|v| v as usize);
                 let mut marked: Vec<String> = req
@@ -1094,6 +1157,22 @@ impl AppState {
                     })
                     .unwrap_or_default();
 
+                if let Some(sources) = req.get("community_sources").and_then(Value::as_array) {
+                    for src_val in sources {
+                        let pin_id = json_str_trimmed(src_val.get("pin_id"));
+                        let doc_id = pin_id
+                            .strip_prefix("appsample:")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let type_code = json_str_trimmed(src_val.get("type_code"));
+                        if let Some(doc_id) = doc_id
+                            && let Some(source) = CommunitySource::appsample(&type_code, doc_id)
+                        {
+                            self.guide_fetcher.register_community_source(&pin_id, source);
+                        }
+                    }
+                }
+
                 {
                     let mut rs = self.route_state.lock().unwrap_or_else(|e| e.into_inner());
                     rs.legs.clear();
@@ -1101,12 +1180,50 @@ impl AppState {
                 }
                 let st = {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                    if sec_idx.is_none()
+                        && preserve_section
+                        && let Some((cur_doc, cur_sec)) = nav.active_route_doc()
+                        && cur_doc.source.provider == doc.source.provider
+                        && cur_doc.source.path_id == doc.source.path_id
+                        && !doc.sections.is_empty()
+                    {
+                        sec_idx = Some(cur_sec.min(doc.sections.len().saturating_sub(1)));
+                    }
                     marked.extend(nav.collected_ids.iter().cloned());
                     nav.load_route_document(doc, sec_idx, &marked);
                     nav.route_status_json()
                 };
                 self.push_route_state_update(&st);
-                self.notify_route_loaded_in_game(&st);
+                if !silent {
+                    self.notify_route_loaded_in_game(&st);
+                }
+                Ok(st)
+            }
+            "sync_marked" => {
+                let marked: Vec<String> = req
+                    .get("marked_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let changed = {
+                    let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                    nav.sync_route_marked_ids(&marked)
+                };
+                if changed {
+                    self.maybe_notify_route_section_completion();
+                }
+                let st = self
+                    .nav_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .route_status_json();
+                if changed {
+                    self.push_route_state_update(&st);
+                }
                 Ok(st)
             }
             "section" => {
@@ -1724,8 +1841,22 @@ impl AppState {
     }
 
     pub fn set_nav_hud(&self, payload: &Value) -> CoreResult<Value> {
+        #[derive(Default)]
+        struct NavHudApplyPlan {
+            custom_pos_set: Option<Option<[f64; 2]>>,
+            position_set: Option<(String, Option<[f64; 2]>)>,
+            force_edit_true_on_custom: bool,
+            edit_req_toggle: bool,
+            edit_req_set: Option<bool>,
+            capture_visible_set: Option<bool>,
+            guide_zoom_set: Option<String>,
+            hide_mmap: bool,
+        }
+
         let req = payload.as_object().cloned().unwrap_or_default();
-        let (cfg_clone, edit_mode, _) = self.mutate_and_save_config(|cfg| {
+        let (cfg_clone, plan, _) = self.mutate_and_save_config(|cfg| {
+            let mut plan = NavHudApplyPlan::default();
+
             if let Some(v) = req.get("enabled").or_else(|| req.get("nav_hud_enabled"))
                 && !v.is_null()
             {
@@ -1744,7 +1875,7 @@ impl AppState {
                     None
                 };
                 cfg.nav_hud_custom_pos = parsed;
-                self.nav_hud.set_custom_position(parsed);
+                plan.custom_pos_set = Some(parsed);
             }
 
             if let Some(pos_raw) = req
@@ -1758,14 +1889,14 @@ impl AppState {
                         if cfg.nav_hud_position == "custom" {
                             cfg.nav_hud_position = "under_minimap".to_owned();
                         }
-                        self.nav_hud
-                            .set_position_mode(&cfg.nav_hud_position, cfg.nav_hud_custom_pos);
-                        self.nav_hud.set_edit_mode(true);
+                        plan.position_set =
+                            Some((cfg.nav_hud_position.clone(), cfg.nav_hud_custom_pos));
+                        plan.force_edit_true_on_custom = true;
                     } else {
                         let parsed = NavMiniHud::norm_position_mode(Some(&norm));
                         cfg.nav_hud_position = parsed.as_str().to_owned();
-                        self.nav_hud
-                            .set_position_mode(&cfg.nav_hud_position, cfg.nav_hud_custom_pos);
+                        plan.position_set =
+                            Some((cfg.nav_hud_position.clone(), cfg.nav_hud_custom_pos));
                     }
                 }
             }
@@ -1775,12 +1906,9 @@ impl AppState {
                     .as_str()
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("toggle"))
                 {
-                    let editing = self.nav_hud.toggle_edit_mode();
-                    self.set_radar_edit_mode(editing);
+                    plan.edit_req_toggle = true;
                 } else {
-                    let want = json_truthy(Some(edit_req), false);
-                    self.nav_hud.set_edit_mode(want);
-                    self.set_radar_edit_mode(want);
+                    plan.edit_req_set = Some(json_truthy(Some(edit_req), false));
                 }
             }
 
@@ -1791,17 +1919,7 @@ impl AppState {
             {
                 let vis = json_truthy(Some(cap_req), false);
                 cfg.nav_hud_capture_visible = vis;
-                self.nav_hud.set_capture_visible(vis);
-                if self.radar_active.load(Ordering::Acquire)
-                    && let Ok(guard) = self.radar_map.lock()
-                    && let Some(ref ctrl) = *guard
-                {
-                    ctrl.set_capture_visible(vis);
-                }
-                if !vis {
-                    self.mmap_overlay.set_capture_visible(false);
-                    self.capturer.release_window_capture();
-                }
+                plan.capture_visible_set = Some(vis);
             }
 
             if let Some(zoom_req) = req
@@ -1811,25 +1929,63 @@ impl AppState {
             {
                 let norm = NavMiniHud::norm_guide_zoom_mode(Some(zoom_req));
                 cfg.nav_hud_guide_zoom_mode = norm.as_str().to_owned();
-                self.nav_hud
-                    .set_guide_zoom_mode(&cfg.nav_hud_guide_zoom_mode);
+                plan.guide_zoom_set = Some(cfg.nav_hud_guide_zoom_mode.clone());
             }
+
             if let Some(ov_req) = req.get("mmap_overlay_mode").and_then(Value::as_str) {
                 let norm = ov_req.trim().to_ascii_lowercase();
                 if VALID_MMAP_OVERLAY_MODES.contains(&norm.as_str()) {
                     cfg.mmap_overlay_mode = norm;
                     if cfg.mmap_overlay_mode == "off" {
-                        self.mmap_overlay.hide();
+                        plan.hide_mmap = true;
                     }
                 }
             }
 
-            let edit_mode = self.nav_hud.is_edit_mode();
-            if !cfg.nav_hud_enabled && !edit_mode {
-                self.nav_hud.hide();
-            }
-            edit_mode
+            plan
         });
+
+        // Apply all HUD / Radar / M-Map / Capturer side effects AFTER releasing config_io_lock &
+        // config.write() to eliminate AB-BA deadlocks with apply_radar_enabled & config_watcher.
+        if let Some(parsed) = plan.custom_pos_set {
+            self.nav_hud.set_custom_position(parsed);
+        }
+        if let Some((pos, custom)) = plan.position_set {
+            self.nav_hud.set_position_mode(&pos, custom);
+            if plan.force_edit_true_on_custom {
+                self.nav_hud.set_edit_mode(true);
+            }
+        }
+        if plan.edit_req_toggle {
+            let editing = self.nav_hud.toggle_edit_mode();
+            self.set_radar_edit_mode(editing);
+        } else if let Some(want) = plan.edit_req_set {
+            self.nav_hud.set_edit_mode(want);
+            self.set_radar_edit_mode(want);
+        }
+        if let Some(vis) = plan.capture_visible_set {
+            self.nav_hud.set_capture_visible(vis);
+            if self.radar_active.load(Ordering::Acquire)
+                && let Ok(guard) = self.radar_map.lock()
+                && let Some(ref ctrl) = *guard
+            {
+                ctrl.set_capture_visible(vis);
+            }
+            if !vis {
+                self.mmap_overlay.set_capture_visible(false);
+                self.capturer.release_window_capture();
+            }
+        }
+        if let Some(ref gz) = plan.guide_zoom_set {
+            self.nav_hud.set_guide_zoom_mode(gz);
+        }
+        if plan.hide_mmap {
+            self.mmap_overlay.hide();
+        }
+        let edit_mode = self.nav_hud.is_edit_mode();
+        if !cfg_clone.nav_hud_enabled && !edit_mode {
+            self.nav_hud.hide();
+        }
 
         Ok(json!({
             "enabled": cfg_clone.nav_hud_enabled,
@@ -2511,6 +2667,7 @@ impl AppState {
 
     pub fn shutdown_radar(&self) {
         self.radar_active.store(false, Ordering::Release);
+        self.suppress_ctx.set_radar_hwnd(None);
         let ctrl_opt = self
             .radar_map
             .lock()
@@ -2531,12 +2688,13 @@ impl AppState {
             self.shutdown_radar();
             return;
         }
+        // Snapshot config BEFORE locking radar_map to preserve lock order (config -> radar_map).
+        let cfg = self.config.read().expect("config lock poisoned").clone();
         let mut slot = self.radar_map.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             self.radar_active.store(true, Ordering::Release);
             return;
         }
-        let cfg = self.config.read().expect("config lock poisoned").clone();
         self.pin_icon_cache.reopen();
         let assets: Arc<dyn RadarAssetSource> = Arc::new(AppRadarAssetSource {
             hd_provider: Arc::clone(&self.hd_provider),
@@ -2578,6 +2736,7 @@ impl AppState {
             Some(on_layout_saved),
             radar_offset,
         );
+        self.suppress_ctx.set_radar_hwnd(ctrl.hwnd());
         if self.nav_hud.is_edit_mode() {
             ctrl.set_edit_mode(true);
         }
@@ -3112,6 +3271,7 @@ fn make_test_state_full(
         audio: Arc::new(AudioFeedback::new(false, 50)),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
+        suppress_ctx: Arc::new(HotkeySuppressContext::new(false)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: custom_guide_fetcher
             .unwrap_or_else(|| PinGuideFetcher::new(Arc::new(get_language))),
@@ -4416,5 +4576,216 @@ mod tests {
             }
         }
         assert!(silent.is_empty(), "hotkeys with no in-game feedback: {silent:?}");
+    }
+
+    #[test]
+    fn appsample_route_load_feeds_mmap_radar_community_guides_and_sync_marked() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir()
+            .join(format!("gh_app_appsample_route_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+
+        let payload = json!({
+            "action": "load",
+            "document": {
+                "format": "genshin-helper-route",
+                "version": 1,
+                "title": "Aberrant Chimeric Monsters farming route",
+                "map_id": 2,
+                "source": {
+                    "provider": "appsample",
+                    "path_id": "100000076",
+                    "share_url": "https://genshin-impact-map.appsample.com/?m=100000076"
+                },
+                "sections": [
+                    {
+                        "index": 0,
+                        "name": "Section 1",
+                        "color": "",
+                        "stops": [
+                            { "id": "appsample:103581", "kind": "teleport", "lat": 200.0, "lng": 200.0, "label_id": 3, "name": "Teleport" },
+                            { "id": "appsample:103998", "kind": "collectible", "lat": 215.0, "lng": 210.0, "label_id": 845, "name": "Monster 1" },
+                            { "id": "appsample:wp:1", "kind": "waypoint", "lat": 225.0, "lng": 215.0, "label_id": 0, "name": "Path" }
+                        ],
+                        "edges": [[0, 1], [1, 2]]
+                    },
+                    {
+                        "index": 1,
+                        "name": "Section 2",
+                        "color": "",
+                        "stops": [
+                            { "id": "appsample:103580", "kind": "teleport", "lat": 300.0, "lng": 300.0, "label_id": 3, "name": "Teleport 2" },
+                            { "id": "appsample:103974", "kind": "collectible", "lat": 318.0, "lng": 312.0, "label_id": 845, "name": "Monster 2" }
+                        ],
+                        "edges": [[0, 1]]
+                    }
+                ]
+            },
+            "marked_ids": [],
+            "community_sources": [
+                { "pin_id": "appsample:103998", "type_code": "o845" },
+                { "pin_id": "appsample:103974", "type_code": "o845" }
+            ]
+        });
+
+        let st = state.handle_route_command(&payload).expect("load appsample route");
+        assert_eq!(st["active"], true);
+        assert_eq!(st["provider"], "appsample");
+        assert_eq!(st["section_count"], 2);
+        assert!(state.has_mmap_guide_target());
+        assert!(
+            state
+                .guide_fetcher
+                .has_community_source("appsample:103998"),
+            "community_sources should register appsample pin guide source"
+        );
+
+        let view = ViewTransform {
+            map_id: 2,
+            scale: 1.0,
+            tx: 200.0 - 960.0,
+            ty: 200.0 - 540.0,
+        };
+        let scene = state.build_mmap_guide_scene(
+            RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            view,
+            MMapOverlayMode::Full,
+            "en",
+        );
+        assert!(scene.is_some(), "M-Map scene should render active AppSample route");
+
+        let empty_pins = Arc::new(Vec::new());
+        let radar_ov = {
+            let mut nav = state.nav_controller.lock().unwrap();
+            build_radar_route_overlay(&mut nav, 2, &empty_pins)
+        };
+        assert!(
+            radar_ov.route_legs.as_ref().is_some_and(|l| !l.is_empty()),
+            "Live Radar overlay should emit route legs for AppSample route"
+        );
+        assert!(
+            radar_ov.pins.iter().any(|p| p.id == "appsample:103998"),
+            "Live Radar should merge uncollected AppSample route stops"
+        );
+
+        // Select section 1, then silently re-load with preserve_section: true (post-calibration refresh).
+        let _ = state
+            .handle_route_command(&json!({ "action": "section", "section_index": 1 }))
+            .unwrap();
+        let mut reload = payload.clone();
+        reload["preserve_section"] = Value::Bool(true);
+        reload["silent"] = Value::Bool(true);
+        let st_reloaded = state.handle_route_command(&reload).unwrap();
+        assert_eq!(st_reloaded["active_section"], 1);
+
+        // Mark stop via sync_marked and verify progress updates cleanly.
+        let st_marked = state
+            .handle_route_command(&json!({
+                "action": "sync_marked",
+                "marked_ids": ["appsample:103998"]
+            }))
+            .unwrap();
+        assert_eq!(st_marked["route_done"], 1);
+        assert_eq!(st_marked["route_total"], 2);
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn suppress_ctx_tracks_flags_lock_free_and_hud_radar_config_watcher_never_deadlock() {
+        let ctx = HotkeySuppressContext::new(true);
+        assert!(ctx.is_enabled());
+        ctx.set_enabled(false);
+        assert!(!ctx.should_suppress());
+        ctx.set_game_hwnd(Some(0x1234));
+        ctx.set_nav_hud_hwnd(Some(0x5678));
+        ctx.set_radar_hwnd(Some(0x9ABC));
+        assert!(!ctx.should_suppress());
+        ctx.set_enabled(true);
+        // Synthetic non-Win32 HWNDs are never the real OS foreground window.
+        assert!(!ctx.should_suppress());
+
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_abba_stress_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+
+        let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let st1 = Arc::clone(&state);
+        let dc1 = Arc::clone(&done_count);
+        let t1 = std::thread::spawn(move || {
+            for i in 0..8 {
+                let _ = st1.set_nav_hud(&json!({
+                    "capture_visible": i % 2 == 0,
+                    "edit_mode": i % 2 == 1,
+                }));
+            }
+            dc1.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let st2 = Arc::clone(&state);
+        let dc2 = Arc::clone(&done_count);
+        let t2 = std::thread::spawn(move || {
+            for i in 0..8 {
+                st2.apply_radar_enabled(i % 2 == 0);
+            }
+            st2.shutdown_radar();
+            dc2.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let st3 = Arc::clone(&state);
+        let dc3 = Arc::clone(&done_count);
+        let t3 = std::thread::spawn(move || {
+            let mut mtime = None;
+            for i in 0..8 {
+                let cfg = AppConfig {
+                    ws_port: st3.config.read().unwrap().ws_port,
+                    lan_companion_port: st3.config.read().unwrap().lan_companion_port,
+                    radar_enabled: i % 2 == 1,
+                    hotkey_suppress_conflicts: i % 2 == 0,
+                    ..Default::default()
+                };
+                let _ = cfg.save_to_file(&st3.config_path);
+                let _ = crate::config_watcher::check_config_file_once(&st3, &mut mtime);
+            }
+            dc3.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while done_count.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            done_count.load(Ordering::Acquire),
+            3,
+            "AB-BA stress test timed out / deadlocked"
+        );
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+
+        state.shutdown_radar();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
