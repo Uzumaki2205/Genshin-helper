@@ -46,6 +46,9 @@ pub const PAIMON_RECT_GAMEPAD_1080P: RectI32 = RectI32 {
     width: 57,
     height: 64,
 };
+/// Scale ratio of Genshin's Gamepad HUD elements relative to Desktop (`182 / 218 ~= 0.834862`).
+pub const GAMEPAD_HUD_SCALE: f64 =
+    (MINIMAP_RECT_GAMEPAD_1080P.width as f64) / (MINIMAP_RECT_DESKTOP_1080P.width as f64);
 
 pub const HDR_WHITE_LUMA_THRESHOLD: usize = 250;
 pub const HDR_CLIP_P95_THRESHOLD: f64 = 250.0;
@@ -276,6 +279,17 @@ pub fn compute_tracker_hud_crop(layout: &UiLayout) -> (i32, i32) {
     let hud_w = cw.min((mm.x + mm.width + cal_pad_x).max(pm.x + pm.width));
     let hud_h = ch.min((mm.y + mm.height + cal_pad_y).max(pm.y + pm.height));
     (hud_w, hud_h)
+}
+
+/// Computes the union top-left tracker HUD capture crop `(hud_w, hud_h)` covering both Desktop
+/// and Gamepad UI layouts so `HybridMinimapTracker` can auto-detect layout switches without
+/// clipping the shifted Gamepad minimap/Paimon region.
+pub fn compute_tracker_hud_crop_union(w: u32, h: u32) -> CoreResult<(i32, i32)> {
+    let desktop = compute_ui_layout(w, h, false)?;
+    let gamepad = compute_ui_layout(w, h, true)?;
+    let (dw, dh) = compute_tracker_hud_crop(&desktop);
+    let (gw, gh) = compute_tracker_hud_crop(&gamepad);
+    Ok((dw.max(gw), dh.max(gh)))
 }
 
 /// Detects washed-out SDR clamping typical of Windows Auto-HDR captured via GDI BitBlt.
@@ -947,5 +961,29 @@ mod tests {
         assert_eq!(with_exe[1], "-popupwindow");
 
         assert!(build_borderless_launch_args(0, 1080, None).is_err());
+    }
+
+    #[test]
+    fn gamepad_hud_scale_and_union_crop_cover_both_layouts() {
+        assert!((GAMEPAD_HUD_SCALE - (182.0 / 218.0)).abs() < 1e-12);
+        assert!(((68.0 * GAMEPAD_HUD_SCALE) - 57.0).abs() < 0.3);
+        assert!(((77.0 * GAMEPAD_HUD_SCALE) - 64.0).abs() < 0.3);
+
+        for (w, h, exp_union) in [
+            (1920u32, 1080u32, (347, 261)),
+            (2560u32, 1440u32, (463, 348)),
+            (2560u32, 1080u32, (419, 261)),
+            (1600u32, 1200u32, (290, 217)),
+        ] {
+            let (uw, uh) = compute_tracker_hud_crop_union(w, h).expect("union crop");
+            assert_eq!((uw, uh), exp_union, "union crop mismatch for {w}x{h}");
+            for is_gp in [false, true] {
+                let lay = compute_ui_layout(w, h, is_gp).expect("layout");
+                assert!(uw >= lay.minimap_rect.x + lay.minimap_rect.width);
+                assert!(uh >= lay.minimap_rect.y + lay.minimap_rect.height);
+                assert!(uw >= lay.paimon_rect.x + lay.paimon_rect.width);
+                assert!(uh >= lay.paimon_rect.y + lay.paimon_rect.height);
+            }
+        }
     }
 }

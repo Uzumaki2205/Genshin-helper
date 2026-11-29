@@ -313,6 +313,16 @@ impl FrameCapturer for ReplayCapturer {
     fn is_region_hdr(&self, _left: i32, _top: i32, _width: i32, _height: i32) -> bool {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_hdr
     }
+
+    fn top_left_hud_bounds(&self) -> Option<(i32, i32)> {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = slot.frame.as_ref()?;
+        if slot.origin_x == 0 && slot.origin_y == 0 {
+            Some((frame.width as i32, frame.height as i32))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

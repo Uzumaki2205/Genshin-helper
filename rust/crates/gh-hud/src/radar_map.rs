@@ -237,29 +237,31 @@ pub fn radar_rect_to_relative(window_rect: RectI32, game_rect: RectI32) -> Optio
     ])
 }
 
-/// Returns true if `radar_rect` intersects the game's top-left minimap or Paimon CV zones
-/// (padded by `16 px`), in which case `WDA_EXCLUDEFROMCAPTURE` MUST be forced on.
+/// Returns true if `radar_rect` intersects either Desktop or Gamepad top-left minimap / Paimon
+/// CV zones (padded by `16 px`), in which case `WDA_EXCLUDEFROMCAPTURE` MUST be forced on.
 pub fn radar_overlaps_cv_zones(radar_rect: RectI32, game_rect: RectI32) -> bool {
     if game_rect.width <= 0 || game_rect.height <= 0 {
         return true;
     }
-    let Ok(layout) = compute_ui_layout(game_rect.width as u32, game_rect.height as u32, false)
-    else {
-        return true;
-    };
     let pad = 16;
-    let zones = [layout.minimap_rect, layout.paimon_rect];
-    for z in zones {
-        let zx0 = game_rect.x + z.x - pad;
-        let zy0 = game_rect.y + z.y - pad;
-        let zx1 = game_rect.x + z.x + z.width + pad;
-        let zy1 = game_rect.y + z.y + z.height + pad;
-        let rx0 = radar_rect.x;
-        let ry0 = radar_rect.y;
-        let rx1 = radar_rect.x + radar_rect.width;
-        let ry1 = radar_rect.y + radar_rect.height;
-        if rx0 < zx1 && rx1 > zx0 && ry0 < zy1 && ry1 > zy0 {
+    let rx0 = radar_rect.x;
+    let ry0 = radar_rect.y;
+    let rx1 = radar_rect.x + radar_rect.width;
+    let ry1 = radar_rect.y + radar_rect.height;
+    for is_gamepad in [false, true] {
+        let Ok(layout) =
+            compute_ui_layout(game_rect.width as u32, game_rect.height as u32, is_gamepad)
+        else {
             return true;
+        };
+        for z in [layout.minimap_rect, layout.paimon_rect] {
+            let zx0 = game_rect.x + z.x - pad;
+            let zy0 = game_rect.y + z.y - pad;
+            let zx1 = game_rect.x + z.x + z.width + pad;
+            let zy1 = game_rect.y + z.y + z.height + pad;
+            if rx0 < zx1 && rx1 > zx0 && ry0 < zy1 && ry1 > zy0 {
+                return true;
+            }
         }
     }
     false
@@ -3210,6 +3212,15 @@ mod tests {
             height: 260,
         };
         assert!(radar_overlaps_cv_zones(top_left, game));
+
+        // Outside Desktop minimap (x <= 277 + 16), inside Gamepad minimap (x = 117..299): must still trigger!
+        let gp_overlap = RectI32 {
+            x: 295,
+            y: 50,
+            width: 260,
+            height: 220,
+        };
+        assert!(radar_overlaps_cv_zones(gp_overlap, game));
     }
 
     #[test]

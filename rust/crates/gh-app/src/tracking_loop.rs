@@ -8,7 +8,9 @@ use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
 use gh_core::i18n::{get_language, t};
 use gh_core::multimap::MultimapDb;
 use gh_core::nav_controller::NavState;
-use gh_core::ui_layout::{compute_tracker_hud_crop, compute_ui_layout};
+use gh_core::ui_layout::{
+    compute_tracker_hud_crop, compute_tracker_hud_crop_union, compute_ui_layout,
+};
 use gh_cv::locator::{DEFAULT_AREA_NAMES, LocateResult, MapLocator};
 use gh_cv::map_state::{
     CLOSE_PROBE_DEFAULT_THRESHOLD, MAX_RETRIES, MapScreenStateMachine, MapState, MapStepResult,
@@ -209,6 +211,8 @@ pub struct TickOutput {
     pub session_frame: Option<Arc<FrameBuf>>,
     /// Capture path (`"gdi"`, `"wgc_hdr"`, `"wgc_window"`) of `session_frame`.
     pub session_capture_path: Option<&'static str>,
+    /// Auto-detected/effective Gamepad HUD layout on `TickMode::Minimap` ticks (`None` otherwise).
+    pub active_gamepad_hud: Option<bool>,
 }
 
 struct PendingVerify {
@@ -236,6 +240,7 @@ pub struct LoopRuntimeState {
     /// `(since_s, last_s)` of the current stretch without a drawable M-Map guide scene.
     mmap_no_scene: Option<(f64, f64)>,
     last_nav_target_id: Option<String>,
+    last_nav_hud_gamepad_mode: Option<bool>,
     hdr_clip_streak: usize,
     hdr_warned: bool,
     last_wgc_win_status: String,
@@ -449,6 +454,7 @@ fn step_map_frame(
         tick_ts,
         session_frame,
         session_capture_path,
+        active_gamepad_hud: None,
     }
 }
 
@@ -470,7 +476,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             let mut tr_guard = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
             tr_guard
                 .as_mut()
-                .and_then(|(tr, _)| tr.minimap_capture_rect(cw as u32, ch as u32, false).ok())
+                .and_then(|(tr, _)| tr.minimap_capture_rect_active(cw as u32, ch as u32).ok())
         };
         if let Some(rx_rect) = fast_rect_opt
             && rx_rect.width > 0
@@ -503,18 +509,30 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                     tick_ts: now,
                     session_frame: None,
                     session_capture_path: None,
+                    active_gamepad_hud: None,
                 };
             }
         }
     }
 
     if is_closed {
+        let gamepad_hud_active = state
+            .config
+            .read()
+            .map(|c| c.gamepad.hud_safe_area)
+            .unwrap_or(false)
+            || state
+                .tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|(tr, _)| tr.active_gamepad_hud());
         let probe_hit = {
             let mut sm = state
                 .state_machine
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if sm.has_anchor_templates() {
+            if sm.has_anchor_templates() && !gamepad_hud_active {
                 let pr = MapScreenStateMachine::get_close_probe_rect(cl, ct, cw, ch);
                 if pr.width > 0 && pr.height > 0 {
                     let roi = state
@@ -575,11 +593,12 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                         pose: None,
                         view: None,
                         overlay_capture_safe: false,
-                        tick_ts: pause_ts,
-                        session_frame: None,
-                        session_capture_path: None,
+                            tick_ts: pause_ts,
+                            session_frame: None,
+                            session_capture_path: None,
+                            active_gamepad_hud: None,
+                        };
                     };
-                };
                 return step_map_frame(state, frame, &p, overlay_capture_safe);
             }
             let (session_frame, session_capture_path) = if capture_session_frame {
@@ -606,6 +625,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                 tick_ts: pause_ts,
                 session_frame,
                 session_capture_path,
+                active_gamepad_hud: None,
             };
         }
 
@@ -616,9 +636,16 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             .gamepad
             .hud_safe_area;
 
-        if do_minimap && let Ok(layout) = compute_ui_layout(cw as u32, ch as u32, gamepad_safe) {
-            let (hud_w, hud_h) = compute_tracker_hud_crop(&layout);
-
+        if do_minimap && let Ok((mut hud_w, mut hud_h)) = compute_tracker_hud_crop_union(cw as u32, ch as u32) {
+            if let Some((bw, bh)) = state.capturer.top_left_hud_bounds()
+                && let Ok(base_lay) = compute_ui_layout(cw as u32, ch as u32, gamepad_safe)
+            {
+                let (base_w, base_h) = compute_tracker_hud_crop(&base_lay);
+                if bw >= base_w && bh >= base_h {
+                    hud_w = hud_w.min(bw);
+                    hud_h = hud_h.min(bh);
+                }
+            }
             // Single-capture guarantee when SessionRecorder is active: capture the full client
             // frame once and slice `hud_bgra` from that exact buffer (zero timestamp/pixel skew).
             let (hud_bgra, session_frame, session_capture_path) = if capture_session_frame {
@@ -675,6 +702,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                             None,
                         )
                         .ok()?;
+                    let eff_gp = tr.active_gamepad_hud();
                     if let Some(ref rec) = rec_opt
                         && rec.active()
                     {
@@ -694,11 +722,11 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                         meta.insert("cal_dy_px".to_owned(), json!(pose.cal_dy_px));
                         rec.add(hud_bgra.as_ref(), cw, ch, ts, Some(meta));
                     }
-                    Some((pose, ts))
+                    Some((pose, ts, eff_gp))
                 })
             };
 
-            if let Some((pose, ts)) = pose_opt {
+            if let Some((pose, ts, eff_gp)) = pose_opt {
                 // Keep a 4 Hz (or immediate non-tracking) RAM ring of minimap crops for Alt+F12.
                 if let Some(hud_frame) = hud_bgra
                     && (pose.state != TrackerState::Tracking
@@ -731,6 +759,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                     tick_ts: ts,
                     session_frame,
                     session_capture_path,
+                    active_gamepad_hud: Some(eff_gp),
                 };
             }
         }
@@ -760,6 +789,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             tick_ts: idle_ts,
             session_frame,
             session_capture_path,
+            active_gamepad_hud: None,
         };
     }
 
@@ -801,6 +831,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             tick_ts: open_ts,
             session_frame: None,
             session_capture_path: None,
+            active_gamepad_hud: None,
         };
     };
     step_map_frame(state, frame, &p, overlay_capture_safe)
@@ -1084,6 +1115,21 @@ pub fn apply_tick_output(
         }
         TickMode::Minimap | TickMode::MinimapFast => {
             on_hide_mmap_overlay();
+            if let Some(eff_gp) = tick_out.active_gamepad_hud
+                && rt.last_nav_hud_gamepad_mode != Some(eff_gp)
+            {
+                let prev_known = rt.last_nav_hud_gamepad_mode.is_some();
+                rt.last_nav_hud_gamepad_mode = Some(eff_gp);
+                if emit_ui {
+                    state.nav_hud.set_gamepad_mode(eff_gp);
+                }
+                rt.last_hud_sig = None;
+                if prev_known || eff_gp {
+                    let layout_lbl = if eff_gp { "gamepad" } else { "desktop" };
+                    tracing::info!("[HUD] Effective CV HUD layout: {layout_lbl}");
+                    state.record_diag_event("hud_layout", layout_lbl);
+                }
+            }
             if let Some(ref pose) = tick_out.pose {
                 if pose.hdr_clipped {
                     rt.hdr_clip_streak += 1;
@@ -1509,8 +1555,7 @@ pub fn apply_tick_output(
                                 guidance.route_target_name = idle_hint.to_owned();
                             }
 
-                            let sync_label = state.hotkey_mgr.get_display_name("nav_mark");
-                            let guide_label = state.hotkey_mgr.get_display_name("nav_guide");
+                            let (sync_label, guide_label, _, _) = state.resolve_nav_hud_labels();
                             update_nav_hud_if_changed(
                                 state,
                                 &mut rt.nav_hud_visible,
@@ -1573,8 +1618,7 @@ pub fn apply_tick_output(
                 }
                 if emit_ui {
                     let cur_lang = get_language();
-                    let sync_label = state.hotkey_mgr.get_display_name("nav_mark");
-                    let guide_label = state.hotkey_mgr.get_display_name("nav_guide");
+                    let (sync_label, guide_label, _, _) = state.resolve_nav_hud_labels();
                     update_nav_hud_if_changed(
                         state,
                         &mut rt.nav_hud_visible,
@@ -2767,6 +2811,10 @@ mod tests {
         let layout = compute_ui_layout(full_w, full_h, false).expect("ultrawide layout");
         let (hud_w, hud_h) = compute_tracker_hud_crop(&layout);
         assert_eq!((hud_w, hud_h), (397, 261));
+        let (union_w, union_h) =
+            compute_tracker_hud_crop_union(full_w, full_h).expect("ultrawide union crop");
+        assert_eq!((union_w, union_h), (419, 261));
+        assert!(union_w >= hud_w && union_h >= hud_h);
         assert!(
             (hud_w as f64) >= 241.0 + 106.5 && (hud_h as f64) >= 124.0 + 106.5,
             "ultrawide HUD crop ({hud_w}x{hud_h}) must contain shifted minimap circle"
@@ -2827,7 +2875,7 @@ mod tests {
         assert_eq!(ring.len(), 1);
         assert_eq!(
             (ring[0].frame.width as i32, ring[0].frame.height as i32),
-            (hud_w, hud_h)
+            (union_w, union_h)
         );
 
         let out_live = run_tick_worker(
@@ -2855,7 +2903,7 @@ mod tests {
         let rects = cap.bgra_rects.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             *rects,
-            vec![(0, 0, full_w as i32, full_h as i32), (0, 0, hud_w, hud_h)]
+            vec![(0, 0, full_w as i32, full_h as i32), (0, 0, union_w, union_h)]
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3213,6 +3261,403 @@ mod tests {
         assert_eq!(out_off.map_pre_state, Some(MapState::Settling));
         assert!(out_off.session_frame.is_none());
         assert_eq!(cap.region_calls.load(Ordering::Relaxed), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tracker_worker_uses_union_hud_crop_and_active_gamepad_fast_rect() {
+        use crate::capture_backend::FrameCapturer;
+        use gh_core::ui_layout::compute_ui_layout;
+        use gh_cv::minimap_tracker::{HybridMinimapTracker, MinimapTrackerConfig};
+        use gh_cv::tile_cache::{LruTerrainTileCache, TileCacheConfig};
+        use gh_win32::wgc_hdr::WgcWindowCaptureOutcome;
+        use std::sync::Mutex;
+
+        struct GamepadHudCapturer {
+            rects: Mutex<Vec<(i32, i32, i32, i32)>>,
+            full_hud: FrameBuf,
+        }
+
+        impl GamepadHudCapturer {
+            fn point_in_tri(px: f64, py: f64, a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+                let sign = |p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)| -> f64 {
+                    (p1.0 - p3.0) * (p2.1 - p3.1) - (p2.0 - p3.0) * (p1.1 - p3.1)
+                };
+                let d1 = sign((px, py), a, b);
+                let d2 = sign((px, py), b, c);
+                let d3 = sign((px, py), c, a);
+                let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+                let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+                !(has_neg && has_pos)
+            }
+
+            fn new() -> Self {
+                let lay_gp = compute_ui_layout(1920, 1080, true).unwrap();
+                let mut fb = FrameBuf::new_zeroed(347, 261, PixelFormat::Bgra8);
+                // Paint dark background
+                for px in fb.data.as_chunks_mut::<4>().0 {
+                    px[0] = 20;
+                    px[1] = 22;
+                    px[2] = 24;
+                    px[3] = 255;
+                }
+                let mx = lay_gp.minimap_rect.x;
+                let my = lay_gp.minimap_rect.y;
+                let mw = lay_gp.minimap_rect.width;
+                let cx = mw as f64 * 0.5;
+                let cy = mw as f64 * 0.5;
+                let su = mw as f64 / 212.0;
+                let nose = (cx, cy - 13.0 * su);
+                let w_left = (cx - 8.5 * su, cy + 9.0 * su);
+                let notch = (cx, cy + 4.0 * su);
+                let w_right = (cx + 8.5 * su, cy + 9.0 * su);
+                let outer_r = (0.46 * mw as f64).round_ties_even();
+                for dy in 0..mw {
+                    for dx in 0..mw {
+                        let px_f = dx as f64;
+                        let py_f = dy as f64;
+                        let rr = (px_f - cx).hypot(py_f - cy);
+                        let in_arrow = Self::point_in_tri(px_f, py_f, nose, w_left, notch)
+                            || Self::point_in_tri(px_f, py_f, nose, notch, w_right);
+                        let (b, g, r) = if in_arrow {
+                            (255u8, 240u8, 0u8)
+                        } else if rr <= outer_r - 1.0 {
+                            let tex = (105.0
+                                + 42.0 * (px_f * 0.16).sin() * (py_f * 0.14).cos()
+                                + 28.0 * (px_f * 0.28).cos())
+                            .clamp(25.0, 225.0) as u8;
+                            (tex, tex, tex)
+                        } else if (rr - outer_r).abs() <= 1.5 {
+                            (218u8, 224u8, 232u8)
+                        } else {
+                            (18u8, 20u8, 24u8)
+                        };
+                        let px_x = (mx + dx) as usize;
+                        let px_y = (my + dy) as usize;
+                        let off = px_y * fb.stride + px_x * 4;
+                        fb.data[off] = b;
+                        fb.data[off + 1] = g;
+                        fb.data[off + 2] = r;
+                        fb.data[off + 3] = 255;
+                    }
+                }
+                Self {
+                    rects: Mutex::new(Vec::new()),
+                    full_hud: fb,
+                }
+            }
+        }
+
+        impl FrameCapturer for GamepadHudCapturer {
+            fn capture_region(&self, _l: i32, _t: i32, _w: i32, _h: i32) -> Option<FrameBuf> {
+                None
+            }
+            fn capture_region_bgra(&self, l: i32, t: i32, w: i32, h: i32) -> Option<FrameBuf> {
+                self.rects.lock().unwrap_or_else(|e| e.into_inner()).push((l, t, w, h));
+                if w <= 0 || h <= 0 || l < 0 || t < 0 {
+                    return None;
+                }
+                let uw = w as usize;
+                let uh = h as usize;
+                if l as usize + uw > self.full_hud.width as usize
+                    || t as usize + uh > self.full_hud.height as usize
+                {
+                    return None;
+                }
+                let mut out = FrameBuf::new_zeroed(w as u32, h as u32, PixelFormat::Bgra8);
+                for y in 0..uh {
+                    let s_off = (t as usize + y) * self.full_hud.stride + (l as usize) * 4;
+                    let d_off = y * out.stride;
+                    out.data[d_off..d_off + uw * 4]
+                        .copy_from_slice(&self.full_hud.data[s_off..s_off + uw * 4]);
+                }
+                Some(out)
+            }
+            fn capture_window_client_outcome(
+                &self,
+                _hwnd: isize,
+                _l: i32,
+                _t: i32,
+                _w: i32,
+                _h: i32,
+            ) -> WgcWindowCaptureOutcome {
+                WgcWindowCaptureOutcome::Failed
+            }
+            fn window_capture_status(&self) -> String {
+                "test".to_owned()
+            }
+            fn release_window_capture(&self) {}
+            fn close(&self) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!("gh_gp_worker_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let cap = Arc::new(GamepadHudCapturer::new());
+        let state = crate::state::make_test_state_with_capturer(
+            &tmp,
+            Arc::clone(&cap) as Arc<dyn FrameCapturer>,
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.join("tiles")),
+                async_fetch: false,
+                ..Default::default()
+            })
+            .expect("empty tile cache"),
+        );
+        let tracker = HybridMinimapTracker::new(cache, MinimapTrackerConfig::production_defaults())
+            .expect("tracker init");
+        *state.tracker.lock().unwrap_or_else(|e| e.into_inner()) = Some((tracker, 0.0));
+
+        // 1) Even with hud_safe_area=false, run_tick_worker captures the union (347, 261) HUD crop
+        // and auto-switches to Gamepad HUD after 2 frames.
+        for step in 0..2 {
+            let out = run_tick_worker(
+                &state,
+                TickParams {
+                    game_hwnd: 0,
+                    cl: 0,
+                    ct: 0,
+                    cw: 1920,
+                    ch: 1080,
+                    is_closed: true,
+                    do_auto_sync: true,
+                    do_minimap: true,
+                    fast_ok: false,
+                    guide_view: false,
+                    guide_map: 2,
+                    want_window_capture: false,
+                    now_s: Some(1.0 + step as f64 * 0.2),
+                    cursor_client: None,
+                    capture_session_frame: false,
+                    session_rec_active: false,
+                },
+            );
+            assert_eq!(out.mode, TickMode::Minimap);
+            if step == 1 {
+                assert_eq!(out.active_gamepad_hud, Some(true));
+            }
+        }
+
+        // 2) Set anchor so FSM is Tracking, then 60 Hz fast_ok must capture Gamepad rect (117, 45, 182, 182).
+        {
+            let mut tr_g = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tr_g.as_mut()
+                .unwrap()
+                .0
+                .set_map_m_anchor(2, 100.0, 200.0, false, None, "G", Some(1.5))
+                .unwrap();
+        }
+        let fast_out = run_tick_worker(
+            &state,
+            TickParams {
+                game_hwnd: 0,
+                cl: 0,
+                ct: 0,
+                cw: 1920,
+                ch: 1080,
+                is_closed: true,
+                do_auto_sync: true,
+                do_minimap: true,
+                fast_ok: true,
+                guide_view: false,
+                guide_map: 2,
+                want_window_capture: false,
+                now_s: Some(1.55),
+                cursor_client: None,
+                capture_session_frame: false,
+                session_rec_active: false,
+            },
+        );
+        assert_eq!(fast_out.mode, TickMode::MinimapFast);
+
+        let rects = cap.rects.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(rects[0], (0, 0, 347, 261));
+        assert_eq!(rects[1], (0, 0, 347, 261));
+        assert_eq!(rects[2], (117, 45, 182, 182));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn controller_mmap_with_loaded_anchors_and_no_close_x_opens_map_m() {
+        use crate::capture_backend::FrameCapturer;
+        use gh_core::npz::{NpyArray, NpzArchive};
+        use gh_cv::image_io::{ImageReadMode, decode_image_bytes};
+        use gh_cv::map_state::MapState;
+        use gh_win32::wgc_hdr::WgcWindowCaptureOutcome;
+        use std::sync::Mutex;
+
+        struct FullMapCapturer {
+            rects: Mutex<Vec<(i32, i32, i32, i32)>>,
+            frame: FrameBuf,
+        }
+
+        impl FullMapCapturer {
+            fn new_controller_mmap_1440p() -> Self {
+                const ZOOM_THUMB_PNG: &[u8] =
+                    include_bytes!("../../../../assets/zoom_thumb_template.png");
+                let tpl = decode_image_bytes(ZOOM_THUMB_PNG, ImageReadMode::Color)
+                    .expect("decode zoom thumb")
+                    .into_bgr()
+                    .expect("bgr");
+                let mut fb = FrameBuf::new_zeroed(2560, 1440, PixelFormat::Bgra8);
+                for y in 0..1440usize {
+                    for x in 0..2560usize {
+                        let off = y * fb.stride + x * 4;
+                        fb.data[off] = 28;
+                        fb.data[off + 1] = 30;
+                        fb.data[off + 2] = 34;
+                        fb.data[off + 3] = 255;
+                    }
+                }
+                let x0 = 48usize;
+                let y0 = (1440.0 * 0.22) as usize + 80;
+                for dy in 0..31usize {
+                    for dx in 0..31usize {
+                        let off = (y0 + dy) * fb.stride + (x0 + dx) * 4;
+                        fb.data[off] = tpl[[dy, dx, 0]];
+                        fb.data[off + 1] = tpl[[dy, dx, 1]];
+                        fb.data[off + 2] = tpl[[dy, dx, 2]];
+                        fb.data[off + 3] = 255;
+                    }
+                }
+                Self {
+                    rects: Mutex::new(Vec::new()),
+                    frame: fb,
+                }
+            }
+        }
+
+        impl FrameCapturer for FullMapCapturer {
+            fn capture_region(&self, l: i32, t: i32, w: i32, h: i32) -> Option<FrameBuf> {
+                self.rects
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((l, t, w, h));
+                if w <= 0 || h <= 0 || l < 0 || t < 0 {
+                    return None;
+                }
+                let (uw, uh) = (w as usize, h as usize);
+                if l as usize + uw > self.frame.width as usize
+                    || t as usize + uh > self.frame.height as usize
+                {
+                    return None;
+                }
+                let mut out = FrameBuf::new_zeroed(w as u32, h as u32, PixelFormat::Bgr8);
+                for y in 0..uh {
+                    for x in 0..uw {
+                        let s_off = (t as usize + y) * self.frame.stride + (l as usize + x) * 4;
+                        let d_off = y * out.stride + x * 3;
+                        out.data[d_off] = self.frame.data[s_off];
+                        out.data[d_off + 1] = self.frame.data[s_off + 1];
+                        out.data[d_off + 2] = self.frame.data[s_off + 2];
+                    }
+                }
+                Some(out)
+            }
+            fn capture_region_bgra(&self, _l: i32, _t: i32, _w: i32, _h: i32) -> Option<FrameBuf> {
+                None
+            }
+            fn capture_window_client_outcome(
+                &self,
+                _hwnd: isize,
+                _l: i32,
+                _t: i32,
+                _w: i32,
+                _h: i32,
+            ) -> WgcWindowCaptureOutcome {
+                WgcWindowCaptureOutcome::Failed
+            }
+            fn window_capture_status(&self) -> String {
+                "test".to_owned()
+            }
+            fn release_window_capture(&self) {}
+            fn close(&self) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!("gh_ctrl_mmap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let mut dummy = vec![240u8; 16 * 16 * 3];
+        for i in 0..16 {
+            let p = (i * 16 + i) * 3;
+            dummy[p] = 15;
+            let q = (i * 16 + (15 - i)) * 3 + 2;
+            dummy[q] = 15;
+        }
+        let mut archive = NpzArchive::new();
+        archive.insert(
+            "tpl_gear",
+            NpyArray::from_u8(vec![16, 16, 3], dummy.clone()).expect("tpl_gear npy"),
+        );
+        archive.insert(
+            "tpl_close_x",
+            NpyArray::from_u8(vec![16, 16, 3], dummy).expect("tpl_close_x npy"),
+        );
+        let anchors_path = tmp.join("ui_anchors.npz");
+        archive
+            .write_file_atomic(&anchors_path)
+            .expect("write anchors npz");
+
+        let cap = Arc::new(FullMapCapturer::new_controller_mmap_1440p());
+        let state = crate::state::make_test_state_with_capturer(
+            &tmp,
+            Arc::clone(&cap) as Arc<dyn FrameCapturer>,
+        );
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+            cfg.gamepad.hud_safe_area = true;
+        }
+        *state.state_machine.lock().unwrap_or_else(|e| e.into_inner()) =
+            MapScreenStateMachine::with_anchors_path(Some(&anchors_path));
+        assert!(
+            state
+                .state_machine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_anchor_templates()
+        );
+
+        let out = run_tick_worker(
+            &state,
+            TickParams {
+                game_hwnd: 0,
+                cl: 0,
+                ct: 0,
+                cw: 2560,
+                ch: 1440,
+                is_closed: true,
+                do_auto_sync: true,
+                do_minimap: false,
+                fast_ok: false,
+                guide_view: false,
+                guide_map: 2,
+                want_window_capture: false,
+                now_s: Some(1.0),
+                cursor_client: None,
+                capture_session_frame: false,
+                session_rec_active: false,
+            },
+        );
+        assert_eq!(out.mode, TickMode::MapM);
+        assert!(
+            out.step_res
+                .as_ref()
+                .is_some_and(|s| s.state != MapState::Closed)
+        );
+        let rects = cap.rects.lock().unwrap_or_else(|e| e.into_inner());
+        let slider_rect = MapScreenStateMachine::get_slider_probe_rect(0, 0, 2560, 1440);
+        assert_eq!(
+            rects[0],
+            (slider_rect.x, slider_rect.y, slider_rect.width, slider_rect.height)
+        );
+        assert_eq!(rects[1], (0, 0, 2560, 1440));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

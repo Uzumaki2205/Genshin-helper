@@ -504,7 +504,7 @@ impl MapScreenStateMachine {
         let close_ok = close_score >= ANCHOR_THRESHOLD;
         let anchor_count = u8::from(slider_ok) + u8::from(gear_ok) + u8::from(close_ok);
         let is_open = if self.has_anchor_templates() {
-            slider_ok && gear_ok && close_ok
+            (slider_ok && gear_ok && close_ok) || slider_strict_ok
         } else {
             slider_strict_ok
         };
@@ -853,5 +853,30 @@ mod tests {
         assert_eq!(fsm.retries(), 2);
         assert!(!fsm.request_retry());
         assert_eq!(fsm.state(), MapState::SyncedIdle);
+    }
+
+    #[test]
+    fn anchors_loaded_still_opens_controller_mmap_via_strict_slider() {
+        let mut fsm = MapScreenStateMachine::with_anchors_path(None);
+        // Non-matching synthetic anchors simulate Desktop `ui_anchors_v4.npz` being present
+        // on disk while Controller M-Map hides the bottom-left Gear and top-right `(X)` icons.
+        let mut dummy_anchor = Array3::<u8>::from_elem((16, 16, 3), 240u8);
+        for i in 0..16 {
+            dummy_anchor[[i, i, 0]] = 20;
+            dummy_anchor[[i, 15 - i, 2]] = 20;
+        }
+        fsm.tpl_gear = Some(dummy_anchor.clone());
+        fsm.tpl_close_x = Some(dummy_anchor);
+        assert!(fsm.has_anchor_templates());
+
+        let controller_open = synth_open_map_frame_no_anchors();
+        let closed_frame = Array3::<u8>::from_elem((1440, 2560, 3), 220u8);
+
+        let closed_chk = fsm.is_map_m_open(Some(closed_frame.view()));
+        assert!(!closed_chk.is_open);
+
+        let open_chk = fsm.is_map_m_open(Some(controller_open.view()));
+        assert!(open_chk.slider_strict_ok);
+        assert!(open_chk.is_open);
     }
 }

@@ -62,6 +62,13 @@ pub trait FrameCapturer: Send + Sync {
     fn is_region_hdr(&self, _left: i32, _top: i32, _width: i32, _height: i32) -> bool {
         false
     }
+
+    /// Optional upper bound `(width, height)` for top-left HUD crops when backed by a
+    /// pre-cropped offline recording (e.g. legacy Desktop `minimap_rec` PNGs in `gh-sim`).
+    /// Live `ScreenCapturer` returns `None` so full union crops are always captured.
+    fn top_left_hud_bounds(&self) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 impl FrameCapturer for ScreenCapturer {

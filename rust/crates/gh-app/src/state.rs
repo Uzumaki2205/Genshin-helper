@@ -2653,6 +2653,7 @@ impl AppState {
                             "state": tr.state().as_str(),
                             "mode": tr.minimap_mode().as_str(),
                             "zoom_regime": tr.zoom_regime().as_str(),
+                            "hud_layout": if tr.active_gamepad_hud() { "gamepad" } else { "desktop" },
                             "calibrated_offset_px": [dx, dy],
                             "matcher_calls": tr.matcher_calls(),
                             "stationary_skips": tr.stationary_skips(),
