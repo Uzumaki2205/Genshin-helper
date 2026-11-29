@@ -211,6 +211,10 @@ impl ServerCallbacks for AppServerCallbacks {
                 "active_map_provider".into(),
                 Value::String(self.state.server.active_provider()),
             );
+            m.insert(
+                "active_target".into(),
+                self.state.active_target_wire_json(),
+            );
             m.insert("gamepad".into(), self.state.gamepad_status_json());
         }
         out
@@ -511,6 +515,7 @@ impl ServerCallbacks for AppServerCallbacks {
             nav.set_pins(norm_pins, filter_changed, coverage);
         }
         self.state.push_lan_snapshot(false);
+        self.state.broadcast_active_target_state(false);
         Ok(count)
     }
 
@@ -585,6 +590,7 @@ impl ServerCallbacks for AppServerCallbacks {
             self.state.ensure_guide(Some(&locked_pin));
             self.state.broadcast_target_lock_state();
             self.state.push_lan_snapshot(true);
+            self.state.broadcast_active_target_state(false);
             let mut switched_to: Option<String> = None;
             if !self.suppress_window_switch && json_truthy(req.get("auto_switch"), false) {
                 switched_to = self.on_quick_switch().ok();
@@ -620,6 +626,7 @@ impl ServerCallbacks for AppServerCallbacks {
             }
             self.state.broadcast_target_lock_state();
             self.state.push_lan_snapshot(true);
+            self.state.broadcast_active_target_state(false);
             return Ok(json!({
                 "ok": true,
                 "action": "unlock_target",
@@ -642,6 +649,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 (tgt, sum)
             };
             self.state.push_lan_snapshot(true);
+            self.state.broadcast_active_target_state(false);
             return Ok(json!({
                 "ok": true,
                 "action": act_str,
@@ -759,6 +767,7 @@ impl ServerCallbacks for AppServerCallbacks {
                     (tgt, sum)
                 };
                 self.state.push_lan_snapshot(true);
+                self.state.broadcast_active_target_state(false);
                 Ok(json!({
                     "ok": true,
                     "action": action.as_str(),
@@ -865,6 +874,7 @@ impl ServerCallbacks for AppServerCallbacks {
             }
         }
         self.state.push_lan_snapshot(true);
+        self.state.broadcast_active_target_state(false);
 
         Ok(route_val)
     }
@@ -1105,6 +1115,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 false,
             );
         }
+        self.state.broadcast_active_target_state(false);
         self.state.push_lan_snapshot(true);
     }
 }
@@ -2330,6 +2341,183 @@ mod tests {
         assert!(gh_net::pin_guide::is_allowed_provider_image_url(&p1288.image_url));
         assert_eq!(p1289.description, "Chest behind wooden crate");
         assert!(gh_net::pin_guide::is_allowed_provider_image_url(&p1289.image_url));
+
+        state.server.set_callbacks(None);
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn active_target_status_and_broadcast_cover_auto_lock_route_and_dedup() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_active_target_{}_{}",
+            std::process::id(),
+            CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = Arc::new(AppServerCallbacks::new_offline_replay(Arc::clone(&state)));
+        state
+            .server
+            .set_callbacks(Some(cb.clone() as Arc<dyn ServerCallbacks>));
+        let port = state.server.start().await.expect("start sync server");
+
+        let poll_until_type = |start_seq: u64, expected_type: &'static str| async move {
+            let mut cur = start_seq;
+            for _ in 0..8 {
+                let (code, ev) = tokio::task::spawn_blocking(move || {
+                    http_request(port, "GET", &format!("/poll?since={cur}"), None)
+                })
+                .await
+                .unwrap();
+                assert_eq!(code, 200);
+                if ev["type"] == expected_type {
+                    return ev;
+                }
+                cur = ev["_seq"].as_u64().unwrap_or(cur + 1);
+            }
+            panic!("did not observe {expected_type} after seq {start_seq}");
+        };
+
+        // 1. Empty state -> active_target is null.
+        assert_eq!(cb.get_status_overrides()["active_target"], Value::Null);
+
+        // 2. Auto-selected pin from /nearby_pins -> mode = "auto", broadcasts NAV_TARGET_UPDATED.
+        let seq0 = state.server.latest_seq();
+        let nb_body = json!({
+            "tab_id": "hl_tab",
+            "provider_id": "hoyolab",
+            "tab_visible": true,
+            "tab_focused": true,
+            "user_initiated": true,
+            "map_id": 2,
+            "lat": 100.0,
+            "lng": 200.0,
+            "pins": [
+                {"id": "101", "name": "Near Chest", "lat": 102.0, "lng": 202.0, "map_id": 2},
+                {"id": "102", "name": "Far Chest", "lat": 140.0, "lng": 240.0, "map_id": 2}
+            ]
+        })
+        .to_string();
+        let (code, _) = tokio::task::spawn_blocking(move || {
+            http_request(port, "POST", "/nearby_pins", Some(&nb_body))
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+        // Simulate tracking-loop compute_guidance tick selecting the nearest pin ("101").
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let g = nav.compute_guidance(100.0, 200.0, None, 2, None, false, "TRACKING", "");
+            assert_eq!(g.target.as_ref().map(|p| p.id.as_str()), Some("101"));
+        }
+        state.broadcast_active_target_state(false);
+        let st_auto = cb.get_status_overrides();
+        assert_eq!(st_auto["active_target"]["id"], json!("101"));
+        assert_eq!(st_auto["active_target"]["mode"], json!("auto"));
+        assert_eq!(st_auto["active_target"]["is_locked"], json!(false));
+        assert_eq!(st_auto["active_target"]["is_route_stop"], json!(false));
+
+        let ev_auto = poll_until_type(seq0, "NAV_TARGET_UPDATED").await;
+        assert_eq!(ev_auto["target"]["id"], json!("101"));
+        assert_eq!(ev_auto["target"]["mode"], json!("auto"));
+
+        // Deduplication: calling broadcast_active_target_state(false) with no change emits nothing.
+        let seq_dedup = state.server.latest_seq();
+        state.broadcast_active_target_state(false);
+        assert_eq!(state.server.latest_seq(), seq_dedup);
+
+        // 3. Alt+E (handle_nav_next_hotkey) switches auto target to 102 and broadcasts NAV_TARGET_UPDATED.
+        state.handle_nav_next_hotkey();
+        let ev_next = poll_until_type(seq_dedup, "NAV_TARGET_UPDATED").await;
+        assert_eq!(ev_next["target"]["id"], json!("102"));
+        assert_eq!(ev_next["target"]["mode"], json!("auto"));
+
+        // 4. Lock target -> mode = "locked", is_locked = true; unlock -> reverts to auto.
+        let seq_before_lock = state.server.latest_seq();
+        cb.on_nav_command(&json!({
+            "action": "lock_target",
+            "pin": {"id": "101", "name": "Near Chest", "lat": 102.0, "lng": 202.0, "map_id": 2}
+        }))
+        .unwrap();
+        let st_lock = cb.get_status_overrides();
+        assert_eq!(st_lock["active_target"]["id"], json!("101"));
+        assert_eq!(st_lock["active_target"]["mode"], json!("locked"));
+        assert_eq!(st_lock["active_target"]["is_locked"], json!(true));
+        let ev_lock = poll_until_type(seq_before_lock, "NAV_TARGET_UPDATED").await;
+        assert_eq!(ev_lock["target"]["mode"], json!("locked"));
+
+        let seq_before_unlock = state.server.latest_seq();
+        cb.on_nav_command(&json!({"action": "unlock_target"})).unwrap();
+        let ev_unlock = poll_until_type(seq_before_unlock, "NAV_TARGET_UPDATED").await;
+        assert_eq!(ev_unlock["target"]["mode"], json!("auto"));
+
+        // 5. Mark & undo update active target cleanly.
+        let seq_before_mark = state.server.latest_seq();
+        state.handle_nav_mark_hotkey();
+        let ev_mark = poll_until_type(seq_before_mark, "NAV_TARGET_UPDATED").await;
+        assert_ne!(ev_mark["target"]["id"], ev_unlock["target"]["id"]);
+
+        let seq_before_undo = state.server.latest_seq();
+        state.handle_nav_undo_hotkey();
+        let ev_undo = poll_until_type(seq_before_undo, "NAV_TARGET_UPDATED").await;
+        assert_eq!(ev_undo["target"]["id"], ev_unlock["target"]["id"]);
+
+        // 6. Active route -> mode = "route", is_route_stop = true, accent = section color; clear -> reverts.
+        let seq_before_route = state.server.latest_seq();
+        state
+            .handle_route_command(&json!({
+                "action": "load",
+                "silent": true,
+                "document": {
+                    "format": "genshin-helper-route",
+                    "version": 1,
+                    "title": "Reticle Route",
+                    "map_id": 2,
+                    "source": {"provider": "hoyolab", "path_id": "rt1"},
+                    "sections": [{
+                        "index": 0,
+                        "name": "S1",
+                        "color": "#fde047",
+                        "stops": [{
+                            "id": "555",
+                            "kind": "collectible",
+                            "lat": 300.0,
+                            "lng": 400.0,
+                            "name": "Route Chest"
+                        }]
+                    }]
+                }
+            }))
+            .unwrap();
+        let st_route = cb.get_status_overrides();
+        assert_eq!(st_route["active_target"]["id"], json!("555"));
+        assert_eq!(st_route["active_target"]["mode"], json!("route"));
+        assert_eq!(st_route["active_target"]["is_route_stop"], json!(true));
+        assert_eq!(st_route["active_target"]["accent"], json!("#fde047"));
+        let ev_route = poll_until_type(seq_before_route, "NAV_TARGET_UPDATED").await;
+        assert_eq!(ev_route["target"]["id"], json!("555"));
+        assert_eq!(ev_route["target"]["mode"], json!("route"));
+        assert_eq!(ev_route["target"]["accent"], json!("#fde047"));
+
+        let seq_before_clear = state.server.latest_seq();
+        state.handle_route_command(&json!({"action": "clear"})).unwrap();
+        let ev_clear = poll_until_type(seq_before_clear, "NAV_TARGET_UPDATED").await;
+        assert_ne!(ev_clear["target"]["id"], json!("555"));
+
+        // 7. Switching active provider clears target and emits NAV_TARGET_UPDATED { target: null }.
+        let seq_before_switch = state.server.latest_seq();
+        cb.on_active_provider_change("appsample");
+        let ev_sw = poll_until_type(seq_before_switch, "NAV_TARGET_UPDATED").await;
+        assert_eq!(ev_sw["target"], Value::Null);
+        assert_eq!(cb.get_status_overrides()["active_target"], Value::Null);
 
         state.server.set_callbacks(None);
         state.server.stop().await;

@@ -1484,6 +1484,7 @@ pub fn apply_tick_output(
                             rt.last_nav_target_id = cur_target_id;
                             if emit_ui {
                                 state.ensure_guide(guidance.target.as_ref());
+                                state.broadcast_active_target_state(false);
                             }
                         }
 
@@ -1562,6 +1563,14 @@ pub fn apply_tick_output(
                     nav.compute_guidance(0.0, 0.0, None, 2, None, false, "UNLOCALIZED", "")
                 };
                 summary.nav_state = Some(guidance.state.as_str().to_owned());
+                let cur_target_id = guidance.target.as_ref().map(|t| t.id.clone());
+                if cur_target_id != rt.last_nav_target_id {
+                    rt.last_nav_target_id = cur_target_id;
+                    if emit_ui {
+                        state.ensure_guide(guidance.target.as_ref());
+                        state.broadcast_active_target_state(false);
+                    }
+                }
                 if emit_ui {
                     let cur_lang = get_language();
                     let sync_label = state.hotkey_mgr.get_display_name("nav_mark");

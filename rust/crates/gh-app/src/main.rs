@@ -487,6 +487,7 @@ async fn main() {
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
         route_state: Mutex::new(RouteState::default()),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
+        last_bcast_active_target_sig: Mutex::new(String::new()),
         tracker: Mutex::new(Some((minimap_tracker, 0.0))),
         locator: Some(locator),
         state_machine: Mutex::new(state_machine),

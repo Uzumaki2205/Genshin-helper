@@ -255,6 +255,7 @@ pub enum BroadcastEventType {
     GamepadUpdated,
     // Ephemeral coalesced event (never evicts `_event_log`)
     MinimapPosition,
+    NavTargetUpdated,
     // Control frames
     Heartbeat,
     Shutdown,

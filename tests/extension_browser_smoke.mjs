@@ -608,6 +608,73 @@ async function main() {
       recenterAfterI18nRerun
     );
 
+    const hlReticleRes = await page.eval(`(async () => {
+      const sendEv = (data) => window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'SERVER_EVENT', data }, window.location.origin);
+      const b = window.__GH_BRIDGE__;
+      const ctx = b && typeof b.getContext === 'function' ? b.getContext() : null;
+      if (!ctx || !ctx.map) return { ok: false, reason: 'HoYoLAB map context not ready' };
+      const mid = b.getCurrentMapId();
+      const c = ctx.map.getCenter();
+
+      sendEv({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'hoyolab',
+        target: { id: '12345', name: 'Auto Chest', lat: c.lat, lng: c.lng, map_id: mid, mode: 'auto', is_locked: false, is_route_stop: false }
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const pane = typeof ctx.map.getPane === 'function' ? ctx.map.getPane('ghTargetPane') : null;
+      const wrap = document.querySelector('.gh-target-reticle-wrap');
+      const autoOk = Boolean(
+        pane &&
+        pane.style.zIndex === '680' &&
+        pane.style.pointerEvents === 'none' &&
+        wrap &&
+        wrap.classList.contains('is-auto') &&
+        wrap.getAttribute('data-target-id') === '12345' &&
+        wrap.querySelectorAll('.gh-reticle-corner').length === 4 &&
+        b.getActiveTarget()?.mode === 'auto'
+      );
+
+      sendEv({
+        type: 'TARGET_LOCK_UPDATED',
+        target_provider: 'hoyolab',
+        locked_target: { id: '67890', name: 'Locked Chest', lat: c.lat, lng: c.lng, map_id: mid }
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const wrapLock = document.querySelector('.gh-target-reticle-wrap');
+      const lockOk = Boolean(
+        wrapLock &&
+        wrapLock.classList.contains('is-locked') &&
+        wrapLock.getAttribute('data-target-id') === '67890' &&
+        b.getActiveTarget()?.mode === 'locked'
+      );
+
+      sendEv({ type: 'TARGET_LOCK_UPDATED', target_provider: 'hoyolab', locked_target: null });
+      sendEv({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'hoyolab',
+        target: { id: '12345', name: 'Route Chest', lat: c.lat, lng: c.lng, map_id: mid, mode: 'route', is_locked: false, is_route_stop: true, accent: '#fde047' }
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const wrapRoute = document.querySelector('.gh-target-reticle-wrap');
+      const routeOk = Boolean(
+        wrapRoute &&
+        wrapRoute.classList.contains('is-route') &&
+        wrapRoute.style.getPropertyValue('--gh-reticle-accent').trim() === '#fde047'
+      );
+
+      sendEv({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'appsample',
+        target: { id: 'appsample:301', name: 'Foreign', lat: 0, lng: 0, map_id: mid, mode: 'auto' }
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const clearedForeign = Boolean(!document.querySelector('.gh-target-reticle-wrap') && b.getActiveTarget() === null);
+
+      return { ok: autoOk && lockOk && routeOk && clearedForeign, autoOk, lockOk, routeOk, clearedForeign };
+    })()`);
+    check('HoYoLAB 4-corner target reticle renders auto, locked, route and clears on foreign provider', hlReticleRes.ok, hlReticleRes);
+
     // Informational: >1 means Chromium stopped and restarted the worker during the run.
     console.log(`[info] extension service worker started ${swStarts} time(s); app mock attached each time`);
   } finally {

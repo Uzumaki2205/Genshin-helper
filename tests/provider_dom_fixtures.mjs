@@ -335,20 +335,20 @@ function buildMockBridgeAndMapScript() {
         },
         getBounds: () => ({ contains: () => true }),
         on: (evStr, fn) => {
-          for (const ev of String(evStr).split(/\s+/)) {
+          for (const ev of String(evStr).split(/\\s+/)) {
             if (!listeners[ev]) listeners[ev] = [];
             listeners[ev].push(fn);
           }
           return map;
         },
         off: (evStr, fn) => {
-          for (const ev of String(evStr).split(/\s+/)) {
+          for (const ev of String(evStr).split(/\\s+/)) {
             if (listeners[ev]) listeners[ev] = listeners[ev].filter((f) => f !== fn);
           }
           return map;
         },
         emit: (evStr) => {
-          for (const ev of String(evStr).split(/\s+/)) {
+          for (const ev of String(evStr).split(/\\s+/)) {
             for (const fn of (listeners[ev] || []).slice()) fn();
           }
         }
@@ -1348,6 +1348,97 @@ async function main() {
     })()`);
     record('appsample_target_lock_clearing', asLockRes.ok, JSON.stringify(asLockRes));
 
+    // (e2) AppSample 4-corner target reticle overlay (auto, locked, route, map mismatch, foreign clear, null)
+    const asReticleRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+      const CT = window.GHCoordTransform;
+      const tf = CT.getTransform('appsample', 2);
+      const canon301 = CT.leafletToCanonical(tf, 0.24676, 0.43245);
+
+      // 1. Auto target via NAV_TARGET_UPDATED
+      window.__ghSendServerEvent({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'appsample',
+        target: { id: 'appsample:301', name: 'Anemoculus', map_id: 2, lat: canon301.lat, lng: canon301.lng, mode: 'auto', is_locked: false, is_route_stop: false }
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const pane = h.map.getPane('ghTargetPane');
+      const wrap1 = pane ? pane.querySelector('.gh-target-reticle-wrap') : null;
+      const autoOk = Boolean(
+        pane &&
+        pane.style.zIndex === '680' &&
+        pane.style.pointerEvents === 'none' &&
+        wrap1 &&
+        wrap1.classList.contains('is-auto') &&
+        wrap1.getAttribute('data-target-id') === 'appsample:301' &&
+        wrap1.querySelectorAll('.gh-reticle-corner').length === 4 &&
+        window.__GH_BRIDGE__.getActiveTarget()?.mode === 'auto'
+      );
+
+      // 2. Locked target via TARGET_LOCK_UPDATED
+      window.__ghSendServerEvent({
+        type: 'TARGET_LOCK_UPDATED',
+        locked_target: { id: 'appsample:302', name: 'Locked Chest', map_id: 2, lat: canon301.lat, lng: canon301.lng }
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const wrap2 = pane ? pane.querySelector('.gh-target-reticle-wrap') : null;
+      const lockOk = Boolean(
+        wrap2 &&
+        wrap2.classList.contains('is-locked') &&
+        wrap2.getAttribute('data-target-id') === 'appsample:302' &&
+        window.__GH_BRIDGE__.getActiveTarget()?.mode === 'locked'
+      );
+
+      // 3. Route stop via NAV_TARGET_UPDATED with section accent
+      window.__ghSendServerEvent({ type: 'TARGET_LOCK_UPDATED', locked_target: null });
+      window.__ghSendServerEvent({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'appsample',
+        target: { id: 'appsample:301', name: 'Route Stop', map_id: 2, lat: canon301.lat, lng: canon301.lng, mode: 'route', is_locked: false, is_route_stop: true, accent: '#fde047' }
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const wrap3 = pane ? pane.querySelector('.gh-target-reticle-wrap') : null;
+      const routeOk = Boolean(
+        wrap3 &&
+        wrap3.classList.contains('is-route') &&
+        wrap3.style.getPropertyValue('--gh-reticle-accent').trim() === '#fde047'
+      );
+
+      // 4. Map mismatch hides reticle while preserving target; matching map restores
+      window.__ghSendServerEvent({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'appsample',
+        target: { id: 'appsample:301', name: 'Enka Pin', map_id: 7, lat: 10, lng: 20, mode: 'auto', is_locked: false, is_route_stop: false }
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const hiddenOnMismatch = Boolean(pane && !pane.querySelector('.gh-target-reticle-wrap') && window.__GH_BRIDGE__.getActiveTarget()?.map_id === 7);
+
+      // 5. Foreign provider and null clear cleanly
+      window.__ghSendServerEvent({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'appsample',
+        target: { id: 'appsample:301', name: 'Back', map_id: 2, lat: canon301.lat, lng: canon301.lng, mode: 'auto', is_locked: false, is_route_stop: false }
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      window.__ghSendServerEvent({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'hoyolab',
+        target: { id: 'hoyolab:123', name: 'HoYo', map_id: 2, lat: 0, lng: 0, mode: 'auto' }
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const clearedForeign = Boolean(!document.querySelector('.gh-target-reticle-wrap') && window.__GH_BRIDGE__.getActiveTarget() === null);
+
+      window.__ghSendServerEvent({ type: 'NAV_TARGET_UPDATED', target: null });
+      await new Promise((r) => setTimeout(r, 40));
+      const clearedNull = Boolean(!document.querySelector('.gh-target-reticle-wrap') && window.__GH_BRIDGE__.getActiveTarget() === null);
+
+      return {
+        ok: autoOk && lockOk && routeOk && hiddenOnMismatch && clearedForeign && clearedNull,
+        autoOk, lockOk, routeOk, hiddenOnMismatch, clearedForeign, clearedNull
+      };
+    })()`);
+    record('appsample_target_reticle_overlay', asReticleRes.ok, JSON.stringify(asReticleRes));
+
     // (f + g) AppSample routing isolation + guest mark error & toast
     const asMarkRes = await page.eval(`(async () => {
       const beforeFeedback = window.__ghRequests.filter((r) => r.path === '/action_feedback').length;
@@ -2078,6 +2169,80 @@ async function main() {
       };
     })()`);
     record('kongying_target_lock_isolation_and_mark_unmark', kyMarkAndLockRes.ok, `locked=${kyMarkAndLockRes.lockedOwn} cleared=${kyMarkAndLockRes.clearedForeign} ignored=${kyMarkAndLockRes.ignoredOk} mark=${kyMarkAndLockRes.markOk} unmark=${kyMarkAndLockRes.unmarkOk}`);
+
+    // (k0b) Kongying 4-corner target reticle overlay (bundled-Leaflet DOM fallback + move reposition)
+    const kyReticleRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+      const CT = window.GHCoordTransform;
+      const tf = CT.getTransform('kongying', 2);
+      const canon = CT.leafletToCanonical(tf, 1319.8804911037, -3606.7583012494);
+
+      window.__ghSendServerEvent({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'kongying',
+        target: { id: 'kongying:1288', name: 'Chest', map_id: 2, lat: canon.lat, lng: canon.lng, mode: 'auto', is_locked: false, is_route_stop: false }
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const pane = h.map.getPane('ghTargetPane');
+      const domEl = document.getElementById('gh-target-reticle-dom');
+      const wrap = domEl ? domEl.querySelector('.gh-target-reticle-wrap') : null;
+      const tfBefore = domEl ? domEl.style.transform : '';
+      const autoOk = Boolean(
+        pane &&
+        pane.style.zIndex === '680' &&
+        pane.style.pointerEvents === 'none' &&
+        domEl && domEl.parentNode === pane &&
+        wrap &&
+        wrap.classList.contains('is-auto') &&
+        wrap.getAttribute('data-target-id') === 'kongying:1288' &&
+        wrap.querySelectorAll('.gh-reticle-corner').length === 4
+      );
+
+      // Map pan repositions DOM reticle via 'move' listener
+      h.map.panTo([1321.0, -3604.0], { animate: false });
+      h.map.emit('move');
+      await new Promise((r) => setTimeout(r, 30));
+      const tfAfter = domEl ? domEl.style.transform : '';
+      const movedOk = Boolean(tfBefore && tfAfter && tfBefore !== tfAfter);
+
+      // Locked & route states
+      window.__ghSendServerEvent({
+        type: 'TARGET_LOCK_UPDATED',
+        locked_target: { id: 'kongying:1288', name: 'Chest', map_id: 2, lat: canon.lat, lng: canon.lng }
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const wrapLock = document.querySelector('#gh-target-reticle-dom .gh-target-reticle-wrap');
+      const lockOk = Boolean(wrapLock && wrapLock.classList.contains('is-locked'));
+
+      window.__ghSendServerEvent({ type: 'TARGET_LOCK_UPDATED', locked_target: null });
+      window.__ghSendServerEvent({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'kongying',
+        target: { id: 'kongying:1288', name: 'Route Stop', map_id: 2, lat: canon.lat, lng: canon.lng, mode: 'route', is_locked: false, is_route_stop: true, accent: '#38bdf8' }
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const wrapRoute = document.querySelector('#gh-target-reticle-dom .gh-target-reticle-wrap');
+      const routeOk = Boolean(
+        wrapRoute &&
+        wrapRoute.classList.contains('is-route') &&
+        wrapRoute.style.getPropertyValue('--gh-reticle-accent').trim() === '#38bdf8'
+      );
+
+      // Foreign clear + null clear
+      window.__ghSendServerEvent({
+        type: 'NAV_TARGET_UPDATED',
+        target_provider: 'appsample',
+        target: { id: 'appsample:301', name: 'Foreign', map_id: 2, lat: 0, lng: 0, mode: 'auto' }
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const clearedForeign = Boolean(!document.getElementById('gh-target-reticle-dom') && window.__GH_BRIDGE__.getActiveTarget() === null);
+
+      return {
+        ok: autoOk && movedOk && lockOk && routeOk && clearedForeign,
+        autoOk, movedOk, lockOk, routeOk, clearedForeign
+      };
+    })()`);
+    record('kongying_target_reticle_overlay', kyReticleRes.ok, JSON.stringify(kyReticleRes));
 
     // (k1) Kongying LAN_FOCUS_PIN & LAN_SET_FLOOR
     const kyFocusFloorRes = await page.eval(`(async () => {

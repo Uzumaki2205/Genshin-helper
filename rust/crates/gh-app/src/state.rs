@@ -447,6 +447,7 @@ pub struct AppState {
     pub nav_controller: Mutex<NavigationController>,
     pub route_state: Mutex<RouteState>,
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,
+    pub last_bcast_active_target_sig: Mutex<String>,
     pub tracker: Mutex<Option<(HybridMinimapTracker, f64)>>,
     pub locator: Option<Arc<MapLocator>>,
     pub state_machine: Mutex<MapScreenStateMachine>,
@@ -911,6 +912,7 @@ impl AppState {
                 if action == "mark" {
                     self.maybe_notify_route_section_completion();
                 }
+                self.broadcast_active_target_state(false);
                 self.lan_companion.send_event_to_clients(json!({
                     "type": "ACTION_ACK",
                     "ok": sent || action == "mark" || action == "unmark",
@@ -962,6 +964,7 @@ impl AppState {
                     nav.select_target(&pid).is_some()
                 };
                 self.push_lan_snapshot(true);
+                self.broadcast_active_target_state(false);
                 self.lan_companion.send_event_to_clients(json!({
                     "type": "ACTION_ACK",
                     "ok": selected,
@@ -1047,6 +1050,7 @@ impl AppState {
                 self.nav_flash("hud.flash.locked_target", HudPalette::Info, 2.8, &[("name", &disp)]);
                 self.broadcast_target_lock_state();
                 self.push_lan_snapshot(true);
+                self.broadcast_active_target_state(false);
                 self.lan_companion.send_event_to_clients(json!({
                     "type": "ACTION_ACK",
                     "ok": true,
@@ -1065,6 +1069,7 @@ impl AppState {
                 }
                 self.broadcast_target_lock_state();
                 self.push_lan_snapshot(true);
+                self.broadcast_active_target_state(false);
                 self.lan_companion.send_event_to_clients(json!({
                     "type": "ACTION_ACK",
                     "ok": true,
@@ -1145,6 +1150,7 @@ impl AppState {
         let mut bcast = status_json.as_object().cloned().unwrap_or_default();
         bcast.insert("type".to_owned(), Value::String("ROUTE_UPDATED".to_owned()));
         self.server.broadcast(Value::Object(bcast), false, false);
+        self.broadcast_active_target_state(false);
     }
 
     pub fn notify_route_loaded_in_game(&self, status_json: &Value) {
@@ -1775,6 +1781,76 @@ impl AppState {
             false,
             false,
         );
+    }
+
+    pub fn active_target_wire_json(&self) -> Value {
+        let nav = self
+            .nav_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(pin) = nav.current_target_peek().cloned() else {
+            return Value::Null;
+        };
+        let is_locked = nav
+            .locked_target_pin()
+            .is_some_and(|locked| locked.id == pin.id);
+        let is_route_stop = pin.stop_kind.is_some();
+        let mode = if is_locked {
+            "locked"
+        } else if is_route_stop {
+            "route"
+        } else {
+            "auto"
+        };
+        let accent: Option<String> = if is_route_stop {
+            nav.active_route_doc()
+                .filter(|(doc, _)| doc.map_id == pin.map_id)
+                .and_then(|(doc, sec_idx)| doc.sections.get(sec_idx))
+                .map(|sec| sec.color.clone())
+        } else {
+            None
+        };
+        let mut val = pin.to_wire_json();
+        if let Value::Object(ref mut m) = val {
+            m.insert("is_locked".to_owned(), Value::Bool(is_locked));
+            m.insert("is_route_stop".to_owned(), Value::Bool(is_route_stop));
+            m.insert("mode".to_owned(), Value::String(mode.to_owned()));
+            m.insert(
+                "accent".to_owned(),
+                accent.map(Value::String).unwrap_or(Value::Null),
+            );
+        }
+        val
+    }
+
+    pub fn broadcast_active_target_state(&self, force: bool) {
+        let target_val = self.active_target_wire_json();
+        let sig = match target_val.as_object() {
+            Some(obj) => {
+                let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                let mode = obj.get("mode").and_then(Value::as_str).unwrap_or("auto");
+                let map_id = obj.get("map_id").and_then(Value::as_i64).unwrap_or(2);
+                let lat = obj.get("lat").and_then(Value::as_f64).unwrap_or(0.0);
+                let lng = obj.get("lng").and_then(Value::as_f64).unwrap_or(0.0);
+                let accent = obj.get("accent").and_then(Value::as_str).unwrap_or("");
+                format!("{id}|{mode}|{map_id}|{lat:.2}|{lng:.2}|{accent}")
+            }
+            None => String::new(),
+        };
+        {
+            let mut guard = self
+                .last_bcast_active_target_sig
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !force && *guard == sig {
+                return;
+            }
+            *guard = sig;
+        }
+        self.server.broadcast_ephemeral(json!({
+            "type": "NAV_TARGET_UPDATED",
+            "target": target_val,
+        }));
     }
 
     pub fn set_engine_active(&self, active: bool) -> bool {
@@ -2873,6 +2949,7 @@ impl AppState {
         self.audio.play("success", false);
         self.push_lan_snapshot(true);
         self.maybe_notify_route_section_completion();
+        self.broadcast_active_target_state(false);
     }
 
     pub fn handle_nav_undo_hotkey(&self) {
@@ -2919,6 +2996,7 @@ impl AppState {
             self.audio.play("info", false);
         }
         self.push_lan_snapshot(true);
+        self.broadcast_active_target_state(false);
     }
 
     pub fn handle_nav_guide_hotkey(self: &Arc<Self>) {
@@ -3010,6 +3088,7 @@ impl AppState {
             self.broadcast_target_lock_state();
             self.push_lan_snapshot(true);
         }
+        self.broadcast_active_target_state(false);
         if let Some(name) = nxt_name {
             self.nav_flash("hud.flash.next", HudPalette::Info, 2.0, &[("name", &name)]);
         } else {
@@ -3030,6 +3109,7 @@ impl AppState {
             self.audio.play("info", false);
             self.broadcast_target_lock_state();
             self.push_lan_snapshot(true);
+            self.broadcast_active_target_state(false);
         } else {
             // Nothing was locked: say so instead of staying silent.
             self.nav_flash("hud.flash.no_lock", HudPalette::Info, 1.8, &[]);
@@ -3650,6 +3730,7 @@ fn make_test_state_full(
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
         route_state: Mutex::new(RouteState::default()),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
+        last_bcast_active_target_sig: Mutex::new(String::new()),
         tracker: Mutex::new(None),
         locator: None,
         state_machine: Mutex::new(MapScreenStateMachine::with_anchors_path(None)),

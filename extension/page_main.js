@@ -8,7 +8,7 @@
     }
 
     const SCRIPT_VERSION = 'v5.8.2';
-    const SCRIPT_BUILD = '5.8.2-r1';
+    const SCRIPT_BUILD = '5.8.2-r2';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -16,6 +16,7 @@
         try { window.__gh_teardown(); } catch (e) {}
     }
     _cleanupOrphanPlayerMarkers(null);
+    _cleanupOrphanTargetReticles(null);
     window.__gh_booted_version = SCRIPT_BUILD;
     window.__gh_booted_build = SCRIPT_BUILD;
 
@@ -105,6 +106,15 @@
     let ghRouteBarEl = null;
     let activeLockedPin = null;
     let ghLockPillEl = null;
+    let activeNavTarget = null;
+    let targetReticleLayer = null;
+    let targetReticleMapRef = null;
+    let targetReticleWrapEl = null;
+    let targetReticleDomEl = null;
+    let targetReticleDomWrapEl = null;
+    let targetReticleDomMapRef = null;
+    let targetReticleRetryTimer = null;
+    let targetReticleRetryCount = 0;
     const hoyolabRouteMetaCache = new Map();
     const hoyolabRoutePayloadCache = new Map();
     const hoyolabRouteByTitleCache = new Map();
@@ -1114,6 +1124,76 @@
                 color: #ffffff;
             }
 
+            /* --- 4-Corner Target Pin Reticle (mirrors Radar SelectedFrame) --- */
+            .gh-target-reticle-leaflet-icon {
+                background: transparent !important;
+                border: 0 !important;
+                pointer-events: none !important;
+                overflow: visible !important;
+            }
+            .gh-target-reticle-wrap {
+                position: relative;
+                width: 46px;
+                height: 46px;
+                pointer-events: none;
+                will-change: transform;
+            }
+            .gh-target-reticle-halo {
+                position: absolute;
+                inset: 4px;
+                border-radius: 50%;
+                opacity: 0;
+                pointer-events: none;
+                transition: opacity 0.16s ease;
+            }
+            .gh-target-reticle-wrap.is-locked .gh-target-reticle-halo {
+                opacity: 1;
+                background: rgba(251, 191, 36, 0.22);
+                box-shadow: 0 0 0 1.5px rgba(251, 191, 36, 0.85), 0 0 12px rgba(251, 191, 36, 0.45);
+            }
+            .gh-target-reticle-wrap.is-route .gh-target-reticle-halo {
+                opacity: 1;
+                background: color-mix(in srgb, var(--gh-reticle-accent, #FCD34D) 22%, transparent);
+                box-shadow: 0 0 0 1.6px var(--gh-reticle-accent, #FCD34D), 0 0 12px color-mix(in srgb, var(--gh-reticle-accent, #FCD34D) 55%, transparent);
+            }
+            .gh-target-reticle-svg {
+                width: 100%;
+                height: 100%;
+                display: block;
+                overflow: visible;
+                transform-origin: 50% 50%;
+                animation: ghTargetReticlePulse 2.0s ease-in-out infinite;
+                filter: drop-shadow(0 0 4px rgba(126, 232, 255, 0.78)) drop-shadow(0 2px 4px rgba(10, 14, 24, 0.88));
+            }
+            .gh-target-reticle-wrap .gh-reticle-corner {
+                fill: #F4EFE8;
+                stroke: #141822;
+                stroke-width: 2.2;
+                stroke-linejoin: round;
+                paint-order: stroke fill;
+            }
+            .gh-target-reticle-wrap.is-locked .gh-target-reticle-svg {
+                filter: drop-shadow(0 0 5px rgba(251, 191, 36, 0.85)) drop-shadow(0 2px 4px rgba(10, 14, 24, 0.88));
+            }
+            .gh-target-reticle-wrap.is-locked .gh-reticle-corner {
+                fill: #FCD34D;
+            }
+            .gh-target-reticle-wrap.is-route .gh-target-reticle-svg {
+                filter: drop-shadow(0 0 5px color-mix(in srgb, var(--gh-reticle-accent, #FCD34D) 80%, transparent)) drop-shadow(0 2px 4px rgba(10, 14, 24, 0.88));
+            }
+            .gh-target-reticle-wrap.is-route .gh-reticle-corner {
+                fill: var(--gh-reticle-accent, #FCD34D);
+            }
+            @keyframes ghTargetReticlePulse {
+                0%, 100% { transform: scale(1); }
+                50% { transform: scale(1.08); }
+            }
+            @media (prefers-reduced-motion: reduce) {
+                .gh-target-reticle-svg {
+                    animation: none;
+                }
+            }
+
             /* --- Safe Compact HoYoLAB Web UI (opt-in via body.gh-compact-ui) --- */
             body.gh-compact-ui .gh-compact-hide,
             body.gh-compact-ui .mhy-header,
@@ -1920,6 +2000,321 @@
         }
     }
 
+    const TARGET_PANE_NAME = 'ghTargetPane';
+    const TARGET_PANE_Z = 680;
+    const TARGET_RETICLE_CORNER_PATHS = [
+        'M 3 17 L 3 5.5 Q 3 3 5.5 3 L 17 3 Q 6 6 3 17 Z',
+        'M 43 3 L 54.5 3 Q 57 3 57 5.5 L 57 17 Q 54 6 43 3 Z',
+        'M 57 43 L 57 54.5 Q 57 57 54.5 57 L 43 57 Q 54 54 57 43 Z',
+        'M 17 57 L 5.5 57 Q 3 57 3 54.5 L 3 43 Q 6 54 17 57 Z'
+    ];
+
+    function _ensureTargetPane(map) {
+        try {
+            if (!map || typeof map.getPane !== 'function') return null;
+            let pane = map.getPane(TARGET_PANE_NAME);
+            if (!pane && typeof map.createPane === 'function') {
+                pane = map.createPane(TARGET_PANE_NAME);
+            }
+            if (pane) {
+                pane.style.zIndex = String(TARGET_PANE_Z);
+                pane.style.pointerEvents = 'none';
+            }
+            return pane || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function _buildTargetReticleMarkup() {
+        const paths = TARGET_RETICLE_CORNER_PATHS
+            .map((d) => `<path class="gh-reticle-corner" d="${d}"/>`)
+            .join('');
+        return (
+            '<div class="gh-target-reticle-wrap is-auto">' +
+                '<div class="gh-target-reticle-halo"></div>' +
+                `<svg class="gh-target-reticle-svg" viewBox="0 0 60 60" aria-hidden="true">${paths}</svg>` +
+            '</div>'
+        );
+    }
+
+    function _createTargetReticleWrapNode() {
+        const SVG_NS = 'http://www.w3.org/2000/svg';
+        const wrap = document.createElement('div');
+        wrap.className = 'gh-target-reticle-wrap is-auto';
+
+        const halo = document.createElement('div');
+        halo.className = 'gh-target-reticle-halo';
+        wrap.appendChild(halo);
+
+        const svg = document.createElementNS(SVG_NS, 'svg');
+        svg.setAttribute('class', 'gh-target-reticle-svg');
+        svg.setAttribute('viewBox', '0 0 60 60');
+        svg.setAttribute('aria-hidden', 'true');
+        for (const d of TARGET_RETICLE_CORNER_PATHS) {
+            const p = document.createElementNS(SVG_NS, 'path');
+            p.setAttribute('class', 'gh-reticle-corner');
+            p.setAttribute('d', d);
+            svg.appendChild(p);
+        }
+        wrap.appendChild(svg);
+        return wrap;
+    }
+
+    function _sanitizeHexColor(raw) {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : '';
+    }
+
+    function normalizeNavTarget(raw) {
+        if (!raw || typeof raw !== 'object') return null;
+        const id = raw.id !== undefined && raw.id !== null ? String(raw.id).trim() : '';
+        const lat = Number(raw.lat);
+        const lng = Number(raw.lng);
+        if (!id || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+        const mapIdRaw = Number(raw.map_id);
+        const mapId = Number.isFinite(mapIdRaw) && mapIdRaw > 0 ? Math.trunc(mapIdRaw) : getCurrentWebMapId();
+        const isLocked = Boolean(raw.is_locked);
+        const isRouteStop = Boolean(raw.is_route_stop);
+        let mode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
+        if (mode !== 'locked' && mode !== 'route' && mode !== 'auto') {
+            mode = isLocked ? 'locked' : (isRouteStop ? 'route' : 'auto');
+        }
+        const accent = _sanitizeHexColor(raw.accent);
+        return {
+            id,
+            name: String(raw.name || raw.category || `Pin #${id}`),
+            lat,
+            lng,
+            map_id: mapId,
+            is_locked: isLocked || mode === 'locked',
+            is_route_stop: isRouteStop || mode === 'route',
+            mode,
+            accent: accent || null
+        };
+    }
+
+    function _applyTargetReticleProps(wrapEl, target) {
+        if (!wrapEl || !target) return;
+        wrapEl.classList.remove('is-auto', 'is-locked', 'is-route');
+        if (target.mode === 'locked') wrapEl.classList.add('is-locked');
+        else if (target.mode === 'route') wrapEl.classList.add('is-route');
+        else wrapEl.classList.add('is-auto');
+        wrapEl.setAttribute('data-target-id', target.id);
+        wrapEl.setAttribute('data-target-mode', target.mode);
+        wrapEl.setAttribute('data-map-id', String(target.map_id));
+        if (target.accent) {
+            wrapEl.style.setProperty('--gh-reticle-accent', target.accent);
+        } else {
+            wrapEl.style.removeProperty('--gh-reticle-accent');
+        }
+    }
+
+    function _repositionDomTargetReticle() {
+        try {
+            if (!targetReticleDomEl || !targetReticleDomMapRef || !activeNavTarget) return;
+            if (typeof targetReticleDomMapRef.latLngToLayerPoint === 'function') {
+                const pt = targetReticleDomMapRef.latLngToLayerPoint([activeNavTarget.lat, activeNavTarget.lng]);
+                targetReticleDomEl.style.transform = `translate3d(${(pt.x - 23).toFixed(2)}px, ${(pt.y - 45).toFixed(2)}px, 0)`;
+            }
+        } catch (e) {}
+    }
+
+    function _cleanupOrphanTargetReticles(keepEl = null) {
+        try {
+            const nodes = document.querySelectorAll('#gh-target-reticle-dom, .gh-target-reticle-leaflet-icon, .gh-target-reticle-wrap');
+            for (let i = 0; i < nodes.length; i++) {
+                const node = nodes[i];
+                if (!node || !node.isConnected) continue;
+                let host = node;
+                if (node.classList && node.classList.contains('gh-target-reticle-wrap')) {
+                    host = node.closest('#gh-target-reticle-dom, .gh-target-reticle-leaflet-icon') || node;
+                }
+                if (keepEl && (host === keepEl || (typeof keepEl.contains === 'function' && keepEl.contains(host)))) {
+                    continue;
+                }
+                try { host.remove(); } catch (e) {}
+            }
+        } catch (e) {}
+    }
+
+    function clearTargetReticleOverlay() {
+        if (targetReticleRetryTimer) {
+            clearTimeout(targetReticleRetryTimer);
+            targetReticleRetryTimer = null;
+        }
+        targetReticleRetryCount = 0;
+        try {
+            if (targetReticleLayer && typeof targetReticleLayer.remove === 'function') {
+                targetReticleLayer.remove();
+            }
+        } catch (e) {}
+        targetReticleLayer = null;
+        targetReticleMapRef = null;
+        targetReticleWrapEl = null;
+        try {
+            if (targetReticleDomMapRef && typeof targetReticleDomMapRef.off === 'function') {
+                targetReticleDomMapRef.off('move zoom viewreset zoomend', _repositionDomTargetReticle);
+            }
+            if (targetReticleDomEl) {
+                targetReticleDomEl.remove();
+            }
+        } catch (e) {}
+        targetReticleDomEl = null;
+        targetReticleDomWrapEl = null;
+        targetReticleDomMapRef = null;
+        _cleanupOrphanTargetReticles(null);
+    }
+
+    function _clearMountedReticlePreservingTarget() {
+        try {
+            if (targetReticleLayer && typeof targetReticleLayer.remove === 'function') {
+                targetReticleLayer.remove();
+            }
+        } catch (e) {}
+        targetReticleLayer = null;
+        targetReticleMapRef = null;
+        targetReticleWrapEl = null;
+        try {
+            if (targetReticleDomMapRef && typeof targetReticleDomMapRef.off === 'function') {
+                targetReticleDomMapRef.off('move zoom viewreset zoomend', _repositionDomTargetReticle);
+            }
+            if (targetReticleDomEl) {
+                targetReticleDomEl.remove();
+            }
+        } catch (e) {}
+        targetReticleDomEl = null;
+        targetReticleDomWrapEl = null;
+        targetReticleDomMapRef = null;
+        _cleanupOrphanTargetReticles(null);
+    }
+
+    function syncTargetReticleOverlay(ctxOverride = null) {
+        try {
+            if (!activeNavTarget) {
+                clearTargetReticleOverlay();
+                return false;
+            }
+            if (Number(activeNavTarget.map_id) !== Number(getCurrentWebMapId())) {
+                _clearMountedReticlePreservingTarget();
+                return false;
+            }
+            const ctx = (ctxOverride && ctxOverride.map) ? ctxOverride : findMapContext();
+            if (!ctx || !ctx.map) {
+                if (!targetReticleRetryTimer && targetReticleRetryCount < 12) {
+                    targetReticleRetryCount += 1;
+                    targetReticleRetryTimer = setTimeout(() => {
+                        targetReticleRetryTimer = null;
+                        if (activeNavTarget) syncTargetReticleOverlay();
+                    }, 500);
+                }
+                return false;
+            }
+            if (targetReticleRetryTimer) {
+                clearTimeout(targetReticleRetryTimer);
+                targetReticleRetryTimer = null;
+            }
+            targetReticleRetryCount = 0;
+
+            injectThemeStyles();
+            const targetPane = _ensureTargetPane(ctx.map);
+
+            if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
+                if (targetReticleDomEl) {
+                    if (targetReticleDomMapRef && typeof targetReticleDomMapRef.off === 'function') {
+                        targetReticleDomMapRef.off('move zoom viewreset zoomend', _repositionDomTargetReticle);
+                    }
+                    targetReticleDomEl.remove();
+                    targetReticleDomEl = null;
+                    targetReticleDomWrapEl = null;
+                    targetReticleDomMapRef = null;
+                }
+                if (targetReticleLayer && (targetReticleMapRef !== ctx.map || (targetPane && targetReticleLayer.options.pane !== TARGET_PANE_NAME))) {
+                    try { targetReticleLayer.remove(); } catch (e) {}
+                    targetReticleLayer = null;
+                    targetReticleWrapEl = null;
+                }
+                const createdLayer = !targetReticleLayer;
+                if (!targetReticleLayer) {
+                    const icon = window.L.divIcon({
+                        className: 'gh-target-reticle-leaflet-icon',
+                        html: _buildTargetReticleMarkup(),
+                        iconSize: [46, 46],
+                        iconAnchor: [23, 45]
+                    });
+                    const markerOpts = {
+                        icon,
+                        interactive: false,
+                        zIndexOffset: 8500
+                    };
+                    if (targetPane) markerOpts.pane = TARGET_PANE_NAME;
+                    targetReticleLayer = window.L.marker([activeNavTarget.lat, activeNavTarget.lng], markerOpts).addTo(ctx.map);
+                    targetReticleMapRef = ctx.map;
+                    const el = typeof targetReticleLayer.getElement === 'function' ? targetReticleLayer.getElement() : null;
+                    targetReticleWrapEl = el ? el.querySelector('.gh-target-reticle-wrap') : null;
+                } else {
+                    targetReticleLayer.setLatLng([activeNavTarget.lat, activeNavTarget.lng]);
+                    if (!targetReticleWrapEl || !targetReticleWrapEl.isConnected) {
+                        const el = typeof targetReticleLayer.getElement === 'function' ? targetReticleLayer.getElement() : null;
+                        targetReticleWrapEl = el ? el.querySelector('.gh-target-reticle-wrap') : null;
+                    }
+                }
+                const activeEl = typeof targetReticleLayer.getElement === 'function' ? targetReticleLayer.getElement() : null;
+                if (createdLayer || document.getElementsByClassName('gh-target-reticle-wrap').length > 1) {
+                    _cleanupOrphanTargetReticles(activeEl);
+                }
+                _applyTargetReticleProps(targetReticleWrapEl, activeNavTarget);
+                return true;
+            }
+
+            // Fallback path for bundled HoYoLAB Leaflet (repositioned in-place via latLngToLayerPoint)
+            if (targetReticleLayer) {
+                try { targetReticleLayer.remove(); } catch (e) {}
+                targetReticleLayer = null;
+                targetReticleMapRef = null;
+                targetReticleWrapEl = null;
+            }
+            const pane = targetPane
+                || ((typeof ctx.map.getPanes === 'function' && ctx.map.getPanes() && ctx.map.getPanes().markerPane)
+                    ? ctx.map.getPanes().markerPane
+                    : (typeof ctx.map.getContainer === 'function' ? ctx.map.getContainer() : null));
+            if (!pane) return false;
+
+            const createdDom = (!targetReticleDomEl || !targetReticleDomEl.isConnected || targetReticleDomMapRef !== ctx.map || targetReticleDomEl.parentNode !== pane);
+            if (createdDom) {
+                if (targetReticleDomMapRef && targetReticleDomMapRef !== ctx.map && typeof targetReticleDomMapRef.off === 'function') {
+                    targetReticleDomMapRef.off('move zoom viewreset zoomend', _repositionDomTargetReticle);
+                }
+                if (targetReticleDomEl) targetReticleDomEl.remove();
+                targetReticleDomEl = document.createElement('div');
+                targetReticleDomEl.id = 'gh-target-reticle-dom';
+                targetReticleDomEl.style.cssText = 'position:absolute;left:0;top:0;width:46px;height:46px;z-index:8500;pointer-events:none;will-change:transform;';
+                targetReticleDomWrapEl = _createTargetReticleWrapNode();
+                targetReticleDomEl.appendChild(targetReticleDomWrapEl);
+                pane.appendChild(targetReticleDomEl);
+                if (targetReticleDomMapRef !== ctx.map && typeof ctx.map.on === 'function') {
+                    targetReticleDomMapRef = ctx.map;
+                    ctx.map.on('move zoom viewreset zoomend', _repositionDomTargetReticle);
+                } else {
+                    targetReticleDomMapRef = ctx.map;
+                }
+            }
+            if (createdDom || document.getElementsByClassName('gh-target-reticle-wrap').length > 1) {
+                _cleanupOrphanTargetReticles(targetReticleDomEl);
+            }
+            _applyTargetReticleProps(targetReticleDomWrapEl, activeNavTarget);
+            _repositionDomTargetReticle();
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function setActiveNavTarget(targetOrNull) {
+        activeNavTarget = normalizeNavTarget(targetOrNull);
+        syncTargetReticleOverlay();
+    }
+
     function selectElevatorFloorExact(data, targetFloor = null) {
         try {
             const elevator = document.querySelector('#underground-elevator, .underground-elevator');
@@ -2585,6 +2980,9 @@
             if (!ctx.map) return;
             _ensureMarkRedrawHooks(ctx);
             _reconcileMarkedVisuals(ctx, { skipSelectedPopup: true });
+            if (activeNavTarget) {
+                syncTargetReticleOverlay(ctx);
+            }
             const center = ctx.map.getCenter();
             const zoom = ctx.map.getZoom();
             const markersCount = (ctx.markerList && ctx.markerList.length) || (ctx.ciLayer && ctx.ciLayer._latlngMarkers && ctx.ciLayer._latlngMarkers.all ? ctx.ciLayer._latlngMarkers.all().length : 0);
@@ -2640,6 +3038,19 @@
                         syncInitialRouteState();
                     }
                     setActiveLockedPin(data.locked_target || null);
+                    if (data.active_target && typeof data.active_target === 'object') {
+                        const atId = data.active_target.id !== undefined && data.active_target.id !== null
+                            ? String(data.active_target.id)
+                            : '';
+                        const provOk = !data.active_map_provider || String(data.active_map_provider).toLowerCase() === 'hoyolab';
+                        if (atId && !atId.includes(':') && provOk) {
+                            setActiveNavTarget(data.active_target);
+                        } else if (!data.locked_target) {
+                            setActiveNavTarget(null);
+                        }
+                    } else if (!data.locked_target) {
+                        setActiveNavTarget(null);
+                    }
                 }
             })
             .catch(() => {
@@ -3064,6 +3475,17 @@
             return;
         }
 
+        if (data.type === 'NAV_TARGET_UPDATED') {
+            const tgt = data.target || null;
+            const tgtId = tgt && tgt.id !== undefined && tgt.id !== null ? String(tgt.id) : '';
+            if (!tgt || !tgtId || tgtId.includes(':') || (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab')) {
+                setActiveNavTarget(null);
+            } else {
+                setActiveNavTarget(tgt);
+            }
+            return;
+        }
+
         if (data.type === 'TSP_ROUTE_UPDATED') {
             if (data.target_provider && String(data.target_provider).toLowerCase() !== 'hoyolab') {
                 clearTspRouteFromMap();
@@ -3233,7 +3655,15 @@
             _ensureMarkRedrawHooks(ctx);
             bindDragUnpinListeners(ctx);
             const targetMapId = data.map_id ? parseInt(data.map_id, 10) : 2;
-            if (targetMapId !== getCurrentWebMapId()) return;
+            if (targetMapId !== getCurrentWebMapId()) {
+                if (typeof syncTargetReticleOverlay === 'function') {
+                    syncTargetReticleOverlay(ctx);
+                }
+                return;
+            }
+            if (typeof activeNavTarget !== 'undefined' && activeNavTarget && typeof syncTargetReticleOverlay === 'function') {
+                syncTargetReticleOverlay(ctx);
+            }
 
             if (routeInspecting && maybeSmartReattach(data)) {
                 routeInspecting = false;
@@ -4362,8 +4792,18 @@
                 lng: Number(pinOrNull.lng),
                 map_id: Number(pinOrNull.map_id || getCurrentWebMapId())
             };
+            setActiveNavTarget({
+                ...activeLockedPin,
+                is_locked: true,
+                is_route_stop: false,
+                mode: 'locked',
+                accent: null
+            });
         } else {
             activeLockedPin = null;
+            if (activeNavTarget && activeNavTarget.is_locked) {
+                setActiveNavTarget(null);
+            }
         }
         renderTargetLockPill();
         syncPopupNavigateButtonState();
@@ -7453,6 +7893,12 @@
                     userClearedRouteSig = '';
                     scheduleRouteDomCapture({ force: true, silent: true, delays: [180, 620] });
                 }
+                if (activeNavTarget) {
+                    syncTargetReticleOverlay();
+                    setTimeout(() => {
+                        if (activeNavTarget) syncTargetReticleOverlay();
+                    }, 400);
+                }
             } catch (e) {}
         };
         window.addEventListener('hashchange', routeHashChangeHandler);
@@ -7551,6 +7997,7 @@
             return _refreshMarkedPinIds(mid, true);
         },
         getActiveRoute: () => activeWebRoute,
+        getActiveTarget: () => (activeNavTarget ? { ...activeNavTarget } : null),
         isRouteInspecting: () => routeInspecting,
         setRouteInspecting: (v) => {
             routeInspecting = Boolean(v);
@@ -7706,6 +8153,8 @@
                 ghLockPillEl = null;
             }
             activeLockedPin = null;
+            activeNavTarget = null;
+            clearTargetReticleOverlay();
         } catch (e) {}
         try {
             if (playerMarkerLayer && typeof playerMarkerLayer.remove === 'function') {

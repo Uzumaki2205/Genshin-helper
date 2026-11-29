@@ -1120,6 +1120,7 @@ fn broadcast_inner(
             "NAV_MARK_PIN"
                 | "SYNC_AND_MARK"
                 | "TARGET_LOCK_UPDATED"
+                | "NAV_TARGET_UPDATED"
                 | "TSP_ROUTE_UPDATED"
                 | "FOCUS_MAP_TAB"
                 | "LAN_FOCUS_PIN"
@@ -1132,6 +1133,12 @@ fn broadcast_inner(
                     .and_then(infer_provider_from_pin_id),
                 "TARGET_LOCK_UPDATED" => stamped
                     .get("locked_target")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(infer_provider_from_pin_id),
+                "NAV_TARGET_UPDATED" => stamped
+                    .get("target")
                     .and_then(Value::as_object)
                     .and_then(|o| o.get("id"))
                     .and_then(Value::as_str)
@@ -7424,6 +7431,83 @@ mod tests {
             .unwrap();
         assert_eq!(r3.status(), StatusCode::OK);
 
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn nav_target_updated_stamps_provider_and_coalesces_without_evicting_durable_log() {
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            ..Default::default()
+        });
+        let _port = srv.start().await.expect("start SyncServer");
+        let inner = &srv.inner;
+        let _ = inner.update_active_provider(Some("hoyolab"));
+        assert!(inner.claim_or_check_pin_owner(
+            Some("tab_hl"),
+            Some("hoyolab"),
+            Some(true),
+            Some(true),
+            true,
+            Instant::now(),
+        ));
+
+        // Seed durable event log so we can verify ephemeral NAV_TARGET_UPDATED never evicts it.
+        let durable_seq = srv.broadcast(
+            json!({"type": "ENGINE_STATE_UPDATED", "engine_active": true}),
+            false,
+            false,
+        );
+
+        let seq1 = srv.broadcast_ephemeral(json!({
+            "type": "NAV_TARGET_UPDATED",
+            "target": {"id": "appsample:7301", "lat": 10.0, "lng": 20.0, "map_id": 2}
+        }));
+        let seq2 = srv.broadcast_ephemeral(json!({
+            "type": "NAV_TARGET_UPDATED",
+            "target": {"id": "998877", "lat": 30.0, "lng": 40.0, "map_id": 2}
+        }));
+        assert!(seq2 > seq1);
+
+        {
+            let st = inner.poll_state.lock().expect("poll_state lock");
+            assert_eq!(st.event_log.len(), 1);
+            assert_eq!(st.event_log[0].0, durable_seq);
+            let (eph_seq, eph_val) = st
+                .ephemeral_events
+                .get("NAV_TARGET_UPDATED")
+                .expect("NAV_TARGET_UPDATED stored in ephemeral_events");
+            assert_eq!(*eph_seq, seq2);
+            assert_eq!(eph_val["target_provider"], "hoyolab");
+            assert_eq!(eph_val["owner_tab_id"], "tab_hl");
+        }
+
+        // Pure appsample pin stamps appsample provider and does NOT stamp hoyolab owner_tab_id.
+        let seq3 = srv.broadcast_ephemeral(json!({
+            "type": "NAV_TARGET_UPDATED",
+            "target": {"id": "appsample:7301", "lat": 10.0, "lng": 20.0, "map_id": 2}
+        }));
+        {
+            let st = inner.poll_state.lock().expect("poll_state lock");
+            let (eph_seq, eph_val) = st.ephemeral_events.get("NAV_TARGET_UPDATED").unwrap();
+            assert_eq!(*eph_seq, seq3);
+            assert_eq!(eph_val["target_provider"], "appsample");
+            assert!(eph_val.get("owner_tab_id").is_none());
+        }
+
+        // Null target falls back to current active provider ("hoyolab").
+        let seq4 = srv.broadcast_ephemeral(json!({
+            "type": "NAV_TARGET_UPDATED",
+            "target": Value::Null
+        }));
+        {
+            let st = inner.poll_state.lock().expect("poll_state lock");
+            let (eph_seq, eph_val) = st.ephemeral_events.get("NAV_TARGET_UPDATED").unwrap();
+            assert_eq!(*eph_seq, seq4);
+            assert_eq!(eph_val["target_provider"], "hoyolab");
+            assert_eq!(eph_val["owner_tab_id"], "tab_hl");
+        }
         srv.stop().await;
     }
 }
