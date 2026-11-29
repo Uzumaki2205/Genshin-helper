@@ -282,6 +282,59 @@ pub fn world_to_radar_px(
     (sx as f32, sy as f32)
 }
 
+/// Clips a 2D line segment `p0 -> p1` against `bounds = [left, top, right, bottom]`
+/// using Liang-Barsky, returning the clipped endpoints if any part lies inside.
+fn clip_segment_to_rect(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    bounds: [f32; 4],
+) -> Option<(f32, f32, f32, f32)> {
+    let [x0, y0] = p0;
+    let [x1, y1] = p1;
+    let [left, top, right, bottom] = bounds;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p, q) in [
+        (-dx, x0 - left),
+        (dx, right - x0),
+        (-dy, y0 - top),
+        (dy, bottom - y0),
+    ] {
+        if p.abs() <= 1e-6 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
+}
+
+/// Blends 82% of the section's hue with 18% cool slate-white `[210, 220, 232]` so completed
+/// legs stay distinct from active legs while remaining legible against snowy/dark terrain.
+#[inline]
+fn soften_done_route_color(color: [u8; 4], alpha: u8) -> [u8; 4] {
+    let blend = |c: u8, s: u8| -> u8 { ((c as f32 * 0.82) + (s as f32 * 0.18)).round() as u8 };
+    [blend(color[0], 210), blend(color[1], 220), blend(color[2], 232), alpha]
+}
+
 /// Transforms an underground `FloorOverlayRecord` onto Radar pixel space, returning
 /// `(dst_x, dst_y, dst_w, dst_h, reflect_y)`.
 pub fn underground_overlay_screen_box(
@@ -1225,25 +1278,15 @@ impl RadarUiState {
 
         // 5. Active Route legs drawn beneath waypoints & pins (matches M-Map section colors).
         if !scene.route_legs.is_empty() {
-            let stroke_done = Stroke {
-                width: 1.7,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                dash: tiny_skia::StrokeDash::new(vec![5.0, 4.5], 0.0),
-                ..Stroke::default()
-            };
-            let mut p_done = Paint {
-                anti_alias: true,
-                ..Default::default()
-            };
-            p_done.set_color_rgba8(148, 163, 184, 125);
-
-            for leg in scene
+            let ordered_legs = scene
                 .route_legs
                 .iter()
-                .filter(|l| !l.emphasized)
-                .chain(scene.route_legs.iter().filter(|l| l.emphasized))
-            {
+                .filter(|l| !l.emphasized && l.done)
+                .chain(scene.route_legs.iter().filter(|l| !l.emphasized && !l.done))
+                .chain(scene.route_legs.iter().filter(|l| l.emphasized && l.done))
+                .chain(scene.route_legs.iter().filter(|l| l.emphasized && !l.done));
+
+            for leg in ordered_legs {
                 let (x0, y0) = world_to_radar_px(leg.from_lng, leg.from_lat, rx, ry, zoom, cx, cy);
                 let (x1, y1) = world_to_radar_px(leg.to_lng, leg.to_lat, rx, ry, zoom, cx, cy);
                 if (x0 < -24.0 && x1 < -24.0)
@@ -1257,84 +1300,173 @@ impl RadarUiState {
                 pb.move_to(x0, y0);
                 pb.line_to(x1, y1);
                 if let Some(path) = pb.finish() {
-                    if leg.done {
-                        pm.stroke_path(
-                            &path,
-                            &p_done,
-                            &stroke_done,
-                            Transform::identity(),
-                            self.clip_mask.as_ref(),
-                        );
+                    let [r, g, b, base_a] = leg.color;
+                    let (w_line, alpha, casing_alpha, casing_w, line_rgba) = if leg.done {
+                        let w = if leg.emphasized { 2.8 } else { 2.2 };
+                        let a = if leg.emphasized { 210 } else { 175 };
+                        let ca = if leg.emphasized { 190 } else { 160 };
+                        let cw = w + if leg.emphasized { 2.8 } else { 2.4 };
+                        (w, a, ca, cw, soften_done_route_color(leg.color, a))
                     } else {
-                        let [r, g, b, base_a] = leg.color;
-                        let alpha = if leg.emphasized {
-                            base_a.max(210)
+                        let w = if leg.emphasized { 3.5 } else { 2.6 };
+                        let a = if leg.emphasized {
+                            base_a.max(245)
                         } else {
-                            base_a.min(130)
+                            base_a.max(215)
                         };
-                        let w_line = if leg.emphasized { 2.8 } else { 1.8 };
-                        let mut p_casing = Paint {
-                            anti_alias: true,
-                            ..Default::default()
-                        };
-                        p_casing.set_color_rgba8(2, 6, 23, alpha / 2);
-                        let st_casing = Stroke {
-                            width: w_line + 2.6,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Stroke::default()
-                        };
-                        pm.stroke_path(
-                            &path,
-                            &p_casing,
-                            &st_casing,
-                            Transform::identity(),
-                            self.clip_mask.as_ref(),
-                        );
+                        let ca = if leg.emphasized { 215 } else { 195 };
+                        let cw = w + if leg.emphasized { 3.2 } else { 2.8 };
+                        (w, a, ca, cw, [r, g, b, a])
+                    };
+                    let _ = alpha;
 
-                        let mut p_line = Paint {
-                            anti_alias: true,
-                            ..Default::default()
-                        };
-                        p_line.set_color_rgba8(r, g, b, alpha);
-                        let st_line = Stroke {
-                            width: w_line,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Stroke::default()
-                        };
-                        pm.stroke_path(
-                            &path,
-                            &p_line,
-                            &st_line,
-                            Transform::identity(),
-                            self.clip_mask.as_ref(),
-                        );
+                    let mut p_casing = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    p_casing.set_color_rgba8(2, 6, 23, casing_alpha);
+                    let st_casing = Stroke {
+                        width: casing_w,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pm.stroke_path(
+                        &path,
+                        &p_casing,
+                        &st_casing,
+                        Transform::identity(),
+                        self.clip_mask.as_ref(),
+                    );
 
-                        // Subtle route node joints matching M-Map so intermediate bends remain crisp.
-                        if leg.emphasized {
-                            for (nx, ny) in [(x0, y0), (x1, y1)] {
-                                if nx < -8.0 || nx > wf + 8.0 || ny < -8.0 || ny > hf + 8.0 {
-                                    continue;
-                                }
-                                if let Some(outer) = PathBuilder::from_circle(nx, ny, 3.6) {
-                                    pm.fill_path(
-                                        &outer,
-                                        &p_casing,
-                                        FillRule::Winding,
-                                        Transform::identity(),
-                                        self.clip_mask.as_ref(),
-                                    );
-                                }
-                                if let Some(inner) = PathBuilder::from_circle(nx, ny, 2.2) {
-                                    pm.fill_path(
-                                        &inner,
-                                        &p_line,
-                                        FillRule::Winding,
-                                        Transform::identity(),
-                                        self.clip_mask.as_ref(),
-                                    );
-                                }
+                    let mut p_line = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    p_line.set_color_rgba8(line_rgba[0], line_rgba[1], line_rgba[2], line_rgba[3]);
+                    let st_line = Stroke {
+                        width: w_line,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pm.stroke_path(
+                        &path,
+                        &p_line,
+                        &st_line,
+                        Transform::identity(),
+                        self.clip_mask.as_ref(),
+                    );
+
+                    // Directional midpoint chevron along the visible clipped segment.
+                    if let Some((cx0, cy0, cx1, cy1)) =
+                        clip_segment_to_rect([x0, y0], [x1, y1], [8.0, 8.0, wf - 8.0, hf - 8.0])
+                    {
+                        let vis_len = (cx1 - cx0).hypot(cy1 - cy0);
+                        if vis_len >= 28.0 {
+                            let mx = (cx0 + cx1) * 0.5;
+                            let my = (cy0 + cy1) * 0.5;
+                            let ux = (cx1 - cx0) / vis_len;
+                            let uy = (cy1 - cy0) / vis_len;
+                            let px = -uy;
+                            let py = ux;
+                            let sz = match (leg.done, leg.emphasized) {
+                                (false, true) => 5.5,
+                                (false, false) => 4.4,
+                                (true, true) => 4.6,
+                                (true, false) => 3.8,
+                            };
+                            let mut cpb = PathBuilder::new();
+                            cpb.move_to(mx + ux * sz, my + uy * sz);
+                            cpb.line_to(
+                                mx - ux * (sz * 0.75) + px * (sz * 0.7),
+                                my - uy * (sz * 0.75) + py * (sz * 0.7),
+                            );
+                            cpb.line_to(mx - ux * (sz * 0.25), my - uy * (sz * 0.25));
+                            cpb.line_to(
+                                mx - ux * (sz * 0.75) - px * (sz * 0.7),
+                                my - uy * (sz * 0.75) - py * (sz * 0.7),
+                            );
+                            cpb.close();
+                            if let Some(chev) = cpb.finish() {
+                                let st_chev = Stroke {
+                                    width: 1.8,
+                                    line_cap: LineCap::Round,
+                                    line_join: LineJoin::Round,
+                                    ..Stroke::default()
+                                };
+                                pm.stroke_path(
+                                    &chev,
+                                    &p_casing,
+                                    &st_chev,
+                                    Transform::identity(),
+                                    self.clip_mask.as_ref(),
+                                );
+                                pm.fill_path(
+                                    &chev,
+                                    &p_line,
+                                    FillRule::Winding,
+                                    Transform::identity(),
+                                    self.clip_mask.as_ref(),
+                                );
+                            }
+                        }
+                    }
+
+                    // Crisp route node joints matching M-Map (hollow rings for done, filled dots for active).
+                    for (nx, ny) in [(x0, y0), (x1, y1)] {
+                        if nx < -8.0 || nx > wf + 8.0 || ny < -8.0 || ny > hf + 8.0 {
+                            continue;
+                        }
+                        if leg.done {
+                            let r_ring = if leg.emphasized { 3.8 } else { 3.0 };
+                            if let Some(circle) = PathBuilder::from_circle(nx, ny, r_ring) {
+                                let mut p_hole = Paint {
+                                    anti_alias: true,
+                                    ..Default::default()
+                                };
+                                p_hole.set_color_rgba8(2, 6, 23, 200);
+                                pm.fill_path(
+                                    &circle,
+                                    &p_hole,
+                                    FillRule::Winding,
+                                    Transform::identity(),
+                                    self.clip_mask.as_ref(),
+                                );
+                                let st_ring = Stroke {
+                                    width: 1.4,
+                                    line_cap: LineCap::Round,
+                                    line_join: LineJoin::Round,
+                                    ..Stroke::default()
+                                };
+                                pm.stroke_path(
+                                    &circle,
+                                    &p_line,
+                                    &st_ring,
+                                    Transform::identity(),
+                                    self.clip_mask.as_ref(),
+                                );
+                            }
+                        } else {
+                            let outer_r = if leg.emphasized { 3.6 } else { 2.8 };
+                            let inner_r = if leg.emphasized { 2.2 } else { 1.7 };
+                            if let Some(outer) = PathBuilder::from_circle(nx, ny, outer_r) {
+                                pm.fill_path(
+                                    &outer,
+                                    &p_casing,
+                                    FillRule::Winding,
+                                    Transform::identity(),
+                                    self.clip_mask.as_ref(),
+                                );
+                            }
+                            if let Some(inner) = PathBuilder::from_circle(nx, ny, inner_r) {
+                                pm.fill_path(
+                                    &inner,
+                                    &p_line,
+                                    FillRule::Winding,
+                                    Transform::identity(),
+                                    self.clip_mask.as_ref(),
+                                );
                             }
                         }
                     }
@@ -1568,6 +1700,63 @@ impl RadarUiState {
                 let [r, g, b, _] = target_accent;
                 dp.set_color_rgba8(r, g, b, (240.0 * opacity).round() as u8);
                 pm.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), self.clip_mask.as_ref());
+            }
+        }
+
+        // 7a. Translucent route continuity thread over dense pin clusters while keeping icons readable.
+        if !scene.route_legs.is_empty() {
+            let ordered_threads = scene
+                .route_legs
+                .iter()
+                .filter(|l| !l.emphasized && l.done)
+                .chain(scene.route_legs.iter().filter(|l| !l.emphasized && !l.done))
+                .chain(scene.route_legs.iter().filter(|l| l.emphasized && l.done))
+                .chain(scene.route_legs.iter().filter(|l| l.emphasized && !l.done));
+
+            for leg in ordered_threads {
+                let (x0, y0) = world_to_radar_px(leg.from_lng, leg.from_lat, rx, ry, zoom, cx, cy);
+                let (x1, y1) = world_to_radar_px(leg.to_lng, leg.to_lat, rx, ry, zoom, cx, cy);
+                if (x0 < -24.0 && x1 < -24.0)
+                    || (x0 > wf + 24.0 && x1 > wf + 24.0)
+                    || (y0 < -24.0 && y1 < -24.0)
+                    || (y0 > hf + 24.0 && y1 > hf + 24.0)
+                {
+                    continue;
+                }
+                let mut pb = PathBuilder::new();
+                pb.move_to(x0, y0);
+                pb.line_to(x1, y1);
+                if let Some(path) = pb.finish() {
+                    let (thread_w, thread_rgba) = if leg.done {
+                        let tw = if leg.emphasized { 1.6 } else { 1.2 };
+                        let a = if leg.emphasized { 145 } else { 110 };
+                        (tw, soften_done_route_color(leg.color, a))
+                    } else {
+                        let [r, g, b, _] = leg.color;
+                        let tw = if leg.emphasized { 1.8 } else { 1.4 };
+                        let a = if leg.emphasized { 185 } else { 145 };
+                        (tw, [r, g, b, a])
+                    };
+
+                    let mut tp = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    tp.set_color_rgba8(thread_rgba[0], thread_rgba[1], thread_rgba[2], thread_rgba[3]);
+                    let tst = Stroke {
+                        width: thread_w,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pm.stroke_path(
+                        &path,
+                        &tp,
+                        &tst,
+                        Transform::identity(),
+                        self.clip_mask.as_ref(),
+                    );
+                }
             }
         }
 
@@ -3249,5 +3438,215 @@ mod tests {
         assert!(is_pin_same_floor(&pins[1], true, Some("349")));
         assert!(!is_pin_same_floor(&pins[2], true, Some("349")));
         assert!(!is_pin_same_floor(&pins[3], true, Some("349")));
+    }
+
+    #[test]
+    fn route_legs_secondary_section_keeps_high_contrast_pixels() {
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut renderer = HeadlessRadarRenderer::new(assets);
+        let scene = RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            map_id: 2,
+            world_x: 0.0,
+            world_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: None,
+            camera_heading: None,
+            is_underground: false,
+            group_id: None,
+            floor_id: None,
+            floor_short: String::new(),
+            pins: Arc::new(Vec::new()),
+            excluded_ids: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(vec![
+                RadarRouteLeg {
+                    from_lat: -40.0,
+                    from_lng: -90.0,
+                    to_lat: -40.0,
+                    to_lng: 90.0,
+                    done: false,
+                    step_index: 0,
+                    color: [253, 224, 71, 235],
+                    emphasized: true,
+                },
+                RadarRouteLeg {
+                    from_lat: 55.0,
+                    from_lng: -90.0,
+                    to_lat: 55.0,
+                    to_lng: 90.0,
+                    done: false,
+                    step_index: 1,
+                    color: [56, 189, 248, 125],
+                    emphasized: false,
+                },
+            ]),
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+        let (w, h, rgba) = renderer
+            .render_scene_rgba(&scene, 420, 300, 0.0, false)
+            .expect("headless radar with 2-section route must render");
+        assert_eq!((w, h), (420, 300));
+        let yellow_px = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 210 && px[1] > 180 && px[2] < 110 && px[3] > 220)
+            .count();
+        let blue_px = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 90 && px[1] > 150 && px[2] > 210 && px[3] > 220)
+            .count();
+        assert!(yellow_px > 200, "expected bold S1 yellow leg, got {yellow_px} px");
+        assert!(
+            blue_px > 120,
+            "expected vivid S2 blue leg even when input alpha=125, got {blue_px} px"
+        );
+    }
+
+    #[test]
+    fn route_legs_done_segments_stay_continuous_with_casing_and_clipped_chevron() {
+        assert_eq!(
+            clip_segment_to_rect([20.0, 30.0], [100.0, 30.0], [8.0, 8.0, 412.0, 292.0]),
+            Some((20.0, 30.0, 100.0, 30.0))
+        );
+        let half_clipped =
+            clip_segment_to_rect([170.0, 150.0], [810.0, 150.0], [8.0, 8.0, 412.0, 292.0])
+                .expect("half-offscreen leg should clip cleanly");
+        assert!((half_clipped.0 - 170.0).abs() < 1e-3 && (half_clipped.2 - 412.0).abs() < 1e-3);
+        let both_outside_crossing =
+            clip_segment_to_rect([-100.0, 100.0], [600.0, 100.0], [8.0, 8.0, 412.0, 292.0])
+                .expect("crossing segment with both endpoints off-screen must clip inside");
+        assert!(
+            (both_outside_crossing.0 - 8.0).abs() < 1e-3
+                && (both_outside_crossing.2 - 412.0).abs() < 1e-3
+        );
+        assert_eq!(
+            clip_segment_to_rect([500.0, 10.0], [600.0, 50.0], [8.0, 8.0, 412.0, 292.0]),
+            None
+        );
+
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut renderer = HeadlessRadarRenderer::new(assets);
+        let scene = RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            map_id: 2,
+            world_x: 0.0,
+            world_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: None,
+            camera_heading: None,
+            is_underground: false,
+            group_id: None,
+            floor_id: None,
+            floor_short: String::new(),
+            pins: Arc::new(Vec::new()),
+            excluded_ids: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(vec![
+                RadarRouteLeg {
+                    from_lat: -75.0,
+                    from_lng: -100.0,
+                    to_lat: -75.0,
+                    to_lng: 100.0,
+                    done: true,
+                    step_index: 0,
+                    color: [253, 224, 71, 235],
+                    emphasized: true,
+                },
+                RadarRouteLeg {
+                    from_lat: 75.0,
+                    from_lng: -100.0,
+                    to_lat: 75.0,
+                    to_lng: 100.0,
+                    done: true,
+                    step_index: 1,
+                    color: [251, 146, 60, 125],
+                    emphasized: false,
+                },
+                RadarRouteLeg {
+                    from_lat: 25.0,
+                    from_lng: 40.0,
+                    to_lat: 25.0,
+                    to_lng: 600.0,
+                    done: false,
+                    step_index: 2,
+                    color: [74, 222, 128, 235],
+                    emphasized: true,
+                },
+            ]),
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+        let (w, _h, rgba) = renderer
+            .render_scene_rgba(&scene, 420, 300, 0.0, false)
+            .expect("headless radar with done + clipped route legs must render");
+        let px_at = |x: i32, y: i32| -> [u8; 4] {
+            let idx = ((y as u32 * w + x as u32) * 4) as usize;
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+        };
+
+        let luma = |p: [u8; 4]| -> i32 { p[0] as i32 + p[1] as i32 + p[2] as i32 };
+
+        // Sample 20 evenly spaced points along both horizontal done=true legs (avoiding endpoints).
+        for step in 0..20 {
+            let x = 125 + step * 9; // x in 125..296 (well inside 110..310)
+            let bg_above_emph = px_at(x, 65);
+            let p_emph = px_at(x, 75);
+            assert!(
+                p_emph[0] > 150 && p_emph[1] > 145 && (p_emph[0] as i32 - p_emph[2] as i32) > 40,
+                "done emphasized leg had gap/low contrast at ({x}, 75): {p_emph:?}"
+            );
+            // Outer dark casing (2.0..2.8px from y=75, i.e., row 72) must measurably darken the map tile.
+            let casing_emph = px_at(x, 72);
+            assert!(
+                luma(casing_emph) + 40 < luma(bg_above_emph),
+                "done emphasized leg missing dark casing at ({x}, 72): casing={casing_emph:?}, bg={bg_above_emph:?}"
+            );
+
+            let bg_below_sec = px_at(x, 235);
+            let p_sec = px_at(x, 225);
+            assert!(
+                p_sec[0] > 135 && (p_sec[0] as i32 - p_sec[2] as i32) > 35,
+                "done secondary leg had gap/low contrast at ({x}, 225): {p_sec:?}"
+            );
+            let casing_sec = px_at(x, 223);
+            assert!(
+                luma(casing_sec) + 25 < luma(bg_below_sec),
+                "done secondary leg missing dark casing at ({x}, 223): casing={casing_sec:?}, bg={bg_below_sec:?}"
+            );
+        }
+
+        // Clipped midpoint for (250, 175) -> (412, 175) sits at x=331, y=175; check green chevron + line pixels.
+        let mut green_wing_hits = 0usize;
+        for yy in 171..=179 {
+            for xx in 325..=335 {
+                let p = px_at(xx, yy);
+                if p[1] > 170 && p[1] > p[0] + 70 && p[1] > p[2] + 35 {
+                    green_wing_hits += 1;
+                }
+            }
+        }
+        assert!(
+            green_wing_hits >= 10,
+            "expected green chevron + line pixels around clipped midpoint (331, 175), got {green_wing_hits}"
+        );
     }
 }

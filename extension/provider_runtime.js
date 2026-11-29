@@ -466,8 +466,9 @@
     37: '/temple_of_space/',
     40: '/frost_moon/'
   };
-  const APPSAMPLE_LANDMARK_TYPES = new Set(['o2', 'o3', 'o154', 'entrance']);
+  const APPSAMPLE_LANDMARK_TYPES = new Set(['o2', 'o3', 'o154', 'entrance', 'route', 'community-route']);
   const APPSAMPLE_TELEPORT_TYPES = new Set(['o2', 'o3', 'o154']);
+  const APPSAMPLE_SECTION_COLORS = ['#fde047', '#fb923c', '#4ade80', '#f472b6', '#38bdf8', '#c084fc', '#2dd4bf', '#f87171'];
   const APPSAMPLE_LANG_PREFIX_RE = /^\/(zh|ko|ja|ru|pt|es|id|fr|de)(?:\/|$)/i;
 
   // Mirrors the AppSample page: comments (and with them the summary and screenshots) show for
@@ -741,7 +742,7 @@
       rawSections.push({
         index: rawSections.length,
         name: '',
-        color: '',
+        color: APPSAMPLE_SECTION_COLORS[rawSections.length % APPSAMPLE_SECTION_COLORS.length],
         stops: stopsList,
         edges
       });
@@ -976,7 +977,10 @@
         let prevRoute = initSt.shownRouteId !== undefined && initSt.shownRouteId !== null ? String(initSt.shownRouteId) : '';
         let prevCommLen = Array.isArray(initSt.community) ? initSt.community.length : 0;
         let prevMineLen = Array.isArray(initSt.mine) ? initSt.mine.length : 0;
-        return ctx.store.subscribe((state) => {
+        return ctx.store.subscribe((maybeState) => {
+          const state = (maybeState && typeof maybeState === 'object')
+            ? maybeState
+            : (typeof ctx.store.getState === 'function' ? (ctx.store.getState() || {}) : {});
           const tSig = Array.isArray(state && state.types) ? state.types.join(',') : '';
           const fSize = state && state.found instanceof Set ? state.found.size : (Array.isArray(state && state.found) ? state.found.length : 0);
           const mKey = String((state && state.mapKey) || '');
@@ -1116,7 +1120,7 @@
       const rawId = infoWin.getAttribute('data-marker-id');
       if (!rawId) return null;
       const m = (ctx.catalog && typeof ctx.catalog.get === 'function') ? ctx.catalog.get(rawId) : null;
-      if (!m || !m.position) return null;
+      if (!m || !m.position || m.type === 'route' || String(m.type || '').toLowerCase().includes('route')) return null;
       const canon = CT.leafletToCanonical(tf, Number(m.position.y), Number(m.position.x));
       if (!canon) return null;
       const lid = appsampleParseLabelId(m.type);
@@ -1447,8 +1451,12 @@
       btn.id = 'gh-recenter-btn';
       btn.type = 'button';
       btn.addEventListener('click', () => {
+        routeInspecting = false;
         autoPanPinned = true;
         btn.classList.remove('is-visible');
+        if (activeWebRoute && activeWebRoute.active) {
+          renderRouteBar(activeWebRoute);
+        }
         const ctx = getLiveContext();
         if (ctx && lastCanonicalPos) {
           const tf = CT.getTransform(activeAdapter.id, lastCanonicalPos.map_id);
@@ -2140,6 +2148,17 @@
         else clearRouteOverlaySvg();
         return;
       }
+      const nativeActive = ctx && typeof activeAdapter.getActiveNativeRoute === 'function'
+        ? activeAdapter.getActiveNativeRoute(ctx)
+        : null;
+      if (
+        nativeActive &&
+        routeStatus.provider === activeAdapter.id &&
+        String(routeStatus.path_id || '') === String(nativeActive.routeId || '')
+      ) {
+        clearRouteOverlaySvg();
+        return;
+      }
       const stops = Array.isArray(routeStatus.active_stops) ? routeStatus.active_stops : [];
       const edges = Array.isArray(routeStatus.active_edges) ? routeStatus.active_edges : null;
       let legs = [];
@@ -2264,6 +2283,35 @@
     } catch (err) {
       return { ok: false, error: (err && err.message) ? err.message : 'Export failed' };
     }
+  }
+
+  function maybeSmartReattach(pos) {
+    try {
+      if (!routeInspecting || !activeWebRoute || !activeWebRoute.active || !pos) return false;
+      const pLat = Number(pos.lat);
+      const pLng = Number(pos.lng);
+      if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) return false;
+      const rMid = Number(activeWebRoute.map_id || 2);
+      const pMid = Number(pos.map_id || 2);
+      if (rMid !== pMid) return false;
+
+      const anchor = activeWebRoute.anchor_teleport;
+      if (anchor && Number.isFinite(Number(anchor.lat)) && Number.isFinite(Number(anchor.lng))) {
+        if (Math.hypot(pLat - Number(anchor.lat), pLng - Number(anchor.lng)) < 250) {
+          showLocalizedToast('page.route.reattached', null, 'Arrived at route — auto-follow resumed!');
+          return true;
+        }
+      }
+      const stops = Array.isArray(activeWebRoute.active_stops) ? activeWebRoute.active_stops : [];
+      const nextStop = stops.find((s) => s && !s.collected) || stops[0];
+      if (nextStop && Number.isFinite(Number(nextStop.lat)) && Number.isFinite(Number(nextStop.lng))) {
+        if (Math.hypot(pLat - Number(nextStop.lat), pLng - Number(nextStop.lng)) < 250) {
+          showLocalizedToast('page.route.reattached', null, 'Arrived at route — auto-follow resumed!');
+          return true;
+        }
+      }
+    } catch (e) {}
+    return false;
   }
 
   function focusActiveRouteOnMap(routeStatus) {
@@ -2627,6 +2675,11 @@
         const routeKey = `${res.path_id || res.title || ''}:${res.active_section || 0}`;
         lastSyncedNativeFoundSig = `${routeKey}:${[...built.markedIds].sort().join(',')}`;
         userClearedNativeRouteId = '';
+        if (!opts.silent) {
+          routeInspecting = true;
+          autoPanPinned = false;
+          ensureRecenterBtn();
+        }
         handleRouteUpdatedEvent(res, { fit: false });
         if (!opts.silent) {
           const capturedTitle = String(res.title || built.doc.title || 'Route');
@@ -2976,6 +3029,30 @@
 
     syncRouteOverlayForMapChange(ctx);
     const curMapId = activeAdapter.getCurrentMapId(ctx);
+    const inspectingActive = Boolean(routeInspecting && activeWebRoute && activeWebRoute.active);
+    if (inspectingActive) {
+      if (autoMark || maybeSmartReattach(lastCanonicalPos)) {
+        routeInspecting = false;
+        autoPanPinned = true;
+        ensureRecenterBtn();
+        renderRouteBar(activeWebRoute);
+      } else {
+        if (curMapId === targetMapId) {
+          ensureCalibrated(ctx);
+          const tf = CT.getTransform(activeAdapter.id, targetMapId);
+          const ll = tf ? CT.canonicalToLeaflet(tf, lat, lng) : null;
+          if (ll) {
+            const heading = Number.isFinite(Number(data.heading)) ? Number(data.heading) : null;
+            const camHeading = Number.isFinite(Number(data.camera_heading)) ? Number(data.camera_heading) : null;
+            updatePlayerMarker(ctx, ll, heading, camHeading);
+          }
+          ensureRecenterBtn();
+          pushNearbyPins(ctx, { force: false, userInitiated: false });
+        }
+        return;
+      }
+    }
+
     if (curMapId !== targetMapId) {
       // Never force full-page reload on a hidden secondary tab when another map tab is driving.
       const now = Date.now();
@@ -3235,7 +3312,12 @@
       case 'GH_CMD_ROUTE_IMPORT':
         extRequest('/route', { method: 'GET' }).then((resp) => {
           const res = resp && resp.ok ? resp.data : null;
-          if (res && res.active) handleRouteUpdatedEvent(res, { fit: Boolean(data.fit) });
+          if (res && res.active) {
+            routeInspecting = true;
+            autoPanPinned = false;
+            ensureRecenterBtn();
+            handleRouteUpdatedEvent(res, { fit: Boolean(data.fit) });
+          }
         }).catch(() => {});
         break;
       case 'GH_CMD_ROUTE_EXPORT':
@@ -3328,7 +3410,13 @@
     const tf = CT.getTransform(activeAdapter.id, mapId);
     if (!tf) return;
     const info = activeAdapter.getOpenPopupPin(ctx, tf);
-    if (!info || !info.anchorEl || !info.pin) return;
+    if (!info || !info.anchorEl || !info.pin) {
+      const staleBtn = document.getElementById('gh-popup-navigate-btn');
+      if (staleBtn && staleBtn.parentNode) {
+        staleBtn.parentNode.removeChild(staleBtn);
+      }
+      return;
+    }
     const existing = info.container.querySelector('#gh-popup-navigate-btn');
     if (existing) {
       existing.dataset.ghPinId = String(info.pin.id);
@@ -3586,6 +3674,13 @@
       return tf ? activeAdapter.collectVisiblePins(ctx, tf).filter((p) => !p.marked) : [];
     },
     getActiveRoute: () => activeWebRoute,
+    isRouteInspecting: () => routeInspecting,
+    setRouteInspecting: (v) => {
+      routeInspecting = Boolean(v);
+      if (routeInspecting) autoPanPinned = false;
+      ensureRecenterBtn();
+      if (activeWebRoute) renderRouteBar(activeWebRoute);
+    },
     syncRouteOverlay: () => syncRouteOverlayForMapChange(getLiveContext()),
     syncNativeRoute: () => syncNativeProviderRoute(getLiveContext(), { force: true }),
     getLanguage: () => (window.GHI18n ? window.GHI18n.getLang() : 'en'),
@@ -3599,8 +3694,10 @@
     setCompactUI: applyCompactUi,
     toggleCompactUI: () => applyCompactUi(!compactUiEnabled),
     recenter: () => {
+      routeInspecting = false;
       autoPanPinned = true;
       ensureRecenterBtn();
+      if (activeWebRoute && activeWebRoute.active) renderRouteBar(activeWebRoute);
       const ctx = getLiveContext();
       if (ctx && lastCanonicalPos) {
         const tf = CT.getTransform(activeAdapter.id, lastCanonicalPos.map_id);

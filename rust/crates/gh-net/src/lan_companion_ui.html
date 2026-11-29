@@ -929,9 +929,16 @@
         hdCtx.lineCap = 'round';
         hdCtx.lineJoin = 'round';
         if (isDone) {
-          hdCtx.setLineDash([6, 5]);
-          hdCtx.strokeStyle = 'rgba(148,163,184,0.52)';
-          hdCtx.lineWidth = 2.0;
+          hdCtx.strokeStyle = 'rgba(2,6,23,0.52)';
+          hdCtx.lineWidth = 4.6;
+          hdCtx.beginPath();
+          hdCtx.moveTo(x1, y1);
+          hdCtx.lineTo(x2, y2);
+          hdCtx.stroke();
+
+          hdCtx.globalAlpha = 0.72;
+          hdCtx.strokeStyle = routeAccent;
+          hdCtx.lineWidth = 2.4;
           hdCtx.beginPath();
           hdCtx.moveTo(x1, y1);
           hdCtx.lineTo(x2, y2);
@@ -980,6 +987,14 @@
         const a = rStops[edge[0]], b = rStops[edge[1]];
         if (!a || !b) continue;
         drawRouteSeg(a.lat, a.lng, b.lat, b.lng, Boolean(a.collected && b.collected));
+      }
+      const ns = activeRoute.next_section_start;
+      if (ns && ns.lat != null && ns.lng != null && rStops.length > 0) {
+        const lastStop = rStops[rStops.length - 1];
+        if (lastStop && lastStop.lat != null && lastStop.lng != null &&
+            Math.hypot(Number(lastStop.lat) - Number(ns.lat), Number(lastStop.lng) - Number(ns.lng)) > 1) {
+          drawRouteSeg(lastStop.lat, lastStop.lng, ns.lat, ns.lng, Boolean(lastStop.collected && ns.collected));
+        }
       }
       // Subtle bend joints underneath markers for walking waypoints only (collectibles render as full HoYoLAB markers below).
       for (let idx = 0; idx < rStops.length; idx++) {

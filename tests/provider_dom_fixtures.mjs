@@ -1769,6 +1769,11 @@ async function main() {
         }
       };
 
+      // Ensure a stale Navigate button from a collectible popup is removed when switching to a route popup
+      h.renderInfoWindow(String(cols[0].id));
+      await new Promise((r) => setTimeout(r, 40));
+      const hadCollectibleNavBtn = Boolean(document.getElementById('gh-popup-navigate-btn'));
+
       const reqStart = window.__ghRequests.length;
       h.store.setState({ community: [routeRec], shownRouteId: '100000076' });
       await new Promise((r) => setTimeout(r, 120));
@@ -1783,6 +1788,8 @@ async function main() {
         doc.source && doc.source.provider === 'appsample' &&
         doc.source.path_id === '100000076' &&
         Array.isArray(doc.sections) && doc.sections.length === 2 &&
+        doc.sections[0].color === '#fde047' &&
+        doc.sections[1].color === '#fb923c' &&
         doc.sections[0].stops[0].kind === 'teleport' &&
         doc.sections[0].stops[0].id === 'appsample:' + startTp.id &&
         doc.sections[0].stops[1].kind === 'collectible' &&
@@ -1792,8 +1799,54 @@ async function main() {
         doc.sections[1].stops[0].id === 'appsample:tp_mid_2' &&
         doc.sections[1].stops[1].kind === 'collectible' &&
         bar && bar.textContent.includes('Aberrant Chimeric Monsters') &&
-        document.body.classList.contains('gh-appsample-native-route')
+        document.body.classList.contains('gh-appsample-native-route') &&
+        !document.getElementById('gh-tsp-route-svg') &&
+        window.__GH_BRIDGE__.isRouteInspecting() === true
       );
+
+      // Route popup must never show the single-pin Navigate button, and toggling related markers preserves inspection
+      h.renderInfoWindow('100000076');
+      await new Promise((r) => setTimeout(r, 40));
+      const noRouteNavBtn = hadCollectibleNavBtn && !document.getElementById('gh-popup-navigate-btn');
+      const prevTypes = Array.isArray(h.store.getState().types) ? h.store.getState().types : [];
+      h.store.setState({ types: [...new Set([...prevTypes, String(cols[0].type)])] });
+      await new Promise((r) => setTimeout(r, 60));
+
+      // Pressing M (SYNC_POSITION_ONLY) or minimap tick far from route keeps route view pinned (does not snap back to player)
+      const setViewBeforeFar = window.__ghSetViewCalls.length;
+      const panBeforeFar = window.__ghPanToCalls.length;
+      window.__ghSendServerEvent({
+        type: 'SYNC_POSITION_ONLY',
+        map_id: 2,
+        lat: -4500,
+        lng: -4500,
+        heading: 90,
+        zoom_ratio_t: 0.5
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const noSnapOnFarM = (
+        window.__ghSetViewCalls.length === setViewBeforeFar &&
+        window.__ghPanToCalls.length === panBeforeFar &&
+        window.__GH_BRIDGE__.isRouteInspecting() === true
+      );
+
+      // Teleporting within <250u of route anchor triggers smart re-attach and resumes map pan
+      const anchorStop = doc && doc.sections && doc.sections[0] && doc.sections[0].stops && doc.sections[0].stops[0];
+      if (anchorStop) {
+        window.__ghSendServerEvent({
+          type: 'MINIMAP_POSITION',
+          map_id: 2,
+          lat: anchorStop.lat + 20,
+          lng: anchorStop.lng + 20,
+          heading: 0
+        });
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      const reattachedOk = (
+        window.__GH_BRIDGE__.isRouteInspecting() === false &&
+        window.__ghPanToCalls.length > panBeforeFar
+      );
+      h.renderInfoWindow(null);
 
       // Marking first collectible in store syncs /route sync_marked with appsample:<id>
       const reqMarkStart = window.__ghRequests.length;
@@ -1830,7 +1883,16 @@ async function main() {
       const hideClear = window.__ghRequests.slice(reqHide2Start).some((r) => r.path === '/route' && r.body && r.body.action === 'clear');
       const hideOk = Boolean(reselectedLoad && hideClear && !document.body.classList.contains('gh-appsample-native-route'));
 
-      return { ok: loadOk && markSyncOk && stopOk && hideOk, loadOk, markSyncOk, stopOk, hideOk };
+      return {
+        ok: loadOk && noRouteNavBtn && noSnapOnFarM && reattachedOk && markSyncOk && stopOk && hideOk,
+        loadOk,
+        noRouteNavBtn,
+        noSnapOnFarM,
+        reattachedOk,
+        markSyncOk,
+        stopOk,
+        hideOk
+      };
     })()`);
     record('appsample_native_farming_route_sync', asNativeRouteRes.ok, JSON.stringify(asNativeRouteRes));
 

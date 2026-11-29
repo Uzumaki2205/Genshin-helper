@@ -223,14 +223,27 @@ pub fn ensure_default_desktop() {
 
 // ---------- Pure WindowFinder Logic (Deterministic & Unit-Testable) ----------
 
+fn is_browser_process_name(proc_name: &str) -> bool {
+    let proc_lower = proc_name.trim().to_ascii_lowercase();
+    !proc_lower.is_empty()
+        && (BROWSER_PROCESS_NAMES.contains(&proc_lower.as_str()) || proc_lower == "comet.exe")
+}
+
 pub fn is_ignored_game_window(title: &str, class_name: &str) -> bool {
     if GAME_IGNORED_CLASSES.contains(&class_name) {
+        return true;
+    }
+    let cls_lower = class_name.to_ascii_lowercase();
+    if BROWSER_CLASSES.iter().any(|bc| cls_lower.contains(bc))
+        || cls_lower.contains("chrome_widgetwin")
+    {
         return true;
     }
     let tl = title.to_lowercase();
     GAME_IGNORED_TITLE_SUBSTRINGS
         .iter()
         .any(|sub| tl.contains(sub))
+        || BROWSER_KEYWORDS.iter().any(|kw| tl.contains(kw))
 }
 
 pub fn matches_game_window(title: &str, class_name: &str, titles: &[&str]) -> bool {
@@ -249,6 +262,18 @@ pub fn matches_game_window(title: &str, class_name: &str, titles: &[&str]) -> bo
         return true;
     }
     titles.iter().any(|t| tl.contains(&t.to_lowercase())) && !tl.contains("hoyoplay")
+}
+
+pub fn matches_game_window_with_proc(
+    title: &str,
+    class_name: &str,
+    proc_name: &str,
+    titles: &[&str],
+) -> bool {
+    if is_browser_process_name(proc_name) {
+        return false;
+    }
+    matches_game_window(title, class_name, titles)
 }
 
 pub fn is_non_covering_class(class_name: &str) -> bool {
@@ -565,8 +590,10 @@ impl WindowFinder {
         if !fg.0.is_null() && unsafe { IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() } {
             let cls = get_class_name(fg);
             let title = get_window_text_trimmed(fg);
+            let proc_name = get_hwnd_process_basename(fg);
             let title_lower = title.to_lowercase();
-            if !is_ignored_game_window(&title, &cls)
+            if !is_browser_process_name(&proc_name)
+                && !is_ignored_game_window(&title, &cls)
                 && (cls == "UnityWndClass"
                     || titles
                         .iter()
@@ -577,8 +604,8 @@ impl WindowFinder {
             }
         }
 
-        // Step 2: Enumerate visible non-minimized windows, choose largest area
-        let mut best: Option<(i64, isize, i32, i32, i32, i32)> = None;
+        // Step 2: Enumerate visible non-minimized windows, preferring UnityWndClass then largest area
+        let mut best: Option<(bool, i64, isize, i32, i32, i32, i32)> = None;
         for hwnd in enumerate_top_level_windows() {
             // SAFETY: Validating visibility and non-minimized state.
             if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
@@ -586,17 +613,20 @@ impl WindowFinder {
             }
             let cls = get_class_name(hwnd);
             let title = get_window_text_trimmed(hwnd);
-            if !matches_game_window(&title, &cls, titles) {
+            let proc_name = get_hwnd_process_basename(hwnd);
+            if !matches_game_window_with_proc(&title, &cls, &proc_name, titles) {
                 continue;
             }
             if let Some((l, t, w, h)) = get_rect_min(hwnd, 1000, 600) {
+                let is_unity = cls == "UnityWndClass";
                 let area = (w as i64).saturating_mul(h as i64);
-                if best.as_ref().is_none_or(|b| area > b.0) {
-                    best = Some((area, hwnd.0 as isize, l, t, w, h));
+                let cand_rank = (is_unity, area);
+                if best.as_ref().is_none_or(|b| cand_rank > (b.0, b.1)) {
+                    best = Some((is_unity, area, hwnd.0 as isize, l, t, w, h));
                 }
             }
         }
-        if let Some((_, hwnd, l, t, w, h)) = best {
+        if let Some((_, _, hwnd, l, t, w, h)) = best {
             return Some((hwnd, l, t, w, h));
         }
 
@@ -740,7 +770,7 @@ impl WindowFinder {
         }
         ensure_default_desktop();
 
-        let mut best: Option<(i64, isize)> = None;
+        let mut best: Option<(bool, i64, isize)> = None;
         for hwnd in enumerate_top_level_windows() {
             // SAFETY: Includes minimized windows (`IsIconic`) as long as `IsWindowVisible` holds.
             if unsafe { !IsWindowVisible(hwnd).as_bool() } {
@@ -748,15 +778,18 @@ impl WindowFinder {
             }
             let cls = get_class_name(hwnd);
             let title = get_window_text_trimmed(hwnd);
-            if !matches_game_window(&title, &cls, titles) {
+            let proc_name = get_hwnd_process_basename(hwnd);
+            if !matches_game_window_with_proc(&title, &cls, &proc_name, titles) {
                 continue;
             }
+            let is_unity = cls == "UnityWndClass";
             let area = normal_window_area(hwnd);
-            if best.as_ref().is_none_or(|b| area > b.0) {
-                best = Some((area, hwnd.0 as isize));
+            let cand_rank = (is_unity, area);
+            if best.as_ref().is_none_or(|b| cand_rank > (b.0, b.1)) {
+                best = Some((is_unity, area, hwnd.0 as isize));
             }
         }
-        best.map(|(_, hwnd)| hwnd)
+        best.map(|(_, _, hwnd)| hwnd)
     }
 
     pub fn find_browser_window_any_state(specific_only: bool) -> Option<isize> {
@@ -1717,6 +1750,33 @@ mod tests {
         );
         let fb = WindowFinder::get_game_window(&["__DefinitelyNoSuchGameWindow__"], true);
         assert_eq!(fb, Some((0, 0, 0, sw, sh)));
+    }
+
+    #[test]
+    fn window_finder_never_matches_web_map_browser_windows() {
+        assert!(!matches_game_window(
+            "Genshin Impact Interactive World Map - Brave",
+            "Chrome_WidgetWin_1",
+            &["Genshin Impact"]
+        ));
+        assert!(!matches_game_window_with_proc(
+            "Genshin Impact Interactive World Map",
+            "",
+            "brave.exe",
+            &["Genshin Impact"]
+        ));
+        assert!(!matches_game_window_with_proc(
+            "Genshin Impact",
+            "",
+            "comet.exe",
+            &["Genshin Impact"]
+        ));
+        assert!(matches_game_window_with_proc(
+            "Genshin Impact",
+            "UnityWndClass",
+            "genshinimpact.exe",
+            &["Genshin Impact"]
+        ));
     }
 
     #[test]

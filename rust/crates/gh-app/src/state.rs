@@ -3588,6 +3588,7 @@ pub(crate) fn build_radar_route_overlay(
     let mut seen_ids: HashSet<&str> = filter_pins.iter().map(|p| p.id.as_str()).collect();
     let mut extra_pins: Vec<RadarPin> = Vec::new();
     let mut step_counter = 0usize;
+    let continuous_sections = doc.source.provider.eq_ignore_ascii_case("appsample");
 
     for (si, sec) in doc.sections.iter().enumerate() {
         let emphasized = si == active_sec_idx;
@@ -3642,6 +3643,25 @@ pub(crate) fn build_radar_route_overlay(
                     step_counter += 1;
                 }
             }
+        }
+
+        if continuous_sections
+            && let Some(next_sec) = doc.sections.get(si + 1)
+            && let (Some(last_cur), Some(first_next)) =
+                (sec.stops.last(), next_sec.stops.first())
+            && (last_cur.lat - first_next.lat).hypot(last_cur.lng - first_next.lng) > 1.0
+        {
+            legs.push(RadarRouteLeg {
+                from_lat: last_cur.lat,
+                from_lng: last_cur.lng,
+                to_lat: first_next.lat,
+                to_lng: first_next.lng,
+                done: nav.is_route_stop_done(&last_cur.id) && nav.is_route_stop_done(&first_next.id),
+                step_index: step_counter,
+                color,
+                emphasized,
+            });
+            step_counter += 1;
         }
 
         for stop in &sec.stops {
@@ -5019,5 +5039,97 @@ mod tests {
         state.audio.close();
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn appsample_radar_route_overlay_bridges_consecutive_sections_continuously() {
+        use gh_core::route_doc::{RouteDocument, RouteSection, RouteSource, RouteStop};
+
+        let make_doc = |provider: &str| RouteDocument {
+            title: "Glaze Lily Route".to_owned(),
+            map_id: 2,
+            source: RouteSource {
+                provider: provider.to_owned(),
+                path_id: Some("100000100".to_owned()),
+                ..Default::default()
+            },
+            sections: vec![
+                RouteSection {
+                    index: 0,
+                    name: "Section 1".to_owned(),
+                    color: "#fde047".to_owned(),
+                    stops: vec![
+                        RouteStop {
+                            id: format!("{provider}:s1_0"),
+                            kind: RouteStopKind::Collectible,
+                            lat: 100.0,
+                            lng: 100.0,
+                            name: "Stop 1".to_owned(),
+                            ..Default::default()
+                        },
+                        RouteStop {
+                            id: format!("{provider}:s1_1"),
+                            kind: RouteStopKind::Collectible,
+                            lat: 200.0,
+                            lng: 150.0,
+                            name: "Stop 2".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    edges: vec![(0, 1)],
+                    ..Default::default()
+                },
+                RouteSection {
+                    index: 1,
+                    name: "Section 2".to_owned(),
+                    color: "#fb923c".to_owned(),
+                    stops: vec![
+                        RouteStop {
+                            id: format!("{provider}:s2_tp"),
+                            kind: RouteStopKind::Teleport,
+                            lat: 450.0,
+                            lng: 320.0,
+                            name: "Teleport 2".to_owned(),
+                            ..Default::default()
+                        },
+                        RouteStop {
+                            id: format!("{provider}:s2_1"),
+                            kind: RouteStopKind::Collectible,
+                            lat: 520.0,
+                            lng: 380.0,
+                            name: "Stop 3".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    edges: vec![(0, 1)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let empty_pins = Arc::new(Vec::new());
+
+        let mut nav_as = NavigationController::new();
+        nav_as.load_route_document(make_doc("appsample"), Some(0), &[]);
+        let ov_as = build_radar_route_overlay(&mut nav_as, 2, &empty_pins);
+        let legs_as = ov_as.route_legs.expect("appsample radar route legs");
+        assert_eq!(legs_as.len(), 3, "S1 leg + S1->S2 bridge + S2 leg: {legs_as:?}");
+        let bridge = &legs_as[1];
+        assert_eq!((bridge.from_lat, bridge.from_lng), (200.0, 150.0));
+        assert_eq!((bridge.to_lat, bridge.to_lng), (450.0, 320.0));
+        assert_eq!(bridge.color, [0xfd, 0xe0, 0x47, 235]);
+        assert!(bridge.emphasized);
+
+        let status_as = nav_as.route_status_json();
+        assert_eq!(status_as["next_section_start"]["id"], "appsample:s2_tp");
+
+        let mut nav_hy = NavigationController::new();
+        nav_hy.load_route_document(make_doc("hoyolab"), Some(0), &[]);
+        let ov_hy = build_radar_route_overlay(&mut nav_hy, 2, &empty_pins);
+        let legs_hy = ov_hy.route_legs.expect("hoyolab radar route legs");
+        assert_eq!(legs_hy.len(), 2, "HoYoLAB sections must NOT bridge");
+        let status_hy = nav_hy.route_status_json();
+        assert!(status_hy["next_section_start"].is_null());
     }
 }

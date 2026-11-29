@@ -170,6 +170,7 @@ pub fn compute_guide_scene(inp: &GuideInput<'_>) -> Option<MMapGuideScene> {
     // Screen-space boxes of the whole route and of the active section: their stops (the
     // teleport only for a section without stops — an auto-suggested waypoint can lie well
     // outside the section and must not drag its centre off-screen).
+    let continuous_sections = doc.source.provider.eq_ignore_ascii_case("appsample");
     let mut route_box: Option<Box4> = None;
     let mut sec_box: Option<Box4> = None;
     for (si, s) in doc.sections.iter().enumerate() {
@@ -188,13 +189,37 @@ pub fn compute_guide_scene(inp: &GuideInput<'_>) -> Option<MMapGuideScene> {
             continue;
         }
         if inp.mode == MMapOverlayMode::Full {
+            let color = parse_hex_rgba(&s.color, 232);
+            let emphasized = si == inp.active;
             scene.paths.push(MMapPath {
                 points: pts.iter().map(|&(x, y)| [px(x, w), px(y, h)]).collect(),
                 edges: s.edges.clone(),
                 done: inp.done.get(si).cloned().unwrap_or_default(),
-                color: parse_hex_rgba(&s.color, 232),
-                emphasized: si == inp.active,
+                color,
+                emphasized,
             });
+            if continuous_sections
+                && let Some(next_sec) = doc.sections.get(si + 1)
+                && let (Some(last_cur), Some(first_next)) =
+                    (s.stops.last(), next_sec.stops.first())
+                && (last_cur.lat - first_next.lat).hypot(last_cur.lng - first_next.lng) > 1.0
+            {
+                let (bx0, by0) = to_screen(last_cur.lat, last_cur.lng);
+                let (bx1, by1) = to_screen(first_next.lat, first_next.lng);
+                let last_done = inp.done.get(si).and_then(|d| d.last().copied()).unwrap_or(false);
+                let next_done = inp
+                    .done
+                    .get(si + 1)
+                    .and_then(|d| d.first().copied())
+                    .unwrap_or(false);
+                scene.paths.push(MMapPath {
+                    points: vec![[px(bx0, w), px(by0, h)], [px(bx1, w), px(by1, h)]],
+                    edges: vec![(0, 1)],
+                    done: vec![last_done, next_done],
+                    color,
+                    emphasized,
+                });
+            }
         }
     }
     let (route_box, sec_box) = (route_box?, sec_box?);
@@ -851,5 +876,31 @@ mod tests {
         .expect("fallback scene");
         assert_eq!(fb.stage, MMapGuideStage::Locating);
         assert!(fb.banner.expect("banner").0.contains("Thần Đồng Hang"));
+    }
+
+    #[test]
+    fn appsample_full_mode_bridges_sections_without_altering_section_focus_box() {
+        let mut d_hy = doc();
+        d_hy.source.provider = "hoyolab".into();
+        let mut d_as = d_hy.clone();
+        d_as.source.provider = "appsample".into();
+
+        // Zoom out so both sections lie near the screen centre while remaining distinct.
+        let v = view(4500.0, 700.0, 1.9);
+        let s_hy = scene_for(&d_hy, 0, v);
+        let s_as = scene_for(&d_as, 0, v);
+
+        assert_eq!(s_hy.paths.len(), 2, "HoYoLAB emits one path per section");
+        assert_eq!(s_as.paths.len(), 3, "AppSample appends inter-section bridge leg");
+        assert_eq!(s_as.focus_box, s_hy.focus_box, "bridge must not expand focus box");
+
+        let bridge = &s_as.paths[1];
+        assert_eq!(bridge.points.len(), 2);
+        assert_eq!(bridge.edges, vec![(0, 1)]);
+        assert!(bridge.emphasized);
+        assert_eq!(bridge.color, parse_hex_rgba(&d_as.sections[0].color, 232));
+        // Bridge ends match the first section's tail point and second section's head point.
+        assert_eq!(bridge.points[0], s_as.paths[0].points[1]);
+        assert_eq!(bridge.points[1], s_as.paths[2].points[0]);
     }
 }

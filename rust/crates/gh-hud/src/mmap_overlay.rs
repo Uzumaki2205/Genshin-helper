@@ -243,11 +243,39 @@ pub fn layout_scene(fonts: &mut HudFonts, sc: &MMapGuideScene) -> Option<SceneLa
         bounds = union(bounds, [a.x - r, a.y - r, a.x + r, a.y + r]);
         if !a.label.is_empty() {
             let (w, h) = card_size(fonts, &[(&a.label, st_sub)], pad * 0.8, max_card_w);
-            // Label sits on the screen-centre side of the arrow.
+            let margin = 8.0 * s;
+            let arrow_r = 30.0 * s;
+            let (hw, hh) = (w * 0.5, h * 0.5);
+            // Push card strictly clear of `[a.x ± arrow_r, a.y ± arrow_r]` along screen-centre ray.
             let back = a.angle_rad + std::f32::consts::PI;
-            let (lx, ly) = (a.x + back.cos() * 70.0 * s, a.y + back.sin() * 52.0 * s);
-            let left = (lx - w * 0.5).clamp(8.0 * s, (gw - w - 8.0 * s).max(8.0 * s));
-            let top = (ly - h * 0.5).clamp(8.0 * s, (gh - h - 8.0 * s).max(8.0 * s));
+            let (bx, by) = (back.cos(), back.sin());
+            let tx = if bx.abs() > 1e-4 {
+                (hw + arrow_r) / bx.abs()
+            } else {
+                f32::INFINITY
+            };
+            let ty = if by.abs() > 1e-4 {
+                (hh + arrow_r) / by.abs()
+            } else {
+                f32::INFINITY
+            };
+            let t = tx.min(ty);
+            let (lx, ly) = (a.x + bx * t, a.y + by * t);
+            let left = (lx - hw).clamp(margin, (gw - w - margin).max(margin));
+            let mut top = (ly - hh).clamp(margin, (gh - h - margin).max(margin));
+            let overlaps_arrow = left < a.x + arrow_r
+                && left + w > a.x - arrow_r
+                && top < a.y + arrow_r
+                && top + h > a.y - arrow_r;
+            if overlaps_arrow {
+                let above = a.y - arrow_r - h;
+                let below = a.y + arrow_r;
+                if above >= margin {
+                    top = above;
+                } else if below + h <= gh - margin {
+                    top = below;
+                }
+            }
             let b = [left, top, left + w, top + h];
             arrow_label_box = Some(b);
             bounds = union(bounds, b);
@@ -507,8 +535,11 @@ pub fn render_guide_pixmap_into<'a>(
         }
     }
 
-    // Edge arrow: unified symmetrical Tinh Tú (Star Dart) pointing at the target region.
+    // Edge arrow: draw the text card first so the golden Star Dart always renders cleanly on top.
     if let Some(a) = &sc.arrow {
+        if let Some(lb) = layout.arrow_label_box {
+            draw_card(pm, fonts, lb, &[(&a.label, st_sub)], pad * 0.8, with_alpha(accent, 220), s, t);
+        }
         crate::star_dart::draw_star_dart(
             pm,
             a.x,
@@ -519,9 +550,6 @@ pub fn render_guide_pixmap_into<'a>(
             t,
             None,
         );
-        if let Some(lb) = layout.arrow_label_box {
-            draw_card(pm, fonts, lb, &[(&a.label, st_sub)], pad * 0.8, with_alpha(accent, 220), s, t);
-        }
     }
 
     // Teleport: double ring on the waypoint + popup card.
@@ -1046,5 +1074,52 @@ mod tests {
         );
 
         ctrl.close();
+    }
+
+    #[test]
+    fn long_arrow_label_never_overlaps_edge_arrow_on_any_edge() {
+        let mut fonts = HudFonts::new();
+        let s = ui_scale(RectI32 { x: 0, y: 0, width: 2560, height: 1440 });
+        let arrow_r = 24.0 * s;
+        let label = "Tuyến: Glaze Lily farming route — Qingce Village".to_owned();
+        let pi = std::f32::consts::PI;
+
+        let cases = [
+            ("right", 2355.0f32, 774.0f32, 0.0f32),
+            ("left", 230.0, 720.0, pi),
+            ("top", 1280.0, 200.0, -pi * 0.5),
+            ("bottom", 1280.0, 1238.0, pi * 0.5),
+            ("top-right", 2355.0, 200.0, -pi * 0.25),
+            ("top-left", 230.0, 200.0, -pi * 0.75),
+            ("bottom-right", 2355.0, 1238.0, pi * 0.25),
+            ("bottom-left", 230.0, 1238.0, pi * 0.75),
+        ];
+
+        for (tag, x, y, angle_rad) in cases {
+            let mut sc = scene(MMapGuideStage::Route);
+            sc.paths.clear();
+            sc.focus_box = None;
+            sc.arrow = Some(MMapEdgeArrow { x, y, angle_rad, label: label.clone() });
+            let layout = layout_scene(&mut fonts, &sc).expect("layout");
+            let lb = layout.arrow_label_box.expect("arrow label box");
+            assert!(
+                lb[0] >= 0.0 && lb[1] >= 0.0 && lb[2] <= 2560.0 && lb[3] <= 1440.0,
+                "{tag}: label box out of bounds: {lb:?}"
+            );
+            let overlaps = lb[0] < x + arrow_r
+                && lb[2] > x - arrow_r
+                && lb[1] < y + arrow_r
+                && lb[3] > y - arrow_r;
+            assert!(
+                !overlaps,
+                "{tag}: long label {lb:?} overlaps edge arrow box ({}..{}, {}..{})",
+                x - arrow_r,
+                x + arrow_r,
+                y - arrow_r,
+                y + arrow_r
+            );
+            let pm = render_guide_pixmap(&mut fonts, &sc, &layout).expect("pixmap");
+            assert!(alpha_at(&pm, &layout, x, y) > 100, "{tag}: arrow body must be opaque");
+        }
     }
 }

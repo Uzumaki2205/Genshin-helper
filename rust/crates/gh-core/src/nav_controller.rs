@@ -2277,6 +2277,19 @@ impl NavigationController {
             })
             .unwrap_or_default();
 
+        let next_section_start = if doc.source.provider.eq_ignore_ascii_case("appsample")
+            && let Some(next_first) = doc.sections.get(sec_idx + 1).and_then(|s| s.stops.first())
+        {
+            Some(json!({
+                "id": next_first.id,
+                "lat": next_first.lat,
+                "lng": next_first.lng,
+                "collected": self.is_route_stop_done(&next_first.id),
+            }))
+        } else {
+            None
+        };
+
         json!({
             "active": true,
             "title": doc.title,
@@ -2295,6 +2308,7 @@ impl NavigationController {
             "route_done": route_done,
             "route_total": route_total,
             "anchor_teleport": cur_sec.and_then(|s| s.anchor_teleport.as_ref()),
+            "next_section_start": next_section_start,
             "active_edges": cur_sec.map(|s| &s.edges),
             "active_stops": active_stops,
             "sections_summary": sections_summary,
