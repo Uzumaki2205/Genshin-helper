@@ -301,7 +301,7 @@ function applyAppUpdateSnapshot(data) {
     progress_pct: typeof data.progress_pct === 'number' ? data.progress_pct : 0,
     app_update_mode: typeof data.app_update_mode === 'string'
       ? data.app_update_mode
-      : (lastStatus && typeof lastStatus.app_update_mode === 'string' ? lastStatus.app_update_mode : 'auto'),
+      : (lastStatus && typeof lastStatus.app_update_mode === 'string' ? lastStatus.app_update_mode : 'notify'),
     auto_check_app_updates: typeof data.auto_check_app_updates === 'boolean'
       ? data.auto_check_app_updates
       : (lastStatus && typeof lastStatus.auto_check_app_updates === 'boolean' ? lastStatus.auto_check_app_updates : true),

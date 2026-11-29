@@ -1532,7 +1532,7 @@ impl AppState {
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
                     if enabled {
-                        "auto".to_owned()
+                        "notify".to_owned()
                     } else {
                         "off".to_owned()
                     }
@@ -1764,9 +1764,10 @@ mod tests {
                 "5.7.0".to_owned(),
             ));
             st_mut.updater.set_allow_install_on_exit(true);
+            st_mut.config.write().unwrap().app_update_mode = "auto".to_owned();
         }
 
-        // 1. Background check in default "auto" mode triggers automatic SHA-256 + Authenticode pre-download
+        // 1. Background check in explicit "auto" mode triggers automatic SHA-256 + Authenticode pre-download
         let res = state_arc
             .run_app_update_check(false, false)
             .expect("background check ok");
@@ -1827,6 +1828,7 @@ mod tests {
                 },
                 "5.7.0".to_owned(),
             ));
+            st_mut.config.write().unwrap().app_update_mode = "auto".to_owned();
         }
 
         let res = state_arc
@@ -1862,6 +1864,62 @@ mod tests {
             !state_arc.paths.updates_dir().join(setup_name).exists(),
             "rejected non-PE installer must be deleted from updates/"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_notify_mode_notifies_without_auto_downloading() {
+        let payload = b"not-downloaded-in-notify-mode".to_vec();
+        let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
+        let (base, srv) = spawn_mock_release_server(setup_name, payload);
+
+        let root = temp_root("default_notify");
+        let mut state_arc = make_test_state_with_db(&root, None, None, None);
+        {
+            let st_mut = Arc::get_mut(&mut state_arc).expect("unique Arc in test");
+            st_mut.updater = Arc::new(AppUpdater::with_config(
+                UpdateCheckConfig {
+                    api_base_url: base.clone(),
+                    timeout_secs: 15,
+                    ..Default::default()
+                },
+                "5.7.0".to_owned(),
+            ));
+            st_mut.updater.set_allow_install_on_exit(true);
+        }
+        assert_eq!(
+            state_arc.config.read().unwrap().app_update_mode,
+            "notify",
+            "default app_update_mode must be manual-download notify"
+        );
+
+        let res = state_arc
+            .run_app_update_check(false, false)
+            .expect("check ok");
+        assert!(res.has_update);
+
+        std::thread::sleep(Duration::from_millis(120));
+        let snap = state_arc
+            .handle_app_update_command(&json!({"action": "status"}))
+            .unwrap();
+        assert_eq!(snap["phase"], "available");
+        assert_eq!(snap["app_update_mode"], "notify");
+        assert_eq!(snap["verified_ready"], false);
+        assert_eq!(snap["will_install_on_exit"], false);
+        assert!(!state_arc.apply_pending_update_on_exit(true));
+        assert!(!state_arc.paths.updates_dir().join(setup_name).exists());
+
+        // Drain the 2 remaining mock-server connections cleanly so srv.join() exits.
+        for path in [
+            format!("/dl/{setup_name}"),
+            "/dl/SHA256SUMS.txt".to_owned(),
+        ] {
+            let addr = base.strip_prefix("http://").unwrap_or(&base);
+            if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+                let _ = s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes());
+            }
+        }
+        srv.join().expect("mock server done");
         let _ = std::fs::remove_dir_all(&root);
     }
 

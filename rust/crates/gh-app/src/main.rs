@@ -18,8 +18,8 @@ use gh_app::session_recorder::{
     validate_ffmpeg_path,
 };
 use gh_app::state::{
-    AppState, GameState, HotkeySuppressContext, NavMarkConfirm, RouteState, WINDOW_TITLES,
-    get_hotkey_field,
+    AppState, GameState, HotkeySuppressContext, NavMarkConfirm, RouteState,
+    TrackingPerfCounters, WINDOW_TITLES, get_hotkey_field,
 };
 use gh_app::tracking_loop::run_tracking_loop;
 use gh_app::tracking_stack::{TrackingStackOptions, build_tracking_stack};
@@ -386,6 +386,22 @@ async fn main() {
     let game_rect_reader_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::clone(&state_slot);
     let env_health_reader_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::clone(&state_slot);
     let minimap_ring = diagnostics::MinimapPreLostRingBuffer::default();
+    let event_ring = diagnostics::RuntimeEventRing::default();
+    let previous_session = diagnostics::record_session_start(&paths.cache_dir);
+    if let Some(ref prev) = previous_session
+        && prev.get("clean_exit").and_then(|v| v.as_bool()) == Some(false)
+    {
+        let ver = prev
+            .get("app_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let reason = prev
+            .get("exit_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        event_ring.record(0.0, "prev_unclean_exit", &format!("ver={ver} reason={reason}"));
+        tracing::warn!("[Startup] Previous session did not exit cleanly (ver={ver}, reason={reason})");
+    }
     let diagnostics = Arc::new(
         DiagnosticManager::new(
             paths.clone(),
@@ -415,6 +431,7 @@ async fn main() {
         )
         .with_log_buffer(log_buffer)
         .with_minimap_ring(minimap_ring.clone())
+        .with_event_ring(event_ring.clone())
         .with_env_health_reader(Arc::new(move || {
             env_health_reader_slot
                 .lock()
@@ -479,6 +496,9 @@ async fn main() {
         minimap_recorder: Mutex::new(None),
         session_recorder: Mutex::new(None),
         minimap_ring,
+        event_ring,
+        diag_perf: TrackingPerfCounters::default(),
+        previous_session,
         diagnostics: Arc::clone(&diagnostics),
         updater: Arc::new(AppUpdater::new_from_env()),
         stop_tx: stop_tx.clone(),
@@ -956,6 +976,7 @@ async fn main() {
 
     let shutdown_done = Arc::new(AtomicBool::new(false));
     let watchdog_done = Arc::clone(&shutdown_done);
+    let watchdog_cache_dir = paths.cache_dir.clone();
     let _ = std::thread::Builder::new()
         .name("gh-shutdown-watchdog".to_owned())
         .spawn(move || {
@@ -967,6 +988,7 @@ async fn main() {
                 tracing::error!(
                     "[Shutdown] Watchdog expired after 8s; forcing process exit to prevent zombie lock"
                 );
+                diagnostics::record_session_exit(&watchdog_cache_dir, "watchdog");
                 std::process::exit(0);
             }
         });
@@ -1035,6 +1057,7 @@ async fn main() {
         let _ = state.apply_pending_update_on_exit(false);
     }
     shutdown_done.store(true, Ordering::Release);
+    diagnostics::record_session_exit(&paths.cache_dir, "clean");
     // Avoid waiting forever on detached startup HTTP/spawn_blocking threads during Tokio drop.
     std::process::exit(0);
 }

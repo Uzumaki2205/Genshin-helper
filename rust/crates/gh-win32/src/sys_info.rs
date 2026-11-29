@@ -12,17 +12,24 @@ use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICEW,
     ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW,
     GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentProcessId, GetGuiResources,
+    GetProcessHandleCount,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsIconic,
@@ -80,6 +87,68 @@ pub struct DisplayTopology {
     pub monitor_count: usize,
     pub primary_screen: [i32; 2],
     pub monitors: Vec<MonitorInfo>,
+}
+
+/// Non-PII process handle, GDI/USER object, thread, and RAM snapshot (for leak/hang diagnosis).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessResourceDiag {
+    pub gdi_objects: u32,
+    pub user_objects: u32,
+    pub handle_count: u32,
+    pub thread_count: u32,
+    pub system_ram_total_mb: Option<u64>,
+    pub system_ram_avail_mb: Option<u64>,
+}
+
+pub fn collect_process_resources() -> ProcessResourceDiag {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle needing no close.
+    let proc_h = unsafe { GetCurrentProcess() };
+    // SAFETY: `GetCurrentProcessId` reads the current PID.
+    let pid = unsafe { GetCurrentProcessId() };
+    // SAFETY: `proc_h` is the current process pseudo-handle.
+    let gdi_objects = unsafe { GetGuiResources(proc_h, GR_GDIOBJECTS) };
+    // SAFETY: `proc_h` is the current process pseudo-handle.
+    let user_objects = unsafe { GetGuiResources(proc_h, GR_USEROBJECTS) };
+    let mut handle_count = 0u32;
+    // SAFETY: `proc_h` is the current process pseudo-handle and `handle_count` is initialized.
+    let _ = unsafe { GetProcessHandleCount(proc_h, &mut handle_count) };
+
+    let mut thread_count = 0u32;
+    // SAFETY: Enumerate system thread snapshot to count threads belonging to `pid`.
+    if let Ok(snap) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) } {
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `entry.dwSize` initialized; `snap` is a valid snapshot handle.
+        if unsafe { Thread32First(snap, &mut entry) }.is_ok() {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    thread_count = thread_count.saturating_add(1);
+                }
+                // SAFETY: Iterate remaining thread entries.
+                if unsafe { Thread32Next(snap, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        // SAFETY: `snap` is closed once enumeration completes.
+        let _ = unsafe { CloseHandle(snap) };
+    }
+
+    let (system_ram_total_mb, system_ram_avail_mb) = match query_system_memory_mb() {
+        Some((tot, avail)) => (Some(tot), Some(avail)),
+        None => (None, None),
+    };
+
+    ProcessResourceDiag {
+        gdi_objects,
+        user_objects,
+        handle_count,
+        thread_count,
+        system_ram_total_mb,
+        system_ram_avail_mb,
+    }
 }
 
 /// Read-only game window state and borderless heuristic.
@@ -683,5 +752,15 @@ mod tests {
         let (total, avail) = query_system_memory_mb().expect("GlobalMemoryStatusEx");
         assert!(total >= 512, "unexpected total_mb={total}");
         assert!(avail <= total, "avail_mb={avail} > total_mb={total}");
+    }
+
+    #[test]
+    fn collect_process_resources_reports_counts_without_pii() {
+        let res = collect_process_resources();
+        assert!(res.handle_count > 0, "expected handle_count > 0");
+        assert!(res.thread_count >= 1, "expected thread_count >= 1");
+        assert!(res.system_ram_total_mb.is_some());
+        let json_s = serde_json::to_string(&res).unwrap().to_ascii_lowercase();
+        assert!(!json_s.contains(r":\users\"));
     }
 }

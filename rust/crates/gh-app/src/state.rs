@@ -1,7 +1,7 @@
 //! Shared runtime state and cross-subsystem actions for `gh-app`.
 
 use crate::capture_backend::FrameCapturer;
-use crate::diagnostics::{DiagnosticManager, MinimapPreLostRingBuffer};
+use crate::diagnostics::{DiagnosticManager, MinimapPreLostRingBuffer, RuntimeEventRing};
 use crate::minimap_recorder::MinimapRecorder;
 use crate::session_recorder::{NavFrameSnapshot, SessionRecorder, snapshot_nav_state};
 use crate::updater::AppUpdater;
@@ -37,11 +37,12 @@ use gh_hud::radar_map::{
     RadarScene, RadarTargetHint, parse_radar_pins_payload,
 };
 use gh_hud::toast::{HudToastOverlay, ToastKind};
-use gh_net::community_guide::CommunitySource;
+use gh_net::community_guide::{CommunitySource, text_for_hud_lang};
 use gh_net::hd_assets::{HoyolabHdTileProvider, UndergroundOverlayProvider};
 use gh_net::lan_companion::LanCompanionServer;
 use gh_net::pin_guide::{
-    HoYoLABLabelCatalog, NextSuggestion, PinGuide, PinGuideFetcher, PinIconCache,
+    HoYoLABLabelCatalog, NextSuggestion, PinGuide, PinGuideFetcher, PinIconCache, clean_guide_text,
+    hoyolab_lang_tag,
 };
 use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer};
 use gh_win32::audio::AudioFeedback;
@@ -353,6 +354,78 @@ impl HotkeySuppressContext {
     }
 }
 
+/// Lock-free tracking loop latency & capture backend counters for diagnostics.
+#[derive(Debug, Default)]
+pub struct TrackingPerfCounters {
+    pub tick_count: AtomicU64,
+    pub slow_tick_count: AtomicU64,
+    pub max_tick_ms_x10: AtomicU64,
+    pub last_tick_uptime_ms: AtomicU64,
+    pub cutscene_pause_count: AtomicU64,
+    pub last_capture_path_code: std::sync::atomic::AtomicU8,
+}
+
+impl TrackingPerfCounters {
+    fn encode_capture_path(path: Option<&str>) -> u8 {
+        match path {
+            Some("gdi") => 1,
+            Some("wgc_hdr") => 2,
+            Some("wgc_window") => 3,
+            _ => 0,
+        }
+    }
+
+    const fn decode_capture_path(code: u8) -> &'static str {
+        match code {
+            1 => "gdi",
+            2 => "wgc_hdr",
+            3 => "wgc_window",
+            _ => "none",
+        }
+    }
+
+    pub fn record_tick(&self, elapsed_ms: f64, uptime_ms: u64, capture_path: Option<&str>) {
+        self.tick_count.fetch_add(1, Ordering::Relaxed);
+        self.last_tick_uptime_ms.store(uptime_ms, Ordering::Relaxed);
+        if elapsed_ms.is_finite() && elapsed_ms > 50.0 {
+            self.slow_tick_count.fetch_add(1, Ordering::Relaxed);
+        }
+        if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+            let scaled = (elapsed_ms * 10.0).round().clamp(0.0, u64::MAX as f64) as u64;
+            let _ = self
+                .max_tick_ms_x10
+                .fetch_max(scaled, Ordering::Relaxed);
+        }
+        let code = Self::encode_capture_path(capture_path);
+        if code != 0 {
+            self.last_capture_path_code.store(code, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_cutscene_pause(&self) {
+        self.cutscene_pause_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self, now_uptime_ms: u64) -> Value {
+        let last_ms = self.last_tick_uptime_ms.load(Ordering::Relaxed);
+        let last_tick_age_ms = if last_ms == 0 {
+            None
+        } else {
+            Some(now_uptime_ms.saturating_sub(last_ms))
+        };
+        let max_ms = self.max_tick_ms_x10.load(Ordering::Relaxed) as f64 / 10.0;
+        let path_code = self.last_capture_path_code.load(Ordering::Relaxed);
+        json!({
+            "tick_count": self.tick_count.load(Ordering::Relaxed),
+            "slow_tick_count_gt50ms": self.slow_tick_count.load(Ordering::Relaxed),
+            "max_tick_ms": max_ms,
+            "last_tick_age_ms": last_tick_age_ms,
+            "cutscene_pause_count": self.cutscene_pause_count.load(Ordering::Relaxed),
+            "last_capture_path": Self::decode_capture_path(path_code),
+        })
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub config_path: PathBuf,
@@ -402,6 +475,9 @@ pub struct AppState {
     pub minimap_recorder: Mutex<Option<Arc<MinimapRecorder>>>,
     pub session_recorder: Mutex<Option<Arc<SessionRecorder>>>,
     pub minimap_ring: MinimapPreLostRingBuffer,
+    pub event_ring: RuntimeEventRing,
+    pub diag_perf: TrackingPerfCounters,
+    pub previous_session: Option<Value>,
     pub diagnostics: Arc<DiagnosticManager>,
     pub updater: Arc<AppUpdater>,
     pub stop_tx: watch::Sender<bool>,
@@ -409,6 +485,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn record_diag_event(&self, kind: &str, detail: &str) {
+        let up = self.start_instant.elapsed().as_secs_f64();
+        self.event_ring.record(up, kind, detail);
+    }
+
     pub fn record_session_event_with<F>(&self, kind: &str, build_fields: F)
     where
         F: FnOnce() -> Value,
@@ -1141,7 +1222,18 @@ impl AppState {
                 Ok(nav.route_status_json())
             }
             "load" | "import" => {
-                let doc = parse_route_auto(payload, Some(&self.maps_db))?;
+                let mut doc = parse_route_auto(payload, Some(&self.maps_db))?;
+                if !doc.source.provider.eq_ignore_ascii_case("hoyolab") {
+                    let lang_tag = hoyolab_lang_tag(Some(&get_language()));
+                    for sec in &mut doc.sections {
+                        for stop in &mut sec.stops {
+                            if !stop.note.is_empty() {
+                                stop.note =
+                                    text_for_hud_lang(&clean_guide_text(&stop.note), lang_tag);
+                            }
+                        }
+                    }
+                }
                 let preserve_section = json_truthy(req.get("preserve_section"), false);
                 let silent = json_truthy(req.get("silent"), false);
                 let mut sec_idx = json_i64(req.get("section_index"))
@@ -1194,6 +1286,15 @@ impl AppState {
                     nav.route_status_json()
                 };
                 self.push_route_state_update(&st);
+                self.record_diag_event(
+                    "route_load",
+                    &format!(
+                        "provider={} map={} secs={}",
+                        st.get("provider").and_then(Value::as_str).unwrap_or(""),
+                        st.get("map_id").and_then(Value::as_i64).unwrap_or(0),
+                        st.get("section_count").and_then(Value::as_u64).unwrap_or(0)
+                    ),
+                );
                 if !silent {
                     self.notify_route_loaded_in_game(&st);
                 }
@@ -1267,6 +1368,7 @@ impl AppState {
                     nav.route_status_json()
                 };
                 self.push_route_state_update(&st);
+                self.record_diag_event("route_clear", "cleared");
                 Ok(st)
             }
             "export" => {
@@ -2223,44 +2325,78 @@ impl AppState {
     }
 
     pub fn build_diag_env_health(&self) -> Value {
-        let cfg_opt = self.config.try_read().ok().map(|c| c.clone());
-        let (game_hwnd, uipi_val) = self
-            .game_state
-            .try_lock()
-            .ok()
-            .map(|gs| {
-                (
-                    gs.hwnd,
-                    gs.uipi_status
-                        .as_ref()
-                        .and_then(|u| serde_json::to_value(u).ok())
-                        .unwrap_or(Value::Null),
-                )
-            })
-            .unwrap_or((None, Value::Null));
+        let mut contended_locks: Vec<&'static str> = Vec::new();
+        let cfg_opt = match self.config.try_read() {
+            Ok(c) => Some(c.clone()),
+            Err(_) => {
+                contended_locks.push("config");
+                None
+            }
+        };
+        let (game_hwnd, uipi_val) = match self.game_state.try_lock() {
+            Ok(gs) => (
+                gs.hwnd,
+                gs.uipi_status
+                    .as_ref()
+                    .and_then(|u| serde_json::to_value(u).ok())
+                    .unwrap_or(Value::Null),
+            ),
+            Err(_) => {
+                contended_locks.push("game_state");
+                (None, Value::Null)
+            }
+        };
 
-        let (paimon_bootstrapped, global_relocator_ready, tracker_json) = self
-            .tracker
-            .try_lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref().map(|(tr, _)| {
-                    let (dx, dy) = tr.calibrated_offset_px();
-                    let paimon = tr.has_paimon_tpl();
-                    let reloc = tr.global_relocator_ready();
-                    let tj = json!({
-                        "state": tr.state().as_str(),
-                        "mode": tr.minimap_mode().as_str(),
-                        "zoom_regime": tr.zoom_regime().as_str(),
-                        "calibrated_offset_px": [dx, dy],
-                        "matcher_calls": tr.matcher_calls(),
-                        "stationary_skips": tr.stationary_skips(),
-                        "last_match_ms": (tr.last_match_ms() * 100.0).round() / 100.0,
-                    });
-                    (paimon, reloc, tj)
-                })
-            })
-            .unwrap_or((false, false, json!({"state": "unavailable"})));
+        let (paimon_bootstrapped, global_relocator_ready, tracker_json) =
+            match self.tracker.try_lock() {
+                Ok(g) => g
+                    .as_ref()
+                    .map(|(tr, _)| {
+                        let (dx, dy) = tr.calibrated_offset_px();
+                        let paimon = tr.has_paimon_tpl();
+                        let reloc = tr.global_relocator_ready();
+                        let tj = json!({
+                            "state": tr.state().as_str(),
+                            "mode": tr.minimap_mode().as_str(),
+                            "zoom_regime": tr.zoom_regime().as_str(),
+                            "calibrated_offset_px": [dx, dy],
+                            "matcher_calls": tr.matcher_calls(),
+                            "stationary_skips": tr.stationary_skips(),
+                            "last_match_ms": (tr.last_match_ms() * 100.0).round() / 100.0,
+                        });
+                        (paimon, reloc, tj)
+                    })
+                    .unwrap_or((false, false, json!({"state": "unavailable"}))),
+                Err(_) => {
+                    contended_locks.push("tracker");
+                    (false, false, json!({"state": "contended"}))
+                }
+            };
+
+        let (route_active, route_provider, route_sections) = match self.nav_controller.try_lock() {
+            Ok(nav) => {
+                if let Some((doc, _)) = nav.active_route_doc() {
+                    (true, doc.source.provider.clone(), doc.sections.len())
+                } else {
+                    (false, String::new(), 0)
+                }
+            }
+            Err(_) => {
+                contended_locks.push("nav_controller");
+                (false, "contended".to_owned(), 0)
+            }
+        };
+
+        let (radar_running, radar_visible, radar_edit_mode) = match self.radar_map.try_lock() {
+            Ok(g) => match g.as_ref() {
+                Some(c) => (c.is_running(), c.is_visible(), c.is_edit_mode()),
+                None => (false, false, false),
+            },
+            Err(_) => {
+                contended_locks.push("radar_map");
+                (self.is_radar_active(), false, false)
+            }
+        };
 
         let (terrain_count, cave_count, ui_anchors_count, ocr_available) = self
             .locator
@@ -2314,6 +2450,47 @@ impl AppState {
             json!({})
         };
 
+        let radar_pins_cached = match self.radar_pins.try_lock() {
+            Ok(g) => g.as_ref().map(|(_, pins)| pins.len()).unwrap_or(0),
+            Err(_) => {
+                contended_locks.push("radar_pins");
+                0
+            }
+        };
+        let app_update_mode = cfg_opt
+            .as_ref()
+            .map(|c| c.app_update_mode.clone())
+            .unwrap_or_else(|| "notify".to_owned());
+        let updater_snap = self.updater.status_summary_json(&app_update_mode);
+
+        let provider_and_overlays = json!({
+            "active_provider": self.server.active_provider(),
+            "poll_waiters": self.server.active_poll_waiters(),
+            "has_active_client": self.server.has_active_client(15.0),
+            "radar_pins_cached": radar_pins_cached,
+            "radar_active": self.is_radar_active(),
+            "radar_running": radar_running,
+            "radar_visible": radar_visible,
+            "radar_edit_mode": radar_edit_mode,
+            "nav_hud_guide_open": self.nav_hud.is_guide_open(),
+            "nav_hud_edit_mode": self.nav_hud.is_edit_mode(),
+            "route_active": route_active,
+            "route_provider": route_provider,
+            "route_sections": route_sections,
+            "lan_companion_running": self.lan_companion.is_running(),
+            "app_update_mode": app_update_mode,
+            "app_update_phase": updater_snap.get("phase").cloned().unwrap_or(Value::Null),
+        });
+
+        let hook_health =
+            serde_json::to_value(self.hotkey_mgr.health_snapshot()).unwrap_or(Value::Null);
+        let process_resources =
+            serde_json::to_value(gh_win32::sys_info::collect_process_resources())
+                .unwrap_or(Value::Null);
+        let tracking_perf = self
+            .diag_perf
+            .snapshot(self.start_instant.elapsed().as_millis() as u64);
+
         json!({
             "uptime_sec": self.start_instant.elapsed().as_secs(),
             "elevated_self": gh_win32::game_settings::is_process_elevated(),
@@ -2334,6 +2511,13 @@ impl AppState {
             "wgc_window_capture": self.capturer.window_capture_status(),
             "mmap_overlay_capture_visible": self.mmap_overlay.capture_visible(),
             "hotkey_conflicts_summary": conflicts_summary,
+            "hook_health": hook_health,
+            "process_resources": process_resources,
+            "tracking_perf": tracking_perf,
+            "provider_and_overlays": provider_and_overlays,
+            "previous_session": self.previous_session.clone().unwrap_or(Value::Null),
+            "contended_locks": contended_locks,
+            "runtime_timeline": self.event_ring.snapshot(),
         })
     }
 
@@ -2684,6 +2868,7 @@ impl AppState {
     /// Turning OFF destroys the Win32 window, UI/decoder threads, icon worker, and all RGBA caches
     /// so zero CPU, threads, HWND, or RAM remain allocated.
     pub fn apply_radar_enabled(self: &Arc<Self>, enabled: bool) {
+        self.record_diag_event("radar_toggle", if enabled { "on" } else { "off" });
         if !enabled {
             self.shutdown_radar();
             return;
@@ -3209,6 +3394,7 @@ fn make_test_state_full(
     let srv_for_bs = server.clone();
     let test_log_buf = crate::log_buffer::LogRingBuffer::default();
     let test_mm_ring = MinimapPreLostRingBuffer::default();
+    let test_event_ring = RuntimeEventRing::default();
     let diagnostics = Arc::new(
         DiagnosticManager::new(
             paths.clone(),
@@ -3220,7 +3406,8 @@ fn make_test_state_full(
             Arc::new(|| None),
         )
         .with_log_buffer(test_log_buf)
-        .with_minimap_ring(test_mm_ring.clone()),
+        .with_minimap_ring(test_mm_ring.clone())
+        .with_event_ring(test_event_ring.clone()),
     );
 
     let test_icons_dir = paths.cache_dir.join("lan_icons");
@@ -3283,6 +3470,9 @@ fn make_test_state_full(
         minimap_recorder: Mutex::new(None),
         session_recorder: Mutex::new(None),
         minimap_ring: test_mm_ring,
+        event_ring: test_event_ring,
+        diag_perf: TrackingPerfCounters::default(),
+        previous_session: None,
         diagnostics,
         updater: Arc::new(AppUpdater::default()),
         stop_tx,
@@ -4779,6 +4969,48 @@ mod tests {
         t1.join().unwrap();
         t2.join().unwrap();
         t3.join().unwrap();
+
+        state.shutdown_radar();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_diag_env_health_collects_telemetry_and_reports_contended_locks() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_diag_env_health_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state_with_capturer(&root, Arc::new(NoPixelsCapturer));
+
+        state.record_diag_event("test_ev", "ok");
+        state.diag_perf.record_tick(4.2, 100, Some("gdi"));
+
+        let h1 = state.build_diag_env_health();
+        assert!(h1.get("hook_health").is_some());
+        assert!(h1.get("process_resources").is_some());
+        assert_eq!(h1["tracking_perf"]["tick_count"], json!(1));
+        assert_eq!(h1["tracking_perf"]["last_capture_path"], json!("gdi"));
+        assert!(h1.get("provider_and_overlays").is_some());
+        assert_eq!(h1["contended_locks"], json!([]));
+        let timeline = h1["runtime_timeline"].as_array().unwrap();
+        assert!(timeline.iter().any(|e| e["kind"] == "test_ev" && e["detail"] == "ok"));
+
+        let _held = state.game_state.lock().unwrap();
+        let h2 = state.build_diag_env_health();
+        let contended = h2["contended_locks"].as_array().unwrap();
+        assert!(
+            contended.iter().any(|v| v == "game_state"),
+            "expected contended_locks to contain game_state, got {contended:?}"
+        );
+        drop(_held);
 
         state.shutdown_radar();
         state.nav_hud.close();

@@ -18,7 +18,7 @@
   const CT = window.GHCoordTransform;
   const GH_TAB_ID = `gh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const SCRIPT_VERSION = '5.8.1';
-  const SCRIPT_BUILD = 'multi-provider-v5';
+  const SCRIPT_BUILD = 'multi-provider-v6';
 
   // =========================================================================
   // 1. Open Provider Registry & Built-in Tier 1 Adapters
@@ -260,6 +260,65 @@
       });
       return pins;
     },
+    getMarkedRawIds() {
+      return kongyingReadMarkedSet();
+    },
+    subscribe(ctx, onChange) {
+      if (!ctx || typeof onChange !== 'function') return null;
+      const getAreaCode = () => {
+        const child = ctx.mainStore && ctx.mainStore.selected_child_area;
+        return child && typeof child.code === 'string' ? child.code.trim() : '';
+      };
+      const getItemsSig = () => {
+        const list = ctx.mainStore && Array.isArray(ctx.mainStore.selected_item_list)
+          ? ctx.mainStore.selected_item_list
+          : [];
+        return list.map((i) => i && i.id).filter((id) => id !== undefined).sort((a, b) => a - b).join(',');
+      };
+      const getMarkedSig = () => Array.from(kongyingReadMarkedSet()).sort().join(',');
+      const getUg = () => (ctx.vm && ctx.vm.underground_opacity ? 1 : 0);
+
+      let prevArea = getAreaCode();
+      let prevItems = getItemsSig();
+      let prevMarked = getMarkedSig();
+      let prevUg = getUg();
+
+      const checkDiff = () => {
+        const area = getAreaCode();
+        const items = getItemsSig();
+        const marked = getMarkedSig();
+        const ug = getUg();
+        const mapChanged = area !== prevArea;
+        const foundChanged = marked !== prevMarked;
+        const filterChanged = items !== prevItems || mapChanged || ug !== prevUg;
+        if (filterChanged || foundChanged) {
+          prevArea = area;
+          prevItems = items;
+          prevMarked = marked;
+          prevUg = ug;
+          onChange({ filterChanged, mapChanged, routeChanged: false, foundChanged });
+        }
+      };
+
+      let piniaUnsub = null;
+      if (ctx.mainStore && typeof ctx.mainStore.$subscribe === 'function') {
+        try {
+          piniaUnsub = ctx.mainStore.$subscribe(() => checkDiff());
+        } catch (e) {}
+      }
+      const onStorage = (ev) => {
+        if (!ev || ev.key === 'marked_layers' || ev.key === null) {
+          checkDiff();
+        }
+      };
+      window.addEventListener('storage', onStorage);
+      return () => {
+        window.removeEventListener('storage', onStorage);
+        if (typeof piniaUnsub === 'function') {
+          try { piniaUnsub(); } catch (e) {}
+        }
+      };
+    },
     async markPin(ctx, rawId, action) {
       const targetId = String(rawId || '').trim();
       if (!targetId) return { ok: false, error: 'Missing pin id' };
@@ -358,6 +417,11 @@
       if (!ll) return null;
       const canon = CT.leafletToCanonical(tf, ll.lat, ll.lng);
       if (!canon) return null;
+      let extra = d.extra;
+      if (typeof extra === 'string') {
+        try { extra = JSON.parse(extra); } catch (e) { extra = {}; }
+      }
+      const isUg = Boolean((extra && extra.underground && extra.underground.is_underground) || Number(d.hiddenFlag) === 2);
       return {
         container: popupEl,
         anchorEl: popupEl.querySelector('.toggle_btn') || popupEl.querySelector('.content') || popupEl,
@@ -370,7 +434,9 @@
           category: String(d.markerTitle || ''),
           description: typeof d.content === 'string' ? d.content.trim() : '',
           image_url: typeof d.picture === 'string' && d.picture.startsWith('https://') ? d.picture.trim() : '',
-          is_underground: Number(d.hiddenFlag) === 2
+          is_underground: isUg,
+          floor_id: null,
+          floor_name: isUg ? 'B1' : ''
         }
       };
     },
@@ -896,6 +962,10 @@
         });
       }
       return pins;
+    },
+    getMarkedRawIds(ctx) {
+      const st = ctx && ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
+      return st.found instanceof Set ? st.found : new Set(Array.isArray(st.found) ? st.found : []);
     },
     subscribe(ctx, onChange) {
       if (ctx.store && typeof ctx.store.subscribe === 'function') {
@@ -1551,7 +1621,7 @@
         if (routeChanged) {
           syncNativeProviderRoute(activeCtx);
         } else if (foundChanged) {
-          syncNativeRouteMarkedIds(activeCtx);
+          syncActiveRouteMarkedIds(activeCtx);
         }
         pushNearbyPins(activeCtx, { force: true, filterChanged: Boolean(filterChanged), userInitiated: true });
       });
@@ -1817,10 +1887,11 @@
         nameIdx.set(nm, ni);
       }
       const lid = Number.isFinite(p.label_id) ? p.label_id : 0;
-      if (!catMap.has(lid)) {
-        catMap.set(lid, { id: lid, name: p.category || nm, count: 0 });
+      const catKey = lid !== 0 ? String(lid) : `0:${p.category || nm}`;
+      if (!catMap.has(catKey)) {
+        catMap.set(catKey, { id: lid, name: p.category || nm, count: 0 });
       }
-      catMap.get(lid).count += 1;
+      catMap.get(catKey).count += 1;
       const floorId = (p.floor_id !== null && p.floor_id !== undefined && String(p.floor_id).trim() !== '' && String(p.floor_id).trim() !== '0')
         ? String(p.floor_id).trim()
         : null;
@@ -2402,6 +2473,7 @@
     activeWebRoute = (statusData && statusData.active) ? statusData : null;
     if (!activeWebRoute) {
       routeInspecting = false;
+      lastSyncedNativeFoundSig = '';
       renderRouteBar(null);
       if (activeTspRoute) drawRouteOverlaySvg(getLiveContext(), activeTspRoute, 'tsp');
       else clearRouteOverlaySvg();
@@ -2424,23 +2496,42 @@
         const ctx = getLiveContext();
         if (ctx) {
           syncNativeProviderRoute(ctx);
+          syncActiveRouteMarkedIds(ctx);
         }
       })
       .catch(() => {});
   }
 
-  function syncNativeRouteMarkedIds(ctx) {
+  function syncActiveRouteMarkedIds(ctx) {
     if (!ctx || !activeAdapter.isAlive(ctx)) return;
-    if (!activeWebRoute || !activeWebRoute.active || activeWebRoute.provider !== activeAdapter.id) return;
-    if (!Array.isArray(nativeRouteStopRawIds) || nativeRouteStopRawIds.length === 0) return;
-    const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : null;
-    if (!st) return;
-    const foundSet = st.found instanceof Set ? st.found : new Set(Array.isArray(st.found) ? st.found : []);
-    const markedIds = [];
-    for (const rawId of nativeRouteStopRawIds) {
-      if (foundSet.has(rawId)) markedIds.push(`${activeAdapter.id}:${rawId}`);
+    if (!activeWebRoute || !activeWebRoute.active || typeof activeAdapter.getMarkedRawIds !== 'function') return;
+
+    const prefix = `${activeAdapter.id}:`;
+    let rawStopIds = (activeWebRoute.provider === activeAdapter.id && Array.isArray(nativeRouteStopRawIds) && nativeRouteStopRawIds.length > 0)
+      ? nativeRouteStopRawIds
+      : null;
+    if (!rawStopIds) {
+      const stopSet = new Set();
+      for (const s of (Array.isArray(activeWebRoute.active_stops) ? activeWebRoute.active_stops : [])) {
+        if (!s || s.kind === 'teleport' || s.kind === 'waypoint') continue;
+        const sid = String(s.id || '').trim();
+        if (sid.startsWith(prefix)) {
+          const raw = sid.slice(prefix.length).trim();
+          if (raw) stopSet.add(raw);
+        }
+      }
+      rawStopIds = Array.from(stopSet);
     }
-    const foundSig = markedIds.join(',');
+    if (rawStopIds.length === 0) return;
+
+    const markedRawSet = activeAdapter.getMarkedRawIds(ctx);
+    const markedIds = [];
+    for (const rawId of rawStopIds) {
+      if (markedRawSet && markedRawSet.has(rawId)) markedIds.push(`${prefix}${rawId}`);
+    }
+    markedIds.sort();
+    const routeKey = `${activeWebRoute.path_id || activeWebRoute.title || ''}:${activeWebRoute.active_section || 0}`;
+    const foundSig = `${routeKey}:${markedIds.join(',')}`;
     if (foundSig === lastSyncedNativeFoundSig) return;
     lastSyncedNativeFoundSig = foundSig;
     extRequest('/route', {
@@ -2509,7 +2600,7 @@
 
     const sig = `${activeAdapter.id}:${curMapId}:${activeInfo.routeId}:${built.doc.sections.length}:${tf.source || 'seed'}`;
     if (!opts.force && sig === lastSyncedNativeRouteSig && activeWebRoute && activeWebRoute.active && activeWebRoute.provider === activeAdapter.id) {
-      syncNativeRouteMarkedIds(ctx);
+      syncActiveRouteMarkedIds(ctx);
       return true;
     }
     if (nativeRouteSyncInFlight) return false;
@@ -2533,7 +2624,8 @@
       if (res && res.active) {
         lastSyncedNativeRouteSig = sig;
         nativeRouteStopRawIds = built.routeStopRawIds;
-        lastSyncedNativeFoundSig = built.markedIds.join(',');
+        const routeKey = `${res.path_id || res.title || ''}:${res.active_section || 0}`;
+        lastSyncedNativeFoundSig = `${routeKey}:${[...built.markedIds].sort().join(',')}`;
         userClearedNativeRouteId = '';
         handleRouteUpdatedEvent(res, { fit: false });
         if (!opts.silent) {
@@ -2967,6 +3059,7 @@
             method: 'POST',
             body: { event_type: 'NAV_MARK', status: 'ok', action, pin_id: fullId, seq }
           });
+          syncActiveRouteMarkedIds(ctx);
           pushNearbyPins(ctx, { force: true, userInitiated: true });
         } else {
           const msg = (res && res.error) || 'Failed to mark pin';
@@ -3406,6 +3499,7 @@
       const ctx = getLiveContext();
       if (ctx) {
         syncRouteOverlayForMapChange(ctx);
+        syncActiveRouteMarkedIds(ctx);
         pushNearbyPins(ctx, { force: false, userInitiated: true });
       }
     }, 180);
@@ -3420,7 +3514,12 @@
 
   const popupObserver = new MutationObserver(() => syncPopupNavigateButton());
   if (document.body) {
-    popupObserver.observe(document.body, { childList: true, subtree: true });
+    popupObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'data-marker-id']
+    });
   }
 
   const visTimer = setInterval(() => reportTabVisibility(false, false), 5000);
@@ -3430,6 +3529,7 @@
       syncRouteOverlayForMapChange(ctx);
       ensureCalibrated(ctx);
       syncNativeProviderRoute(ctx);
+      syncActiveRouteMarkedIds(ctx);
       reportState();
       pushNearbyPins(ctx, { force: false, userInitiated: false });
     }

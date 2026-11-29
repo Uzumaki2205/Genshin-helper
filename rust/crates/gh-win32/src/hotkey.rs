@@ -201,8 +201,10 @@ impl SharedHookState {
             && let Some(tx) = guard.as_ref()
             && tx.send(Arc::clone(&cb)).is_ok()
         {
+            DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        DISPATCH_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
         // Fallback if worker hasn't started / already stopped
         let _ = std::thread::Builder::new()
             .name("gh-hotkey-fallback".to_owned())
@@ -227,6 +229,11 @@ static ACTIVE_KB_VK_MASK: [AtomicU64; 4] = [
 ];
 static ACTIVE_MOUSE_MASK: AtomicU8 = AtomicU8::new(0);
 static LAST_KB_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+static KB_EVENTS_SEEN: AtomicU64 = AtomicU64::new(0);
+static KB_REARM_COUNT: AtomicU64 = AtomicU64::new(0);
+static KB_TRY_READ_SKIPS: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn store_kb_mask(dst: &[AtomicU64; 4], words: [u64; 4]) {
     for (slot, word) in dst.iter().zip(words.iter()) {
@@ -371,6 +378,7 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
 
     if n_code >= 0 && l_param.0 != 0 {
         LAST_KB_EVENT_MS.store(monotonic_ms(), Ordering::Relaxed);
+        KB_EVENTS_SEEN.fetch_add(1, Ordering::Relaxed);
         // SAFETY: When `n_code >= 0` in `WH_KEYBOARD_LL`, `l_param` points to `KBDLLHOOKSTRUCT`.
         let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
         let vk = kb.vkCode;
@@ -385,43 +393,48 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
                     .try_read()
                     .ok()
                     .and_then(|g| g.as_ref().map(Arc::clone))
-                    && let Ok(bindings_guard) = state.bindings.try_read()
                 {
-                    let bindings = Arc::clone(&*bindings_guard);
-                    drop(bindings_guard);
-                    let suppress_fn = state
-                        .should_suppress
-                        .try_read()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(Arc::clone));
+                    if let Ok(bindings_guard) = state.bindings.try_read() {
+                        let bindings = Arc::clone(&*bindings_guard);
+                        drop(bindings_guard);
+                        let suppress_fn = state
+                            .should_suppress
+                            .try_read()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(Arc::clone));
 
-                    let alt_pressed =
-                        (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
-                    let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
-                    let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
+                        let alt_pressed =
+                            (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
+                        let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
+                        let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
 
-                    let decision = HOOK_SUPPRESSED_VKS.with(|cell| {
-                        let mut suppressed = cell.borrow_mut();
-                        evaluate_kb_event(
-                            &bindings,
-                            &mut suppressed,
-                            vk,
-                            is_down,
-                            is_up,
-                            alt_pressed,
-                            ctrl_pressed,
-                            shift_pressed,
-                            suppress_fn.as_ref(),
-                        )
-                    });
+                        let decision = HOOK_SUPPRESSED_VKS.with(|cell| {
+                            let mut suppressed = cell.borrow_mut();
+                            evaluate_kb_event(
+                                &bindings,
+                                &mut suppressed,
+                                vk,
+                                is_down,
+                                is_up,
+                                alt_pressed,
+                                ctrl_pressed,
+                                shift_pressed,
+                                suppress_fn.as_ref(),
+                            )
+                        });
 
-                    for cb in decision.callbacks {
-                        state.dispatch_callback(cb);
+                        for cb in decision.callbacks {
+                            state.dispatch_callback(cb);
+                        }
+
+                        if decision.action == KbHookAction::SuppressTrigger {
+                            return LRESULT(1);
+                        }
+                    } else {
+                        KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
                     }
-
-                    if decision.action == KbHookAction::SuppressTrigger {
-                        return LRESULT(1);
-                    }
+                } else {
+                    KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -623,6 +636,7 @@ fn start_hook_thread(
                             }
                             hhook = new_hhook;
                             raw = new_raw;
+                            KB_REARM_COUNT.fetch_add(1, Ordering::Relaxed);
                             LAST_KB_EVENT_MS.store(monotonic_ms(), Ordering::Release);
                         }
                     }
@@ -711,6 +725,24 @@ fn join_hook_thread(runtime: Option<HookThreadRuntime>) {
         }
         let _ = join_handle_until(rt.join_handle, deadline);
     }
+}
+
+/// Non-PII health & contention snapshot for low-level hotkey hooks (zero VKs, keys, or HWNDs).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HookHealthSnapshot {
+    pub is_running: bool,
+    pub install_os_hooks: bool,
+    pub kb_hook_active: bool,
+    pub mouse_hook_active: bool,
+    pub kb_events_seen: u64,
+    pub last_kb_event_age_ms: Option<u64>,
+    pub kb_rearm_count: u64,
+    pub kb_try_read_skips: u64,
+    pub dispatch_count: u64,
+    pub dispatch_fallback_count: u64,
+    pub suppress_triggers: bool,
+    pub active_bindings_count: usize,
+    pub lock_busy: bool,
 }
 
 struct InnerManager {
@@ -1060,6 +1092,53 @@ impl UnifiedHotkeyManager {
         }
         // SAFETY: `tid` is our active `gh-kb-hook` thread running `GetMessageW`.
         unsafe { PostThreadMessageW(tid, WM_APP_REARM_HOOK, WPARAM(0), LPARAM(0)).is_ok() }
+    }
+
+    /// Returns a lock-free / try-lock diagnostic snapshot without risking `LowLevelHooksTimeout`.
+    pub fn health_snapshot(&self) -> HookHealthSnapshot {
+        let now_ms = monotonic_ms();
+        let last_evt = LAST_KB_EVENT_MS.load(Ordering::Acquire);
+        let last_kb_event_age_ms = if last_evt == 0 {
+            None
+        } else {
+            Some(now_ms.saturating_sub(last_evt))
+        };
+        let (kb_hook_active, mouse_hook_active, suppress_triggers, lock_busy) =
+            match self.inner.try_lock() {
+                Ok(inner) => (
+                    inner.kb_hook.is_some(),
+                    inner.mouse_hook.is_some(),
+                    inner.suppress_triggers,
+                    false,
+                ),
+                Err(_) => (
+                    kb_hhook_slot().load(Ordering::Acquire) != 0,
+                    mouse_hhook_slot().load(Ordering::Acquire) != 0,
+                    true,
+                    true,
+                ),
+            };
+        let active_bindings_count = self
+            .shared
+            .bindings
+            .try_read()
+            .map(|b| b.iter().filter(|e| e.enabled).count())
+            .unwrap_or(0);
+        HookHealthSnapshot {
+            is_running: self.is_running.load(Ordering::Acquire),
+            install_os_hooks: self.install_os_hooks,
+            kb_hook_active,
+            mouse_hook_active,
+            kb_events_seen: KB_EVENTS_SEEN.load(Ordering::Relaxed),
+            last_kb_event_age_ms,
+            kb_rearm_count: KB_REARM_COUNT.load(Ordering::Relaxed),
+            kb_try_read_skips: KB_TRY_READ_SKIPS.load(Ordering::Relaxed),
+            dispatch_count: DISPATCH_COUNT.load(Ordering::Relaxed),
+            dispatch_fallback_count: DISPATCH_FALLBACK_COUNT.load(Ordering::Relaxed),
+            suppress_triggers,
+            active_bindings_count,
+            lock_busy,
+        }
     }
 
     pub fn set_enabled(&self, name: &str, enabled: bool) -> bool {
@@ -1600,5 +1679,26 @@ mod tests {
         assert!(sandbox_mgr.start());
         assert!(!sandbox_mgr.rearm_kb_hook_if_stale(Duration::ZERO));
         sandbox_mgr.stop();
+    }
+
+    #[test]
+    fn health_snapshot_is_non_blocking_even_under_inner_lock() {
+        let mgr = UnifiedHotkeyManager::with_os_hooks(true, None, false);
+        mgr.register("sync", "alt+f11", Arc::new(|| {}), true, None);
+        mgr.register("debug", "alt+f12", Arc::new(|| {}), false, None);
+        assert!(mgr.start());
+
+        let snap = mgr.health_snapshot();
+        assert!(snap.is_running);
+        assert!(!snap.install_os_hooks);
+        assert_eq!(snap.active_bindings_count, 1);
+        assert!(!snap.lock_busy);
+
+        let _held = mgr.inner.lock().unwrap();
+        let busy_snap = mgr.health_snapshot();
+        assert!(busy_snap.lock_busy);
+        drop(_held);
+
+        mgr.stop();
     }
 }

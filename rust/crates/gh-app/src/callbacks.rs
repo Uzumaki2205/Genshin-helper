@@ -16,8 +16,8 @@ use gh_core::tsp_route::{
 };
 use gh_core::{CoreError, CoreResult};
 use gh_hud::toast::ToastKind;
-use gh_net::community_guide::CommunitySource;
-use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuideFetcher};
+use gh_net::community_guide::{CommunitySource, text_for_hud_lang};
+use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuideFetcher, clean_guide_text, hoyolab_lang_tag};
 use gh_net::sync_server::HOTKEY_ACTIONS;
 use gh_win32::capture::WindowFinder;
 use gh_win32::game_settings::launch_genshin_borderless;
@@ -61,6 +61,12 @@ impl AppServerCallbacks {
                 "sound_played": fb.sound_played,
             })
         });
+    }
+}
+
+fn sanitize_third_party_pin_desc(pin: &mut NavPin, lang_tag: &str) {
+    if !PinGuideFetcher::is_fetchable_id(&pin.id) && !pin.description.is_empty() {
+        pin.description = text_for_hud_lang(&clean_guide_text(&pin.description), lang_tag);
     }
 }
 
@@ -458,7 +464,9 @@ impl ServerCallbacks for AppServerCallbacks {
             }
         }
 
+        let hud_lang_tag = hoyolab_lang_tag(Some(&get_language()));
         for pin in &mut norm_pins {
+            sanitize_third_party_pin_desc(pin, hud_lang_tag);
             if !PinGuideFetcher::is_fetchable_id(&pin.id)
                 && (!pin.description.is_empty() || !pin.image_url.is_empty())
             {
@@ -527,10 +535,22 @@ impl ServerCallbacks for AppServerCallbacks {
                     "Invalid pin payload for lock_target".to_owned(),
                 ));
             };
+            let hud_lang_tag = hoyolab_lang_tag(Some(&get_language()));
+            sanitize_third_party_pin_desc(&mut pin, hud_lang_tag);
             if let Some((pin_id, source)) = community_source_of(&pin_val) {
                 self.state
                     .guide_fetcher
                     .register_community_source(&pin_id, source);
+            }
+            if !PinGuideFetcher::is_fetchable_id(&pin.id)
+                && (!pin.description.is_empty() || !pin.image_url.is_empty())
+            {
+                self.state.guide_fetcher.register_inline_guide(
+                    &pin.id,
+                    &pin.description,
+                    &pin.image_url,
+                    None,
+                );
             }
             if let Some(cached) = self.state.guide_fetcher.get_cached(&pin.id, None) {
                 if cached.suggestion.is_some() {
@@ -1052,7 +1072,8 @@ impl ServerCallbacks for AppServerCallbacks {
         execute_provider_calibration(payload, &canonical_anchors)
     }
 
-    fn on_active_provider_change(&self, _provider_id: &str) {
+    fn on_active_provider_change(&self, provider_id: &str) {
+        self.state.record_diag_event("provider_switch", provider_id);
         let had_lock = {
             let mut nav = self
                 .state
@@ -2216,6 +2237,86 @@ mod tests {
         state.handle_nav_guide_next_hotkey();
         wait_until("wrap to first", Box::new(|| target_pin(&state).image_url == SHOT1));
         assert_eq!(json_urls.lock().unwrap().len(), 1);
+
+        state.server.set_callbacks(None);
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn kongying_pin_strips_cjk_description_and_allows_oss_image_guide() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_ky_guide_{}_{}",
+            std::process::id(),
+            CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = Arc::new(AppServerCallbacks::new_offline_replay(Arc::clone(&state)));
+        state
+            .server
+            .set_callbacks(Some(cb.clone() as Arc<dyn ServerCallbacks>));
+        state.server.start_in_background().unwrap();
+        let port = state.server.port();
+
+        let body = json!({
+            "tab_id": "ky_tab",
+            "provider_id": "kongying",
+            "tab_visible": true,
+            "tab_focused": true,
+            "user_initiated": true,
+            "map_id": 2,
+            "pins": [
+                {
+                    "id": "kongying:1288",
+                    "name": "Exquisite Chest",
+                    "lat": 100.0,
+                    "lng": 200.0,
+                    "map_id": 2,
+                    "description": "在此处击败【丘丘人】解锁【精致的宝箱】",
+                    "image_url": "https://oss.yuanshen.site/kyjg/2024-12-14/sample.png"
+                },
+                {
+                    "id": "kongying:1289",
+                    "name": "Common Chest",
+                    "lat": 105.0,
+                    "lng": 205.0,
+                    "map_id": 2,
+                    "description": "Chest behind wooden crate",
+                    "image_url": "https://yuanshen.site/comment_png/1679383366757.jpg"
+                }
+            ]
+        })
+        .to_string();
+        let (code, _) = tokio::task::spawn_blocking(move || {
+            http_request(port, "POST", "/nearby_pins", Some(&body))
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+
+        let (p1288, p1289) = {
+            let nav = state.nav_controller.lock().unwrap();
+            (
+                nav.get_pin("kongying:1288").cloned().unwrap(),
+                nav.get_pin("kongying:1289").cloned().unwrap(),
+            )
+        };
+        assert_eq!(p1288.description, "", "CJK-only description must be stripped in VI/EN HUD");
+        assert_eq!(
+            p1288.image_url,
+            "https://oss.yuanshen.site/kyjg/2024-12-14/sample.png"
+        );
+        assert!(gh_net::pin_guide::is_allowed_provider_image_url(&p1288.image_url));
+        assert_eq!(p1289.description, "Chest behind wooden crate");
+        assert!(gh_net::pin_guide::is_allowed_provider_image_url(&p1289.image_url));
 
         state.server.set_callbacks(None);
         state.server.stop().await;

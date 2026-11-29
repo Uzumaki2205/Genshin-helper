@@ -185,8 +185,7 @@ const ALLOWED_PROVIDER_IMAGE_DOMAINS: &[&str] = &[
     "hoyoverse.com",
     "hoyolab.com",
     "mihoyo.com",
-    "assets.yuanshen.site",
-    "tiles.yuanshen.site",
+    "yuanshen.site",
     "game-cdn.appsample.com",
     "media.mapgenie.io",
     "assets.gamedot.org",
@@ -3378,8 +3377,7 @@ mod tests {
                 "hoyoverse.com",
                 "hoyolab.com",
                 "mihoyo.com",
-                "assets.yuanshen.site",
-                "tiles.yuanshen.site",
+                "yuanshen.site",
                 "game-cdn.appsample.com",
                 "media.mapgenie.io",
                 "assets.gamedot.org",
@@ -3396,6 +3394,14 @@ mod tests {
             assert!(is_allowed_provider_image_url(&sub), "must accept {sub}");
             assert!(!is_allowed_provider_image_url(&http), "must reject {http}");
         }
+        for ky_url in [
+            "https://oss.yuanshen.site/kyjg/pin.png",
+            "https://yuanshen.site/comment_png/1.jpg",
+            "https://assets.yuanshen.site/pin.png",
+            "https://tiles.yuanshen.site/pin.png",
+        ] {
+            assert!(is_allowed_provider_image_url(ky_url), "must accept {ky_url}");
+        }
 
         // SSRF, IP literals, suffix spoofs, userinfo tricks, non-HTTPS schemes, ports, control chars.
         let rejected = [
@@ -3409,6 +3415,7 @@ mod tests {
             "https://evil-appsample.com/a.png",
             "https://evil-game-cdn.appsample.com/a.png",
             "https://yuanshen.site.evil.com/a.png",
+            "https://evil-yuanshen.site/a.png",
             "https://assets.yuanshen.site.evil.com/a.png",
             "https://media.mapgenie.io.evil.com/a.png",
             "https://assets.gamedot.org.evil.com/a.png",

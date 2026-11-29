@@ -2476,7 +2476,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ? summary.app_update_mode
             : (currentLastStatus && typeof currentLastStatus.app_update_mode === 'string'
                 ? currentLastStatus.app_update_mode
-                : 'auto'));
+                : 'notify'));
       if (Array.from(selectUpdateMode.options).some((o) => o.value === resolvedMode)) {
         selectUpdateMode.value = resolvedMode;
       }

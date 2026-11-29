@@ -10,7 +10,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-pub const DEFAULT_LOG_CAPACITY: usize = 300;
+pub const DEFAULT_LOG_CAPACITY: usize = 600;
 pub const DEFAULT_MAX_LINE_CHARS: usize = 512;
 
 #[derive(Clone)]

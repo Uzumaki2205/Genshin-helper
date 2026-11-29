@@ -38,7 +38,6 @@ use gh_core::tsp_route::{
 use gh_core::{CoreError, CoreResult, DEFAULT_SYNC_HOST, DEFAULT_SYNC_PORT};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -2249,8 +2248,17 @@ async fn handle_browser_state(State(inner): State<Arc<SyncInner>>) -> Response {
 
 async fn handle_trigger_diagnostic(
     State(inner): State<Arc<SyncInner>>,
+    ConnectInfo(PeerAddr(addr)): ConnectInfo<PeerAddr>,
+    method: Method,
     body: Bytes,
 ) -> Response {
+    if method != Method::POST || !addr.ip().is_loopback() {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"ok": false, "error": "Forbidden"}),
+        );
+    }
+
     let req = parse_lenient_json_map(&body);
     let req_val = Value::Object(req);
 
@@ -2487,15 +2495,18 @@ async fn handle_open_diagnostics(
 }
 
 fn is_valid_diag_folder_name(name: &str) -> bool {
-    if name.is_empty()
-        || !name.starts_with("diag_")
-        || name.contains("..")
-        || name.contains('/')
-        || name.contains('\\')
-    {
-        return false;
-    }
-    Path::new(name).file_name() == Some(OsStr::new(name))
+    !name.is_empty()
+        && name.len() <= 64
+        && name.starts_with("diag_")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 fn save_diagnostic_note_standalone(
@@ -2512,6 +2523,12 @@ fn save_diagnostic_note_standalone(
     };
 
     let bundle_dir = root.join(folder_name);
+    if is_symlink_path(&bundle_dir) {
+        return json!({
+            "ok": false,
+            "error": "Invalid diagnostic folder symlink",
+        });
+    }
     if !bundle_dir.is_dir() {
         return json!({
             "ok": false,
@@ -2520,8 +2537,16 @@ fn save_diagnostic_note_standalone(
         });
     }
 
-    let note_clean = note.trim();
+    let note_clean: String = note
+        .trim()
+        .chars()
+        .filter(|&c| c == '\t' || c == '\n' || !c.is_control())
+        .take(4096)
+        .collect();
     let note_path = bundle_dir.join("05_user_note.txt");
+    if is_symlink_path(&note_path) {
+        return json!({"ok": false, "error": "Refusing symlink for diagnostic user note"});
+    }
     let content = if note_clean.is_empty() {
         String::new()
     } else {
@@ -2532,11 +2557,12 @@ fn save_diagnostic_note_standalone(
     }
 
     let report_path = bundle_dir.join("03_report.json");
-    if report_path.is_file()
+    if !is_symlink_path(&report_path)
+        && report_path.is_file()
         && let Ok(raw) = std::fs::read_to_string(&report_path)
         && let Ok(Value::Object(mut report_obj)) = serde_json::from_str::<Value>(&raw)
     {
-        report_obj.insert("user_note".to_owned(), Value::String(note_clean.to_owned()));
+        report_obj.insert("user_note".to_owned(), Value::String(note_clean.clone()));
         let _ = write_json_atomic(&report_path, &Value::Object(report_obj));
     }
 
@@ -2550,8 +2576,17 @@ fn save_diagnostic_note_standalone(
 
 async fn handle_save_diagnostic_note(
     State(inner): State<Arc<SyncInner>>,
+    ConnectInfo(PeerAddr(addr)): ConnectInfo<PeerAddr>,
+    method: Method,
     body: Bytes,
 ) -> Response {
+    if method != Method::POST || !addr.ip().is_loopback() {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"ok": false, "error": "Forbidden"}),
+        );
+    }
+
     let req = parse_lenient_json_map(&body);
     let folder_name = json_str_trimmed(req.get("folder_name"));
     let note = req
@@ -3673,7 +3708,7 @@ async fn handle_app_update(
                     req.get("enabled").or_else(|| req.get("auto_check_app_updates")),
                     true,
                 );
-                if enabled { "auto".to_owned() } else { "off".to_owned() }
+                if enabled { "notify".to_owned() } else { "off".to_owned() }
             };
             let enabled = next_mode != "off";
             let cfg_clone = {
@@ -6289,7 +6324,15 @@ mod tests {
         assert_eq!(r_rest["ok"], true);
         assert_eq!(r_rest["restored"], "nvidia");
 
-        // /trigger_diagnostic
+        // /trigger_diagnostic: method guard 403 + valid POST 200
+        assert_eq!(
+            cli.get(format!("{base}/trigger_diagnostic"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
         let r_diag: Value = cli
             .post(format!("{base}/trigger_diagnostic"))
             .json(&json!({"note": "test note", "source": "popup", "category": "wrong_floor"}))
@@ -6377,7 +6420,24 @@ mod tests {
         assert_eq!(r_open_ok.status(), 200);
         assert_eq!(r_open_ok.json::<Value>().await.unwrap()["target"], "diag_20261122_120000");
 
-        // /save_diagnostic_note (200 valid + 404 NotFound)
+        // /save_diagnostic_note (GET 403, invalid folder 400, valid 200, missing 404)
+        assert_eq!(
+            cli.get(format!("{base}/save_diagnostic_note"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            cli.post(format!("{base}/save_diagnostic_note"))
+                .json(&json!({"folder_name": "diag_foo:ads", "note": "x"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
         let r_note_ok = cli
             .post(format!("{base}/save_diagnostic_note"))
             .json(&json!({"folder_name": "diag_20261122_120000", "note": "Ghi chú mock"}))

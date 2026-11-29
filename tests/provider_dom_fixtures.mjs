@@ -620,11 +620,21 @@ function buildKongyingHtml(fixture) {
       const container = document.querySelector('.leaflet-container');
       const map = createMockLeafletMap(container, fx.map);
 
+      const storeSubscribers = new Set();
+      const notifyStore = (mutInfo = {}) => {
+        for (const fn of Array.from(storeSubscribers)) {
+          try { fn({ type: 'direct', ...mutInfo }, mainStore); } catch (e) {}
+        }
+      };
       const mainStore = {
         selected_area: fx.mainStore.selected_area,
         selected_child_area: { ...fx.mainStore.selected_child_area },
         area_list: fx.mainStore.area_list,
-        selected_item_list: fx.mainStore.selected_item_list
+        selected_item_list: fx.mainStore.selected_item_list,
+        $subscribe: (fn) => {
+          if (typeof fn === 'function') storeSubscribers.add(fn);
+          return () => storeSubscribers.delete(fn);
+        }
       };
       let refreshCount = 0;
       const vm = {
@@ -709,11 +719,26 @@ function buildKongyingHtml(fixture) {
         map,
         vm,
         mainStore,
+        bxLayers,
+        tpLayers,
+        notifyStore,
         getRefreshCount: () => refreshCount,
         setUndergroundShow: (flag) => { vm.underground_show = Boolean(flag); },
+        setSelectedItems: (list) => {
+          mainStore.selected_item_list = Array.isArray(list) ? list : [];
+          notifyStore();
+        },
+        openPopupForMarker: (rawId) => {
+          const hit = bxLayers.find((l) => String(l?.options?.data?.id) === String(rawId));
+          if (hit) vm.popup_callback({ target: hit, latlng: hit.getLatLng() });
+          return Boolean(hit);
+        },
         setAreaCode: (code) => {
           const match = (mainStore.area_list || []).find((a) => a && a.code === code);
-          if (match) mainStore.selected_child_area = { ...match };
+          if (match) {
+            mainStore.selected_child_area = { ...match };
+            notifyStore();
+          }
         }
       };
     })();
@@ -2149,6 +2174,134 @@ async function main() {
       };
     })()`);
     record('kongying_language_route_commands_and_diagnostic', kyParityRes.ok, JSON.stringify(kyParityRes));
+
+    // (k3) Kongying parity with AppSample fixes: Pinia $subscribe, distinct LAN categories, route sync_marked, underground popup, >2000 cap
+    const kyAdvParityRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+
+      // 1. Distinct LAN categories when label_id === 0
+      const lan0 = window.__ghRequests.filter((r) => r.path === '/lan_pins').slice(-1)[0]?.body;
+      const cats0 = Array.isArray(lan0?.categories) ? lan0.categories.map((c) => c.name) : [];
+      const catOk = cats0.includes('击败魔物') && cats0.includes('挖掘出现') && cats0.includes('元素方碑') && cats0.length >= 3;
+
+      // 2. Pinia $subscribe triggers immediate /nearby_pins (filter_changed: true) on selected_item_list change
+      const nbStart = window.__ghRequests.length;
+      const origItems = h.mainStore.selected_item_list;
+      h.setSelectedItems([{ id: 16, name: '华丽的宝箱' }]);
+      await new Promise((r) => setTimeout(r, 80));
+      const subNbReq = window.__ghRequests.slice(nbStart).find((r) => r.path === '/nearby_pins');
+      const subscribeOk = Boolean(subNbReq && subNbReq.body && subNbReq.body.filter_changed === true);
+      h.setSelectedItems(origItems);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 3. Active route sync_marked on localStorage marked_layers change + storage event
+      window.__ghSendServerEvent({
+        type: 'ROUTE_UPDATED',
+        active: true,
+        title: 'KY Sync Marked Route',
+        provider: 'kongying',
+        map_id: 2,
+        active_section: 0,
+        section_count: 1,
+        section_done: 0,
+        section_total: 2,
+        active_edges: [[0, 1]],
+        active_stops: [
+          { id: 'kongying:1288', kind: 'collectible', lat: -500, lng: 1000, collected: false },
+          { id: 'kongying:1193', kind: 'collectible', lat: -450, lng: 1050, collected: false }
+        ]
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const rtStart = window.__ghRequests.length;
+      localStorage.setItem('marked_layers', JSON.stringify([1288]));
+      window.dispatchEvent(new StorageEvent('storage', { key: 'marked_layers', newValue: '[1288]' }));
+      await new Promise((r) => setTimeout(r, 80));
+      const syncMarkedReq = window.__ghRequests.slice(rtStart).find((r) => r.path === '/route' && r.body && r.body.action === 'sync_marked');
+      const syncMarkedOk = Boolean(
+        syncMarkedReq &&
+        Array.isArray(syncMarkedReq.body.marked_ids) &&
+        syncMarkedReq.body.marked_ids.includes('kongying:1288') &&
+        !syncMarkedReq.body.marked_ids.includes('kongying:1193')
+      );
+      localStorage.removeItem('marked_layers');
+      window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', active: false });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // 4. getOpenPopupPin reads extra.underground.is_underground (hiddenFlag === 0)
+      const extraUgLayer = {
+        options: {
+          data: {
+            id: 99551,
+            markerTitle: '隐藏宝箱',
+            position: '1319.88,-3606.75',
+            content: '在此处挖掘',
+            picture: 'https://oss.yuanshen.site/kyjg/ug.png',
+            hiddenFlag: 0,
+            extra: JSON.stringify({ underground: { is_underground: true } })
+          },
+          icon: { options: { teleport: false } }
+        },
+        getLatLng: () => ({ lat: 1319.88, lng: -3606.75 })
+      };
+      h.bxLayers.push(extraUgLayer);
+      h.openPopupForMarker('99551');
+      await new Promise((r) => setTimeout(r, 40));
+      const navBtn = document.getElementById('gh-popup-navigate-btn');
+      const ugPopupPin = navBtn && navBtn._ghPin ? navBtn._ghPin : null;
+      const ugPopupOk = Boolean(
+        ugPopupPin &&
+        ugPopupPin.id === 'kongying:99551' &&
+        ugPopupPin.is_underground === true &&
+        ugPopupPin.floor_name === 'B1'
+      );
+      if (h.vm.popup_window_show) {
+        h.vm.popup_window_show = false;
+        const pop = document.getElementById('popup_window');
+        if (pop) pop.style.display = 'none';
+      }
+      h.bxLayers.pop();
+
+      // 5. Kongying >2000 pins prioritize nearby unmarked pins over distant marked pins
+      const savedBx = h.bxLayers.splice(0, h.bxLayers.length);
+      let capOk = false;
+      try {
+        const CT = window.GHCoordTransform;
+        const tf = CT.getTransform('kongying', 2);
+        const llNear = CT.canonicalToLeaflet(tf, -490, 1010);
+        const llFar = CT.canonicalToLeaflet(tf, -2500, -1500);
+        for (let i = 0; i < 2100; i++) {
+          h.bxLayers.push({
+            options: {
+              data: { id: 700000 + i, markerTitle: 'Far Chest', position: llFar[0] + ',' + llFar[1], hiddenFlag: 0 },
+              icon: { options: {} }
+            },
+            getLatLng: () => ({ lat: llFar[0] + (i % 20) * 0.01, lng: llFar[1] + Math.floor(i / 20) * 0.01 })
+          });
+        }
+        h.bxLayers.push({
+          options: {
+            data: { id: 799999, markerTitle: 'Near Chest', position: llNear[0] + ',' + llNear[1], hiddenFlag: 0 },
+            icon: { options: {} }
+          },
+          getLatLng: () => ({ lat: llNear[0], lng: llNear[1] })
+        });
+        const lanBefore = window.__ghRequests.length;
+        window.__ghSendServerEvent({ type: 'SYNC_POSITION_ONLY', map_id: 2, lat: -490, lng: 1010, heading: 0, zoom_ratio_t: 0.5 });
+        await new Promise((r) => setTimeout(r, 120));
+        const lanAfter = window.__ghRequests.slice(lanBefore).filter((r) => r.path === '/lan_pins').slice(-1)[0]?.body;
+        const pinIds = Array.isArray(lanAfter?.pins) ? lanAfter.pins.map((p) => p[0]) : [];
+        capOk = Boolean(lanAfter && pinIds.length === 2000 && pinIds.includes('kongying:799999'));
+      } finally {
+        h.bxLayers.splice(0, h.bxLayers.length, ...savedBx);
+      }
+
+      return {
+        ok: catOk && subscribeOk && syncMarkedOk && ugPopupOk && capOk,
+        catOk, subscribeOk, syncMarkedOk, ugPopupOk, capOk,
+        cats0
+      };
+    })()`);
+    record('kongying_parity_subscribe_routes_ug_and_lan_cap', kyAdvParityRes.ok, JSON.stringify(kyAdvParityRes));
 
     // =========================================================================
     // 3. HoYoLAB Isolation Suite (d)

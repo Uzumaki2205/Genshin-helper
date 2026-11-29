@@ -1052,10 +1052,12 @@ pub fn apply_tick_output(
                                 tracing::warn!(
                                     "[MMap-OBS] Per-window WGC capture unavailable ({wgc_st}); keeping M-Map overlay excluded from capture"
                                 );
+                                state.record_diag_event("wgc_status", &wgc_st);
                             } else if wgc_st.starts_with("active(") {
                                 tracing::info!(
                                     "[MMap-OBS] Per-window WGC capture ready ({wgc_st}); M-Map overlay visible to OBS/recorders"
                                 );
+                                state.record_diag_event("wgc_status", &wgc_st);
                             }
                             rt.last_wgc_win_status = wgc_st;
                         }
@@ -2019,9 +2021,15 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
 
         let is_fg = WindowFinder::is_window_foreground(hwnd);
         if is_fg && !was_game_fg {
-            state
+            state.record_diag_event("game_focus", "gained");
+            if state
                 .hotkey_mgr
-                .rearm_kb_hook_if_stale(Duration::from_secs(20));
+                .rearm_kb_hook_if_stale(Duration::from_secs(20))
+            {
+                state.record_diag_event("hook_rearm", "focus_regained");
+            }
+        } else if !is_fg && was_game_fg {
+            state.record_diag_event("game_focus", "lost");
         }
         was_game_fg = is_fg;
         let sm_state = state
@@ -2296,6 +2304,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             session_rec_active,
             enable_ui_side_effects: true,
         };
+        let cap_path_for_perf = tick_out.session_capture_path;
         let _ = apply_tick_output(
             &state,
             &mut rt,
@@ -2305,11 +2314,23 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             locate_res,
             &mut hide_mmap_overlay,
         );
+        state.diag_perf.record_tick(
+            tick_start.elapsed().as_secs_f64() * 1000.0,
+            state.start_instant.elapsed().as_millis() as u64,
+            cap_path_for_perf,
+        );
         let now_paused = !rt.last_pose_tracking();
-        if was_paused_or_cutscene && !now_paused && is_fg {
-            state
+        if !was_paused_or_cutscene && now_paused {
+            state.diag_perf.record_cutscene_pause();
+            state.record_diag_event("tracking_pause", "cutscene_or_paused");
+        } else if was_paused_or_cutscene && !now_paused && is_fg {
+            state.record_diag_event("tracking_resume", "tracking_restored");
+            if state
                 .hotkey_mgr
-                .rearm_kb_hook_if_stale(Duration::from_secs(20));
+                .rearm_kb_hook_if_stale(Duration::from_secs(20))
+            {
+                state.record_diag_event("hook_rearm", "post_cutscene");
+            }
         }
         was_paused_or_cutscene = now_paused;
 

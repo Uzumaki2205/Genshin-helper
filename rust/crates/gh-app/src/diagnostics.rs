@@ -40,8 +40,165 @@ use zip::write::SimpleFileOptions;
 
 pub const DEFAULT_WINDOW_TITLES: [&str; 2] = ["Genshin Impact", "原神"];
 pub const DEFAULT_PRE_LOST_RING_CAPACITY: usize = 18;
+pub const DEFAULT_EVENT_RING_CAPACITY: usize = 64;
+const MAX_USER_NOTE_CHARS: usize = 4096;
+const MAX_DIAG_TAG_CHARS: usize = 48;
+const MAX_EXT_INFO_STR_CHARS: usize = 64;
+const MAX_ZIP_FILES: usize = 128;
+const MAX_ZIP_ENTRY_BYTES: usize = 20 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const MAX_BROWSER_PNG_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+struct RuntimeEventEntry {
+    uptime_sec: f64,
+    kind: String,
+    detail: String,
+}
+
+/// Bounded lock-friendly ring buffer recording sanitized runtime milestones (focus shifts,
+/// cutscene pause/resume, hook re-arms, provider/route switches, WGC status changes).
+#[derive(Clone)]
+pub struct RuntimeEventRing {
+    inner: Arc<Mutex<VecDeque<RuntimeEventEntry>>>,
+    capacity: usize,
+}
+
+impl Default for RuntimeEventRing {
+    fn default() -> Self {
+        Self::new(DEFAULT_EVENT_RING_CAPACITY)
+    }
+}
+
+impl RuntimeEventRing {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.clamp(1, 256);
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::with_capacity(cap))),
+            capacity: cap,
+        }
+    }
+
+    pub fn record(&self, uptime_sec: f64, kind: &str, detail: &str) {
+        let clean_kind = sanitize_diag_tag(kind, "event");
+        let clean_detail = truncate_ascii_safe(
+            &strip_control_chars(&sanitize_pii(detail.trim()), false),
+            160,
+        );
+        if let Ok(mut guard) = self.inner.try_lock() {
+            while guard.len() >= self.capacity {
+                guard.pop_front();
+            }
+            guard.push_back(RuntimeEventEntry {
+                uptime_sec: (uptime_sec.max(0.0) * 100.0).round() / 100.0,
+                kind: clean_kind,
+                detail: clean_detail,
+            });
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<Value> {
+        let Ok(guard) = self.inner.try_lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .map(|e| {
+                json!({
+                    "uptime_sec": e.uptime_sec,
+                    "kind": e.kind,
+                    "detail": e.detail,
+                })
+            })
+            .collect()
+    }
+}
+
+fn epoch_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Records process startup in `<cache_dir>/session_state.json` (zero PII) and returns the
+/// previous session summary so unclean exits / watchdog terminations surface in diagnostics.
+pub fn record_session_start(cache_dir: &Path) -> Option<Value> {
+    let path = cache_dir.join("session_state.json");
+    if is_symlink_path(&path) {
+        return None;
+    }
+    let now_epoch = epoch_secs_now();
+    let prev = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            let obj = v.as_object()?;
+            let prev_ver = obj
+                .get("app_version")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let clean_exit = obj
+                .get("clean_exit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exit_reason = obj
+                .get("exit_reason")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_diag_tag(s, "unknown"))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let ts = obj
+                .get("ended_epoch_sec")
+                .or_else(|| obj.get("started_epoch_sec"))
+                .and_then(Value::as_u64)
+                .unwrap_or(now_epoch);
+            Some(json!({
+                "app_version": prev_ver,
+                "clean_exit": clean_exit,
+                "exit_reason": exit_reason,
+                "age_sec": now_epoch.saturating_sub(ts),
+            }))
+        });
+
+    let _ = std::fs::create_dir_all(cache_dir);
+    let _ = write_json_atomic(
+        &path,
+        &json!({
+            "app_version": APP_VERSION,
+            "clean_exit": false,
+            "exit_reason": "running",
+            "started_epoch_sec": now_epoch,
+        }),
+    );
+    prev
+}
+
+/// Updates `<cache_dir>/session_state.json` on shutdown (`"clean"` or `"watchdog"`).
+pub fn record_session_exit(cache_dir: &Path, exit_reason: &str) {
+    let path = cache_dir.join("session_state.json");
+    if is_symlink_path(&path) {
+        return;
+    }
+    let reason = sanitize_diag_tag(exit_reason, "clean");
+    let _ = std::fs::create_dir_all(cache_dir);
+    let _ = write_json_atomic(
+        &path,
+        &json!({
+            "app_version": APP_VERSION,
+            "clean_exit": reason == "clean",
+            "exit_reason": reason,
+            "ended_epoch_sec": epoch_secs_now(),
+        }),
+    );
+}
 
 /// Single minimap HUD crop + pose metadata stored in RAM for pre-lost diagnostics (UID/PII-free).
 #[derive(Clone)]
@@ -118,8 +275,8 @@ pub type NavStateReader = Arc<dyn Fn() -> Option<Value> + Send + Sync>;
 pub type GameRectReader = Arc<dyn Fn() -> Option<RectI32> + Send + Sync>;
 pub type EnvHealthReader = Arc<dyn Fn() -> Value + Send + Sync>;
 
-/// Scrubs personal paths, usernames, HoYoLAB cookies/tokens, LAN PINs, 9-10 digit UIDs,
-/// and non-loopback IPv4 addresses from diagnostic text and logs.
+/// Scrubs personal paths, usernames, hostnames, emails, Bearer/JWT tokens, cookies/secrets,
+/// LAN PINs, 9-10 digit UIDs, UNC paths, and non-loopback IPv4/IPv6 addresses from logs & reports.
 pub fn sanitize_pii(input: &str) -> String {
     if input.is_empty() {
         return String::new();
@@ -128,12 +285,25 @@ pub fn sanitize_pii(input: &str) -> String {
     let env_appdata = std::env::var("APPDATA").ok();
     let env_localappdata = std::env::var("LOCALAPPDATA").ok();
     let env_username = std::env::var("USERNAME").ok();
-    sanitize_pii_with_env(
+    let env_computer = std::env::var("COMPUTERNAME").ok();
+    let env_domain = std::env::var("USERDOMAIN").ok();
+    let env_temp = std::env::var("TEMP").ok();
+    let env_tmp = std::env::var("TMP").ok();
+    let env_homepath = match (std::env::var("HOMEDRIVE").ok(), std::env::var("HOMEPATH").ok()) {
+        (Some(d), Some(p)) if !d.is_empty() && !p.is_empty() => Some(format!("{d}{p}")),
+        _ => None,
+    };
+    sanitize_pii_with_full_env(
         input,
         env_profile.as_deref(),
         env_appdata.as_deref(),
         env_localappdata.as_deref(),
         env_username.as_deref(),
+        env_computer.as_deref(),
+        env_domain.as_deref(),
+        env_temp.as_deref(),
+        env_tmp.as_deref(),
+        env_homepath.as_deref(),
     )
 }
 
@@ -244,17 +414,39 @@ fn redact_drive_user_homes(input: &str) -> String {
 }
 
 fn redact_secret_kv(input: &str) -> String {
-    const SECRET_KEYS: [&str; 11] = [
+    // Ordered longest-first so prefixes like `cookie_token_v2` match before `cookie` / `token`.
+    const SECRET_KEYS: [&str; 32] = [
         "cookie_token_v2",
+        "x-rpc-device_id",
         "account_id_v2",
         "authorization",
+        "client_secret",
+        "refresh_token",
         "cookie_token",
+        "access_token",
         "account_id",
+        "session_id",
+        "set-cookie",
         "ltoken_v2",
+        "sessionid",
         "ltuid_v2",
+        "ltmid_v2",
+        "stoken_v2",
+        "device_id",
+        "password",
+        "id_token",
+        "lan_token",
+        "gh_token",
         "lan_pin",
+        "api_key",
         "ltoken",
         "ltuid",
+        "stoken",
+        "apikey",
+        "cookie",
+        "passwd",
+        "secret",
+        "token",
         "pin",
     ];
     let bytes = input.as_bytes();
@@ -262,7 +454,7 @@ fn redact_secret_kv(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let mut matched_key: Option<&str> = None;
-        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        let before_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
         if before_ok {
             for &key in &SECRET_KEYS {
                 let klen = key.len();
@@ -290,13 +482,25 @@ fn redact_secret_kv(input: &str) -> String {
                         while p < bytes.len()
                             && !matches!(
                                 bytes[p],
-                                b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'}' | b'"' | b'\''
+                                b' '
+                                    | b'\t'
+                                    | b'\r'
+                                    | b'\n'
+                                    | b','
+                                    | b';'
+                                    | b'}'
+                                    | b'"'
+                                    | b'\''
+                                    | b'&'
+                                    | b'#'
+                                    | b']'
+                                    | b')'
                             )
                         {
                             p += 1;
                         }
                         let val_len = p.saturating_sub(val_start);
-                        if (key == "pin" && val_len >= 4) || val_len >= 4 {
+                        if val_len >= 4 {
                             out.push_str(&input[i..val_start]);
                             out.push_str("<REDACTED>");
                             if let Some(q) = quote_char
@@ -316,6 +520,264 @@ fn redact_secret_kv(input: &str) -> String {
         }
         if matched_key.is_some() {
             continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_bearer_auth(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let matched_scheme = if before_ok {
+            if i + 7 < bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") {
+                Some(&input[i..i + 6])
+            } else if i + 6 < bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"basic") {
+                Some(&input[i..i + 5])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(scheme) = matched_scheme {
+            let mut p = i + scheme.len();
+            if p < bytes.len() && bytes[p] == b' ' {
+                while p < bytes.len() && bytes[p] == b' ' {
+                    p += 1;
+                }
+                let val_start = p;
+                while p < bytes.len()
+                    && !matches!(
+                        bytes[p],
+                        b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'}' | b'"' | b'\'' | b'&' | b'#' | b']' | b')'
+                    )
+                {
+                    p += 1;
+                }
+                if p.saturating_sub(val_start) >= 4 {
+                    out.push_str(scheme);
+                    out.push_str(" <REDACTED>");
+                    i = p;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn redact_jwt_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let before_ok = i == 0 || (!is_b64url_byte(bytes[i - 1]) && bytes[i - 1] != b'.');
+        if before_ok && i + 3 < bytes.len() && &bytes[i..i + 3] == b"eyJ" {
+            let mut p = i;
+            let mut seg_lens = [0usize; 3];
+            let mut seg_idx = 0usize;
+            while p < bytes.len() && seg_idx < 3 {
+                let s_start = p;
+                while p < bytes.len() && is_b64url_byte(bytes[p]) {
+                    p += 1;
+                }
+                seg_lens[seg_idx] = p - s_start;
+                if seg_idx < 2 {
+                    if p < bytes.len() && bytes[p] == b'.' {
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                seg_idx += 1;
+            }
+            let after_ok = p == bytes.len() || (!is_b64url_byte(bytes[p]) && bytes[p] != b'.');
+            if seg_idx == 3
+                && after_ok
+                && seg_lens[0] >= 6
+                && seg_lens[1] >= 6
+                && seg_lens[2] >= 6
+            {
+                out.push_str("<REDACTED_JWT>");
+                i = p;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
+}
+
+fn redact_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && i > 0 && i + 4 < bytes.len() {
+            let mut l_start = out.len();
+            let out_bytes = out.as_bytes();
+            while l_start > 0 && is_email_local_byte(out_bytes[l_start - 1]) {
+                l_start -= 1;
+            }
+            let local_ok = l_start < out.len()
+                && (l_start == 0 || !is_email_local_byte(out_bytes[l_start - 1]));
+            let mut r = i + 1;
+            while r < bytes.len() && is_email_domain_byte(bytes[r]) {
+                r += 1;
+            }
+            let dom = &input[i + 1..r];
+            let dom_ok = if let Some((head, tld)) = dom.rsplit_once('.') {
+                !head.is_empty()
+                    && !head.starts_with('.')
+                    && !head.ends_with('.')
+                    && tld.len() >= 2
+                    && tld.len() <= 12
+                    && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            } else {
+                false
+            };
+            if local_ok && dom_ok {
+                out.truncate(l_start);
+                out.push_str("<EMAIL>");
+                i = r;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_unc_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let before_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'=' | b':');
+        if before_ok
+            && i + 4 < bytes.len()
+            && bytes[i] == b'\\'
+            && bytes[i + 1] == b'\\'
+            && !matches!(bytes[i + 2], b'.' | b'?' | b'\\')
+            && (bytes[i + 2].is_ascii_alphanumeric() || bytes[i + 2] == b'_')
+        {
+            let mut p = i + 2;
+            while p < bytes.len()
+                && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'-' | b'_' | b'.'))
+            {
+                p += 1;
+            }
+            if p < bytes.len() && bytes[p] == b'\\' && p + 1 < bytes.len() && bytes[p + 1] != b' ' {
+                while p < bytes.len()
+                    && !matches!(
+                        bytes[p],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'<' | b'>' | b'|' | b',' | b')'
+                    )
+                {
+                    p += 1;
+                }
+                out.push_str("<UNC_PATH>");
+                i = p;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_non_loopback_ipv6(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let before_ok = i == 0 || (!bytes[i - 1].is_ascii_hexdigit() && bytes[i - 1] != b':');
+        if before_ok && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let mut p = i;
+            let mut colon_count = 0usize;
+            let mut double_colon = 0usize;
+            let mut hex_run = 0usize;
+            let mut valid = true;
+            while p < bytes.len() && (bytes[p].is_ascii_hexdigit() || bytes[p] == b':') {
+                if bytes[p] == b':' {
+                    colon_count += 1;
+                    hex_run = 0;
+                    if p + 1 < bytes.len() && bytes[p + 1] == b':' {
+                        double_colon += 1;
+                        if double_colon > 1 || (p + 2 < bytes.len() && bytes[p + 2] == b':') {
+                            valid = false;
+                            break;
+                        }
+                    }
+                } else {
+                    hex_run += 1;
+                    if hex_run > 4 {
+                        valid = false;
+                        break;
+                    }
+                }
+                p += 1;
+            }
+            let after_ok = p == bytes.len() || (!bytes[p].is_ascii_hexdigit() && bytes[p] != b':');
+            let tok = &input[i..p];
+            if valid
+                && after_ok
+                && tok.len() >= 3
+                && colon_count <= 7
+                && (double_colon == 1 || colon_count >= 4)
+                && (tok.bytes().any(|b| b.is_ascii_digit()) || colon_count >= 3)
+            {
+                let lower = tok.to_ascii_lowercase();
+                if lower == "::1" || lower == "0:0:0:0:0:0:0:1" {
+                    out.push_str(tok);
+                } else {
+                    out.push_str("<LAN_IP6>");
+                }
+                i = p;
+                continue;
+            }
         }
         if let Some(ch) = input[i..].chars().next() {
             out.push(ch);
@@ -416,6 +878,7 @@ fn redact_non_loopback_ipv4(input: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn sanitize_pii_with_env(
     input: &str,
     userprofile: Option<&str>,
@@ -423,11 +886,42 @@ fn sanitize_pii_with_env(
     localappdata: Option<&str>,
     username: Option<&str>,
 ) -> String {
+    sanitize_pii_with_full_env(
+        input,
+        userprofile,
+        appdata,
+        localappdata,
+        username,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sanitize_pii_with_full_env(
+    input: &str,
+    userprofile: Option<&str>,
+    appdata: Option<&str>,
+    localappdata: Option<&str>,
+    username: Option<&str>,
+    computername: Option<&str>,
+    userdomain: Option<&str>,
+    temp_dir: Option<&str>,
+    tmp_dir: Option<&str>,
+    homepath: Option<&str>,
+) -> String {
     let mut out = input.to_owned();
     out = replace_path_variants(out, localappdata, "<LOCALAPPDATA>");
     out = replace_path_variants(out, appdata, "<APPDATA>");
+    out = replace_path_variants(out, temp_dir, "<TEMP>");
+    out = replace_path_variants(out, tmp_dir, "<TEMP>");
     out = replace_path_variants(out, userprofile, "<USERPROFILE>");
+    out = replace_path_variants(out, homepath, "<USERPROFILE>");
     out = redact_drive_user_homes(&out);
+    out = redact_unc_paths(&out);
     let dev_ws_bs = concat!("e:", "\\", "dev", " soft");
     let dev_ws_fs = concat!("e:", "/", "dev", " soft");
     out = replace_ascii_case_insensitive(&out, dev_ws_bs, "<WORKSPACE>");
@@ -435,10 +929,147 @@ fn sanitize_pii_with_env(
     if let Some(uname) = username.map(str::trim).filter(|u| u.len() >= 3) {
         out = replace_bounded_token_ci(&out, uname, "<USER>");
     }
+    if let Some(comp) = computername.map(str::trim).filter(|c| c.len() >= 3) {
+        out = replace_bounded_token_ci(&out, comp, "<HOST>");
+    }
+    if let Some(dom) = userdomain
+        .map(str::trim)
+        .filter(|d| d.len() >= 3)
+        .filter(|d| {
+            !matches!(
+                d.to_ascii_uppercase().as_str(),
+                "WORKGROUP" | "NT AUTHORITY" | "BUILTIN"
+            )
+        })
+    {
+        out = replace_bounded_token_ci(&out, dom, "<DOMAIN>");
+    }
+    out = redact_bearer_auth(&out);
+    out = redact_jwt_tokens(&out);
     out = redact_secret_kv(&out);
+    out = redact_emails(&out);
     out = redact_uid_markers(&out);
     out = redact_non_loopback_ipv4(&out);
+    out = redact_non_loopback_ipv6(&out);
     out
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "cookie"
+            | "cookies"
+            | "cookie_token"
+            | "cookie_token_v2"
+            | "ltoken"
+            | "ltoken_v2"
+            | "ltuid"
+            | "ltuid_v2"
+            | "ltmid_v2"
+            | "stoken"
+            | "stoken_v2"
+            | "authorization"
+            | "set-cookie"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "client_secret"
+            | "api_key"
+            | "apikey"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "session_id"
+            | "sessionid"
+            | "lan_pin"
+            | "lan_token"
+            | "gh_token"
+            | "device_id"
+            | "x-rpc-device_id"
+            | "bearer"
+    )
+}
+
+/// Recursively sanitizes all strings and sensitive object keys inside a diagnostic JSON tree.
+pub fn sanitize_json_value(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *s = sanitize_pii(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_json_key(k) {
+                    let should_redact = match v {
+                        Value::Null | Value::Bool(_) => false,
+                        Value::String(s) => !s.trim().is_empty(),
+                        _ => true,
+                    };
+                    if should_redact {
+                        *v = Value::String("<REDACTED>".to_owned());
+                        continue;
+                    }
+                }
+                sanitize_json_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_control_chars(raw: &str, keep_newlines: bool) -> String {
+    raw.chars()
+        .filter(|&c| {
+            if c == '\t' {
+                true
+            } else if c == '\n' {
+                keep_newlines
+            } else {
+                !c.is_control()
+            }
+        })
+        .collect()
+}
+
+fn truncate_ascii_safe(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+pub fn sanitize_user_note(raw: &str) -> String {
+    let cleaned = strip_control_chars(raw.trim(), true);
+    let clamped = truncate_ascii_safe(&cleaned, MAX_USER_NOTE_CHARS);
+    sanitize_pii(&clamped)
+}
+
+pub fn sanitize_diag_tag(raw: &str, default: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(MAX_DIAG_TAG_CHARS)
+        .collect();
+    if clean.is_empty() {
+        default.to_owned()
+    } else {
+        clean
+    }
+}
+
+pub fn is_valid_diag_folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.starts_with("diag_")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -512,10 +1143,16 @@ fn allowlist_extension_info(req: Option<&Value>) -> Value {
         "connected_map_tabs",
         "compact_ui_enabled",
         "lang",
+        "active_provider",
+        "script_build",
+        "page_lang",
     ] {
         if let Some(val) = obj.get(key) {
             let v = match val {
-                Value::String(s) => Value::String(sanitize_pii(s)),
+                Value::String(s) => Value::String(sanitize_pii(&truncate_ascii_safe(
+                    &strip_control_chars(s, false),
+                    MAX_EXT_INFO_STR_CHARS,
+                ))),
                 Value::Number(_) | Value::Bool(_) => val.clone(),
                 _ => continue,
             };
@@ -525,10 +1162,23 @@ fn allowlist_extension_info(req: Option<&Value>) -> Value {
     Value::Object(clean)
 }
 
-fn collect_bundle_zip_entries(base_dir: &Path, rel_prefix: &str, out: &mut Vec<(String, PathBuf)>) -> CoreResult<()> {
+fn collect_bundle_zip_entries(
+    base_dir: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> CoreResult<()> {
     for ent in std::fs::read_dir(base_dir)? {
+        if out.len() >= MAX_ZIP_FILES {
+            break;
+        }
         let ent = ent?;
         let p = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -537,9 +1187,9 @@ fn collect_bundle_zip_entries(base_dir: &Path, rel_prefix: &str, out: &mut Vec<(
         } else {
             format!("{rel_prefix}/{name}")
         };
-        if p.is_file() {
+        if meta.is_file() {
             out.push((rel, p));
-        } else if p.is_dir() && rel_prefix.is_empty() && name == "07_pre_lost_frames" {
+        } else if meta.is_dir() && rel_prefix.is_empty() && name == "07_pre_lost_frames" {
             collect_bundle_zip_entries(&p, &rel, out)?;
         }
     }
@@ -547,6 +1197,11 @@ fn collect_bundle_zip_entries(base_dir: &Path, rel_prefix: &str, out: &mut Vec<(
 }
 
 fn write_bundle_zip(bundle_dir: &Path, zip_path: &Path, folder_name: &str) -> CoreResult<u64> {
+    if is_symlink_path(bundle_dir) || is_symlink_path(zip_path) {
+        return Err(CoreError::InvalidArgument(
+            "Refusing symlink in diagnostic ZIP path".to_owned(),
+        ));
+    }
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     collect_bundle_zip_entries(bundle_dir, "", &mut entries)?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -555,7 +1210,23 @@ fn write_bundle_zip(bundle_dir: &Path, zip_path: &Path, folder_name: &str) -> Co
     {
         let file = tmp.as_file_mut()?;
         let mut writer = zip::ZipWriter::new(file);
+        let mut total_bytes: u64 = 0;
         for (rel_name, path) in &entries {
+            if is_symlink_path(path) {
+                continue;
+            }
+            let src = std::fs::File::open(path)?;
+            let mut buf = Vec::new();
+            src.take((MAX_ZIP_ENTRY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)?;
+            if buf.len() > MAX_ZIP_ENTRY_BYTES {
+                continue;
+            }
+            let next_total = total_bytes.saturating_add(buf.len() as u64);
+            if next_total > MAX_ZIP_TOTAL_BYTES {
+                break;
+            }
+            total_bytes = next_total;
             let method = if rel_name.to_ascii_lowercase().ends_with(".png") {
                 CompressionMethod::Stored
             } else {
@@ -563,9 +1234,6 @@ fn write_bundle_zip(bundle_dir: &Path, zip_path: &Path, folder_name: &str) -> Co
             };
             let opts = SimpleFileOptions::default().compression_method(method);
             writer.start_file(format!("{folder_name}/{rel_name}"), opts)?;
-            let mut src = std::fs::File::open(path)?;
-            let mut buf = Vec::new();
-            src.read_to_end(&mut buf)?;
             writer.write_all(&buf)?;
         }
         let finished = writer.finish()?;
@@ -587,6 +1255,7 @@ pub struct DiagnosticManager {
     read_env_health: Option<EnvHealthReader>,
     log_buffer: Option<LogRingBuffer>,
     minimap_ring: Option<MinimapPreLostRingBuffer>,
+    event_ring: Option<RuntimeEventRing>,
     fonts: Mutex<Option<HudFonts>>,
 }
 
@@ -611,6 +1280,7 @@ impl DiagnosticManager {
             read_env_health: None,
             log_buffer: None,
             minimap_ring: None,
+            event_ring: None,
             fonts: Mutex::new(None),
         }
     }
@@ -622,6 +1292,11 @@ impl DiagnosticManager {
 
     pub fn with_minimap_ring(mut self, minimap_ring: MinimapPreLostRingBuffer) -> Self {
         self.minimap_ring = Some(minimap_ring);
+        self
+    }
+
+    pub fn with_event_ring(mut self, event_ring: RuntimeEventRing) -> Self {
+        self.event_ring = Some(event_ring);
         self
     }
 
@@ -649,13 +1324,7 @@ impl DiagnosticManager {
 
     fn validate_existing_bundle(&self, folder_name: &str) -> CoreResult<(String, PathBuf, PathBuf)> {
         let clean = folder_name.trim();
-        if clean.is_empty()
-            || !clean.starts_with("diag_")
-            || clean.contains("..")
-            || clean.contains('/')
-            || clean.contains('\\')
-            || Path::new(clean).file_name().and_then(|s| s.to_str()) != Some(clean)
-        {
+        if !is_valid_diag_folder_name(clean) {
             return Err(CoreError::InvalidArgument(
                 "Invalid diagnostic folder name".to_owned(),
             ));
@@ -663,7 +1332,15 @@ impl DiagnosticManager {
 
         let diag_root = self.ensure_diagnostics_dir()?.to_path_buf();
         let bundle_dir = diag_root.join(clean);
-        if !bundle_dir.is_dir() {
+        let meta = std::fs::symlink_metadata(&bundle_dir).map_err(|_| {
+            CoreError::NotFound(format!("Diagnostic folder not found: {clean}"))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::InvalidArgument(
+                "Invalid diagnostic folder symlink".to_owned(),
+            ));
+        }
+        if !meta.is_dir() {
             return Err(CoreError::NotFound(format!(
                 "Diagnostic folder not found: {clean}"
             )));
@@ -678,6 +1355,11 @@ impl DiagnosticManager {
         }
 
         let zip_path = diag_root.join(format!("{clean}.zip"));
+        if is_symlink_path(&zip_path) {
+            return Err(CoreError::InvalidArgument(
+                "Invalid diagnostic archive symlink".to_owned(),
+            ));
+        }
         Ok((clean.to_owned(), bundle_dir, zip_path))
     }
 
@@ -1013,8 +1695,13 @@ impl DiagnosticManager {
         capture_latency_ms: Option<f64>,
         create_zip: bool,
     ) -> CoreResult<Value> {
-        let note_clean = sanitize_pii(user_note.trim());
-        let category_clean = category.trim().to_ascii_lowercase();
+        let note_clean = sanitize_user_note(user_note);
+        let category_clean = if category.trim().is_empty() {
+            String::new()
+        } else {
+            sanitize_diag_tag(category, "")
+        };
+        let trigger_clean = sanitize_diag_tag(trigger_source, "unknown");
 
         // Save 01_game.png (UID-redacted if enabled)
         let mut game_written = false;
@@ -1183,11 +1870,33 @@ impl DiagnosticManager {
         );
         let game_env = Value::Object(game_env_obj);
 
+        let runtime_timeline = env_h
+            .get("runtime_timeline")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| {
+                Value::Array(
+                    self.event_ring
+                        .as_ref()
+                        .map(|r| r.snapshot())
+                        .unwrap_or_default(),
+                )
+            });
+
         let engine_health = json!({
             "engine_active": env_h.get("engine_active").cloned().unwrap_or(Value::Null),
             "datasets": env_h.get("datasets").cloned().unwrap_or_else(|| json!({})),
             "minimap_tracker": env_h.get("minimap_tracker").cloned().unwrap_or_else(|| json!({})),
+            "wgc_window_capture": env_h.get("wgc_window_capture").cloned().unwrap_or(Value::Null),
+            "mmap_overlay_capture_visible": env_h.get("mmap_overlay_capture_visible").cloned().unwrap_or(Value::Null),
             "hotkey_conflicts_summary": env_h.get("hotkey_conflicts_summary").cloned().unwrap_or_else(|| json!({})),
+            "hook_health": env_h.get("hook_health").cloned().unwrap_or(Value::Null),
+            "process_resources": env_h.get("process_resources").cloned().unwrap_or(Value::Null),
+            "tracking_perf": env_h.get("tracking_perf").cloned().unwrap_or(Value::Null),
+            "provider_and_overlays": env_h.get("provider_and_overlays").cloned().unwrap_or(Value::Null),
+            "previous_session": env_h.get("previous_session").cloned().unwrap_or(Value::Null),
+            "contended_locks": env_h.get("contended_locks").cloned().unwrap_or_else(|| json!([])),
+            "runtime_timeline": runtime_timeline,
         });
 
         let config_report = json!({
@@ -1219,12 +1928,33 @@ impl DiagnosticManager {
             "language": cfg_snap.language,
             "chest_search_radius": cfg_snap.chest_search_radius,
             "ws_port": cfg_snap.ws_port,
+            "app_update_mode": cfg_snap.app_update_mode,
         });
 
-        let report_data = json!({
+        let system_report = json!({
+            "os_name": os_env.os_name,
+            "os_build": os_env.build_number,
+            "os_ubr": os_env.ubr,
+            "os_display_version": os_env.display_version,
+            "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "arch": os_env.arch,
+            "backend": "rust",
+            "app_version": APP_VERSION,
+            "install_mode": install_mode,
+            "exe_name": "GenshinHelper.exe",
+            "uptime_sec": env_h.get("uptime_sec").cloned().unwrap_or(Value::Null),
+            "app_language": get_language(),
+            "system_locale": sys_locale,
+            "elevated_self": env_h.get("elevated_self").and_then(Value::as_bool).unwrap_or_else(is_process_elevated),
+            "logical_cores": os_env.logical_cores,
+            "total_ram_gb": os_env.total_ram_gb,
+            "gpu_adapters": os_env.gpu_adapters,
+        });
+
+        let mut report_data = json!({
             "schema_version": 2,
             "timestamp": iso_ts,
-            "trigger_source": trigger_source,
+            "trigger_source": trigger_clean,
             "category": category_clean,
             "user_note": note_clean,
             "uid_redacted": redact_uid,
@@ -1238,26 +1968,9 @@ impl DiagnosticManager {
             "nav_state": nav_state,
             "engine_health": engine_health,
             "config": config_report,
-            "system": {
-                "os_name": os_env.os_name,
-                "os_build": os_env.build_number,
-                "os_ubr": os_env.ubr,
-                "os_display_version": os_env.display_version,
-                "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-                "arch": os_env.arch,
-                "backend": "rust",
-                "app_version": APP_VERSION,
-                "install_mode": install_mode,
-                "exe_name": "GenshinHelper.exe",
-                "uptime_sec": env_h.get("uptime_sec").cloned().unwrap_or(Value::Null),
-                "app_language": get_language(),
-                "system_locale": sys_locale,
-                "elevated_self": env_h.get("elevated_self").and_then(Value::as_bool).unwrap_or_else(is_process_elevated),
-                "logical_cores": os_env.logical_cores,
-                "total_ram_gb": os_env.total_ram_gb,
-                "gpu_adapters": os_env.gpu_adapters,
-            }
+            "system": system_report,
         });
+        sanitize_json_value(&mut report_data);
         let report_path = bundle_dir.join("03_report.json");
         let report_written = write_json_atomic(&report_path, &report_data).is_ok();
 
@@ -1317,10 +2030,9 @@ impl DiagnosticManager {
                         }
                     }
                     if pre_lost_count > 0 {
-                        let _ = write_json_atomic(
-                            &pre_dir.join("index.json"),
-                            &json!({ "count": pre_lost_count, "frames": index_rows }),
-                        );
+                        let mut index_doc = json!({ "count": pre_lost_count, "frames": index_rows });
+                        sanitize_json_value(&mut index_doc);
+                        let _ = write_json_atomic(&pre_dir.join("index.json"), &index_doc);
                         files_list.push("07_pre_lost_frames/".to_owned());
                     }
                 }
@@ -1415,8 +2127,13 @@ impl DiagnosticManager {
     ) -> CoreResult<Value> {
         let (clean, bundle_dir, zip_path) = self.validate_existing_bundle(folder_name)?;
 
-        let note_clean = sanitize_pii(note.trim());
+        let note_clean = sanitize_user_note(note);
         let note_path = bundle_dir.join("05_user_note.txt");
+        if is_symlink_path(&note_path) {
+            return Err(CoreError::InvalidArgument(
+                "Refusing symlink for diagnostic user note".to_owned(),
+            ));
+        }
         let content = if note_clean.is_empty() {
             String::new()
         } else {
@@ -1425,14 +2142,17 @@ impl DiagnosticManager {
         write_str_atomic(&note_path, &content)?;
 
         let report_path = bundle_dir.join("03_report.json");
-        if report_path.is_file()
+        if !is_symlink_path(&report_path)
+            && report_path.is_file()
             && let Ok(raw) = std::fs::read_to_string(&report_path)
             && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw)
         {
             let (_, iso_ts) = local_timestamp_compact_and_iso();
             obj.insert("user_note".to_owned(), Value::String(note_clean.clone()));
             obj.insert("user_note_updated_at".to_owned(), Value::String(iso_ts));
-            let _ = write_json_atomic(&report_path, &Value::Object(obj));
+            let mut sanitized_report = Value::Object(obj);
+            sanitize_json_value(&mut sanitized_report);
+            let _ = write_json_atomic(&report_path, &sanitized_report);
         }
 
         let (zip_created, zip_size_bytes) = if create_zip {
@@ -1467,10 +2187,16 @@ impl DiagnosticManager {
         let (clean, bundle_dir, zip_path) = self.validate_existing_bundle(folder_name)?;
 
         let browser_img_path = bundle_dir.join("02_browser.png");
+        if is_symlink_path(&browser_img_path) {
+            return Err(CoreError::InvalidArgument(
+                "Refusing symlink for diagnostic browser screenshot".to_owned(),
+            ));
+        }
         write_bytes_atomic(&browser_img_path, png_bytes)?;
 
         let report_path = bundle_dir.join("03_report.json");
-        if report_path.is_file()
+        if !is_symlink_path(&report_path)
+            && report_path.is_file()
             && let Ok(raw) = std::fs::read_to_string(&report_path)
             && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw)
         {
@@ -1994,6 +2720,127 @@ mod tests {
         assert!(archive.by_name(&format!("{folder}/05_user_note.txt")).is_ok());
         assert!(archive.by_name(&format!("{folder}/07_pre_lost_frames/frame_00.png")).is_ok());
         assert!(archive.by_name(&format!("{folder}/07_pre_lost_frames/index.json")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_pii_scrubs_hosts_emails_bearer_jwt_urls_unc_and_ipv6() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let raw = format!(
+            "[12:34:56.789] 2026-11-29T12:34:56.789 | host=WORKSTATION-99 | dom=CORPNET | \
+             user@example.com | Authorization: Bearer secret_bearer_xyz | \
+             https://sync.example/cb?token=secretQuery123&map=2 | {jwt} | \
+             \\\\NAS-SERVER\\Share\\diag.txt | fe80::1a2b:3c4d | add::bad | ::1"
+        );
+        let clean = sanitize_pii_with_full_env(
+            &raw,
+            None,
+            None,
+            None,
+            None,
+            Some("WORKSTATION-99"),
+            Some("CORPNET"),
+            None,
+            None,
+            None,
+        );
+        assert!(!clean.contains("WORKSTATION-99"), "{clean}");
+        assert!(!clean.contains("CORPNET"), "{clean}");
+        assert!(!clean.contains("user@example.com"), "{clean}");
+        assert!(!clean.contains("secret_bearer_xyz"), "{clean}");
+        assert!(!clean.contains("secretQuery123"), "{clean}");
+        assert!(!clean.contains("SflKxwRJSMeKKF2"), "{clean}");
+        assert!(!clean.contains("NAS-SERVER"), "{clean}");
+        assert!(!clean.contains("fe80::1a2b:3c4d"), "{clean}");
+        assert!(clean.contains("[12:34:56.789]"), "must preserve log timestamps: {clean}");
+        assert!(clean.contains("2026-11-29T12:34:56.789"), "must preserve ISO timestamps: {clean}");
+        assert!(clean.contains("&map=2"), "must preserve non-secret query args: {clean}");
+        assert!(clean.contains("add::bad"), "must preserve Rust paths with ::-tokens: {clean}");
+        assert!(clean.contains("::1"), "must preserve IPv6 loopback: {clean}");
+        assert!(clean.contains("<EMAIL>"));
+        assert!(clean.contains("<REDACTED_JWT>"));
+        assert!(clean.contains("<UNC_PATH>"));
+        assert!(clean.contains("<LAN_IP6>"));
+    }
+
+    #[test]
+    fn sanitize_json_value_and_security_guards_protect_bundle_outputs() {
+        let mut tree = json!({
+            "nested": {
+                "msg": "contact tester@example.org about Bearer mysecret999",
+                "lan_pin": "654321",
+                "cookie": "raw_cookie_value",
+                "access_token": "tok_abc123",
+                "pin_count": 42
+            },
+            "arr": ["fe80::ab:cd"]
+        });
+        sanitize_json_value(&mut tree);
+        assert_eq!(tree["nested"]["lan_pin"], json!("<REDACTED>"));
+        assert_eq!(tree["nested"]["cookie"], json!("<REDACTED>"));
+        assert_eq!(tree["nested"]["access_token"], json!("<REDACTED>"));
+        assert_eq!(tree["nested"]["pin_count"], json!(42));
+        let msg = tree["nested"]["msg"].as_str().unwrap();
+        assert!(!msg.contains("tester@example.org"));
+        assert!(!msg.contains("mysecret999"));
+        assert_eq!(tree["arr"][0], json!("<LAN_IP6>"));
+
+        let (root, paths) = temp_diag_paths("sec_guards");
+        let ring = RuntimeEventRing::new(4);
+        for i in 0..6 {
+            ring.record(i as f64 * 1.5, "hook_rearm", &format!("ev_{i} tester@example.org"));
+        }
+        let snaps = ring.snapshot();
+        assert_eq!(snaps.len(), 4);
+        assert!(!snaps[0]["detail"].as_str().unwrap().contains("tester@example.org"));
+
+        // Unclean -> clean session breadcrumb check
+        assert!(record_session_start(&paths.cache_dir).is_none());
+        let crashed_prev = record_session_start(&paths.cache_dir).expect("prev running entry");
+        assert_eq!(crashed_prev["clean_exit"], Value::Bool(false));
+        assert_eq!(crashed_prev["exit_reason"], json!("running"));
+        record_session_exit(&paths.cache_dir, "clean");
+        let clean_prev = record_session_start(&paths.cache_dir).expect("prev clean entry");
+        assert_eq!(clean_prev["clean_exit"], Value::Bool(true));
+
+        let mgr = DiagnosticManager::new(
+            paths,
+            Arc::new(gh_win32::capture::ScreenCapturer::new(2)) as Arc<dyn FrameCapturer>,
+            None,
+            Arc::new(RwLock::new(AppConfig::default())),
+            Arc::new(Map::new),
+            Arc::new(|| Some(json!({"provider": "kongying", "access_token": "leak_me"}))),
+            Arc::new(|| None),
+        )
+        .with_event_ring(ring);
+
+        for bad_name in ["diag_foo:ads", "diag_foo*bar", "diag_../etc", &"d".repeat(70)] {
+            assert!(matches!(
+                mgr.save_user_note(bad_name, "hi"),
+                Err(CoreError::InvalidArgument(_))
+            ));
+        }
+
+        let long_note = "a".repeat(MAX_USER_NOTE_CHARS + 500);
+        let res = mgr
+            .create_bundle_with_frames(
+                None,
+                None,
+                "Hotkey Debug!?",
+                &format!("\u{0007}{long_note}"),
+                true,
+                None,
+            )
+            .unwrap();
+        let bdir = PathBuf::from(res["bundle_dir"].as_str().unwrap());
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(bdir.join("03_report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["nav_state"]["access_token"], json!("<REDACTED>"));
+        assert_eq!(report["user_note"].as_str().unwrap().chars().count(), MAX_USER_NOTE_CHARS);
+        assert!(!report["user_note"].as_str().unwrap().contains('\u{0007}'));
+        assert!(report["engine_health"]["runtime_timeline"].as_array().unwrap().len() == 4);
 
         let _ = std::fs::remove_dir_all(&root);
     }
