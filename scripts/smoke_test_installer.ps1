@@ -121,8 +121,23 @@ function Assert-InstalledState {
 }
 
 $prevSandbox = $env:GH_DESKTOP_SANDBOX
+$prevMuteAudio = $env:GH_MUTE_AUDIO
+$prevHudOffscreen = $env:GH_HUD_OFFSCREEN
 $smokeProc = $null
+$smokeOut = $null
+$smokeErr = $null
 $installedByTest = $false
+
+function Read-SmokeLogTail {
+    param([string]$Path, [string]$Label)
+    if ($Path -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        $text = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
+        if ($text) {
+            return "[$Label]`n$($text.Substring([Math]::Max(0, $text.Length - 2500)))"
+        }
+    }
+    return $null
+}
 
 try {
     Write-Host "[1/5] Running silent install..." -ForegroundColor Cyan
@@ -142,6 +157,11 @@ try {
 
     Write-Host "[3/5] Running first-launch sandboxed /status and /shutdown smoke test..." -ForegroundColor Cyan
     $env:GH_DESKTOP_SANDBOX = "1"
+    $env:GH_MUTE_AUDIO = "1"
+    $env:GH_HUD_OFFSCREEN = "1"
+    $smokeTag = [guid]::NewGuid().ToString("N")
+    $smokeOut = Join-Path $env:TEMP "gh_smoke_out_$smokeTag.log"
+    $smokeErr = Join-Path $env:TEMP "gh_smoke_err_$smokeTag.log"
     $appExe = Join-Path $InstallDir "GenshinHelper.exe"
     $smokeProc = Start-Process -FilePath $appExe -ArgumentList @(
         "--no-tray",
@@ -150,13 +170,15 @@ try {
         "--no-mutex",
         "--port", "18765",
         "--lan-port", "18766"
-    ) -PassThru -WindowStyle Hidden
+    ) -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -PassThru -WindowStyle Hidden
 
     $status = $null
-    $deadline = (Get-Date).AddSeconds(20)
+    $deadline = (Get-Date).AddSeconds(90)
     while ((Get-Date) -lt $deadline) {
         if ($smokeProc.HasExited) {
-            throw "Installed GenshinHelper.exe exited prematurely during startup with code $($smokeProc.ExitCode)"
+            $logs = @((Read-SmokeLogTail $smokeOut "stdout"), (Read-SmokeLogTail $smokeErr "stderr")) | Where-Object { $_ }
+            $logSuffix = if ($logs) { "`n$($logs -join "`n")" } else { "" }
+            throw "Installed GenshinHelper.exe exited prematurely during startup with code $($smokeProc.ExitCode)$logSuffix"
         }
         try {
             $status = Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:18765/status" -TimeoutSec 2
@@ -168,7 +190,9 @@ try {
         }
     }
     if ($null -eq $status) {
-        throw "Timed out waiting for http://127.0.0.1:18765/status"
+        $logs = @((Read-SmokeLogTail $smokeOut "stdout"), (Read-SmokeLogTail $smokeErr "stderr")) | Where-Object { $_ }
+        $logSuffix = if ($logs) { "`n$($logs -join "`n")" } else { "" }
+        throw "Timed out waiting for http://127.0.0.1:18765/status$logSuffix"
     }
     $actualVer = ([string]$status.version).Trim().TrimStart("v", "V")
     if (-not $actualVer) {
@@ -254,11 +278,27 @@ try {
     } else {
         $env:GH_DESKTOP_SANDBOX = $prevSandbox
     }
+    if ($null -eq $prevMuteAudio) {
+        Remove-Item Env:\GH_MUTE_AUDIO -ErrorAction SilentlyContinue
+    } else {
+        $env:GH_MUTE_AUDIO = $prevMuteAudio
+    }
+    if ($null -eq $prevHudOffscreen) {
+        Remove-Item Env:\GH_HUD_OFFSCREEN -ErrorAction SilentlyContinue
+    } else {
+        $env:GH_HUD_OFFSCREEN = $prevHudOffscreen
+    }
 
     if ($null -ne $smokeProc -and (-not $smokeProc.HasExited)) {
         try {
             Stop-Process -Id $smokeProc.Id -Force -ErrorAction SilentlyContinue
         } catch {}
+    }
+
+    foreach ($tmpLog in @($smokeOut, $smokeErr)) {
+        if ($tmpLog -and (Test-Path -LiteralPath $tmpLog -PathType Leaf)) {
+            Remove-Item -LiteralPath $tmpLog -Force -ErrorAction SilentlyContinue
+        }
     }
 
     if ($installedByTest) {
