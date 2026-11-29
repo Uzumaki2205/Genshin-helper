@@ -211,6 +211,7 @@ impl ServerCallbacks for AppServerCallbacks {
                 "active_map_provider".into(),
                 Value::String(self.state.server.active_provider()),
             );
+            m.insert("gamepad".into(), self.state.gamepad_status_json());
         }
         out
     }
@@ -1044,6 +1045,18 @@ impl ServerCallbacks for AppServerCallbacks {
 
     fn on_app_update(&self, payload: &Value) -> CoreResult<Value> {
         self.state.handle_app_update_command(payload)
+    }
+
+    fn on_set_gamepad(&self, payload: &Value) -> CoreResult<Value> {
+        self.state.set_gamepad(payload)
+    }
+
+    fn on_gamepad_record(&self, mode: &str, payload: &Value) -> CoreResult<Value> {
+        self.state.handle_gamepad_record(mode, payload)
+    }
+
+    fn on_check_gamepad_conflicts(&self, payload: &Value) -> CoreResult<Value> {
+        self.state.check_gamepad_conflicts(payload)
     }
 
     fn on_calibrate_provider(&self, payload: &Value) -> CoreResult<Value> {

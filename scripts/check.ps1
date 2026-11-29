@@ -1975,6 +1975,8 @@ if ($SelfTest) {
 }
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$script:PrevMuteAudio = $env:GH_MUTE_AUDIO
+$env:GH_MUTE_AUDIO = '1'
 Push-Location -LiteralPath $RepoRoot
 try {
     $mergeBase = Get-MergeBase -RepoRoot $RepoRoot -BaseRef $Base
@@ -2029,5 +2031,10 @@ try {
     [Console]::Error.WriteLine("[check.ps1] ERROR: $($_.Exception.Message)")
     exit 2
 } finally {
+    if ($null -eq $script:PrevMuteAudio) {
+        Remove-Item Env:\GH_MUTE_AUDIO -ErrorAction SilentlyContinue
+    } else {
+        $env:GH_MUTE_AUDIO = $script:PrevMuteAudio
+    }
     Pop-Location
 }

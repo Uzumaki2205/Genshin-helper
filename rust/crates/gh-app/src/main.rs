@@ -43,6 +43,7 @@ use gh_net::pin_guide::{HoYoLABLabelCatalog, LabelCatalogConfig, PinGuideFetcher
 use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer, SyncServerConfig};
 use gh_win32::audio::AudioFeedback;
 use gh_win32::capture::{DIB_POOL_SLOTS, ScreenCapturer};
+use gh_win32::gamepad::GamepadManager;
 use gh_win32::hotkey::UnifiedHotkeyManager;
 use gh_win32::hotkey_conflicts::HotkeyConflictAdvisor;
 use gh_win32::locale::Win32LocaleProvider;
@@ -357,7 +358,7 @@ async fn main() {
         NavMiniHud::new(NavHudConfig {
             position_mode: PositionMode::from_str_lossy(&cfg.nav_hud_position),
             custom_pos: cfg.nav_hud_custom_pos,
-            gamepad_mode: false,
+            gamepad_mode: cfg.gamepad.hud_safe_area,
             lang: Some(get_language()),
             hotkey_label: hotkey_mgr.get_display_name("nav_mark"),
             guide_hotkey_label: hotkey_mgr.get_display_name("nav_guide"),
@@ -447,6 +448,29 @@ async fn main() {
     let mmap_view = Arc::new(mmap_view::MMapViewEngine::new(Arc::new(
         mmap_view::LocatorRegistrar::new(Arc::clone(&locator)),
     )));
+    let state_slot_gp = Arc::clone(&state_slot);
+    let gamepad_mgr = GamepadManager::new(
+        cfg.gamepad.clone(),
+        Arc::new(move |act: &str| {
+            if let Some(st) = state_slot_gp
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                if let Some(srec) = st
+                    .session_recorder
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    && srec.active()
+                {
+                    srec.record_hotkey_event(st.start_instant.elapsed().as_secs_f64(), act);
+                }
+                gh_app::dispatch_hotkey_action(&st, act);
+            }
+        }),
+    );
+
     let state = Arc::new(AppState {
         paths: paths.clone(),
         config_path: config_path.clone(),
@@ -485,6 +509,7 @@ async fn main() {
         audio: Arc::clone(&audio),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::clone(&hotkey_mgr),
+        gamepad_mgr: Arc::clone(&gamepad_mgr),
         suppress_ctx: Arc::clone(&suppress_ctx),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher,
@@ -548,6 +573,9 @@ async fn main() {
         );
     }
     hotkey_mgr.start();
+    let st_gp_fg = Arc::clone(&state);
+    gamepad_mgr.set_foreground_check(Arc::new(move || st_gp_fg.is_foreground_for_gamepad()));
+    gamepad_mgr.start();
     state.refresh_nav_hud_labels();
 
     // Optional MinimapRecorder (--record-minimap)
@@ -1044,6 +1072,7 @@ async fn main() {
     *label_hud_holder.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
     state.hotkey_mgr.stop();
+    state.gamepad_mgr.stop();
     state.audio.close();
     state.capturer.close();
     state.hd_provider.close();

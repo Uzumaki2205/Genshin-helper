@@ -234,6 +234,10 @@ function syncStatusCacheFromEvent(data) {
     if (data.hotkey) next[`hotkey_${act}`] = data.hotkey;
     if (data.display_name) next[`display_name_${act}`] = data.display_name;
     lastStatus = next;
+  } else if (data.type === 'GAMEPAD_UPDATED') {
+    if (data.gamepad && typeof data.gamepad === 'object') {
+      lastStatus = { ...lastStatus, gamepad: data.gamepad };
+    }
   } else if ((data.type === 'SYNC_POSITION_ONLY' || data.type === 'SYNC_AND_MARK') && data.has_world_coords === true) {
     lastSync = {
       map_id: data.map_id ?? 2,

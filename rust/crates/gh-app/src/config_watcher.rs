@@ -248,8 +248,24 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         }));
     }
 
+    let gp_changed = new_cfg.gamepad != old_cfg.gamepad;
+    let gp_safe_changed = new_cfg.gamepad.hud_safe_area != old_cfg.gamepad.hud_safe_area;
+    let next_gp = new_cfg.gamepad.clone();
+
     *state.config.write().expect("config lock poisoned") = new_cfg.clone();
     state.server.update_config(new_cfg);
+
+    if gp_changed {
+        state.gamepad_mgr.update_config(next_gp.clone());
+        if gp_safe_changed {
+            state.nav_hud.set_gamepad_mode(next_gp.hud_safe_area);
+        }
+        state.refresh_nav_hud_labels();
+        broadcasts.push(json!({
+            "type": "GAMEPAD_UPDATED",
+            "gamepad": state.gamepad_status_json(),
+        }));
+    }
 
     for msg in &broadcasts {
         state.server.broadcast(msg.clone(), false, false);

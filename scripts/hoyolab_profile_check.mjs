@@ -31,7 +31,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 try { rmSync(join(profile, 'DevToolsActivePort'), { force: true }); } catch (e) {}
 
 const proc = spawn(chrome, [
-  '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+  '--headless=new', '--mute-audio', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
   '--window-size=1920,1080', '--no-first-run', '--no-default-browser-check', 'about:blank',
 ], { stdio: 'ignore' });
 const finish = (code, line) => {

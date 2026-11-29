@@ -122,7 +122,7 @@ async function main() {
   }
   const profile = mkdtempSync(join(tmpdir(), 'gh_ext_smoke_'));
   const proc = spawn(chrome, [
-    '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+    '--headless=new', '--mute-audio', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     `--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`,
     '--no-first-run', '--no-default-browser-check', '--lang=en-US', 'about:blank',
   ], { stdio: 'ignore' });

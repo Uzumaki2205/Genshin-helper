@@ -252,6 +252,7 @@ pub enum BroadcastEventType {
     LanCompanionUpdated,
     UipiStatusUpdated,
     AppUpdateUpdated,
+    GamepadUpdated,
     // Ephemeral coalesced event (never evicts `_event_log`)
     MinimapPosition,
     // Control frames

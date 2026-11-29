@@ -33,6 +33,7 @@ use gh_app::updater::AppUpdater;
 use gh_core::atomic_io::write_json_atomic;
 use gh_core::config::AppConfig;
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
+use gh_core::gamepad::GamepadConfig;
 use gh_core::i18n::get_language;
 use gh_core::map_bridge::PerMapAffineRegistry;
 use gh_core::nav_controller::NavigationController;
@@ -53,6 +54,7 @@ use gh_net::lan_companion::{LanCompanionConfig, LanCompanionServer};
 use gh_net::pin_guide::{HoYoLABLabelCatalog, PinGuideFetcher, PinIconCache};
 use gh_net::sync_server::{SyncServer, SyncServerConfig};
 use gh_win32::audio::AudioFeedback;
+use gh_win32::gamepad::GamepadManager;
 use gh_win32::hotkey::UnifiedHotkeyManager;
 use gh_win32::hotkey_conflicts::HotkeyConflictAdvisor;
 use gh_win32::win_ocr::WindowsOcrService;
@@ -813,9 +815,10 @@ fn build_offline_replay_state(
         hud_toast: Arc::new(HudToastOverlay::with_screen_offset(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
-        audio: Arc::new(AudioFeedback::new(false, 0)),
+        audio: Arc::new(AudioFeedback::with_sink(false, 0, Arc::new(|_| {}))),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
+        gamepad_mgr: GamepadManager::new(GamepadConfig::default(), Arc::new(|_| {})),
         suppress_ctx: Arc::new(HotkeySuppressContext::new(false)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),

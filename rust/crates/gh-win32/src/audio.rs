@@ -215,7 +215,7 @@ pub fn synthesize_chime_wav(kind: &str, volume: i32) -> Vec<u8> {
 pub type AudioSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 fn winmm_play_wav_sync(wav_bytes: &[u8]) {
-    if wav_bytes.is_empty() {
+    if cfg!(test) || wav_bytes.is_empty() || crate::runtime::is_audio_muted_env() {
         return;
     }
     // SAFETY: `SND_MEMORY` treats `pszsound` as a pointer to an in-memory RIFF/WAVE image.

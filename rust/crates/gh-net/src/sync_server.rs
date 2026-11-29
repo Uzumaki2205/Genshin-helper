@@ -1263,6 +1263,11 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
         .route("/check_hotkey_conflicts", any(handle_check_hotkey_conflicts))
         .route("/remap_external_hotkey", any(handle_remap_external_hotkey))
         .route("/restore_external_hotkey", any(handle_restore_external_hotkey))
+        .route("/set_gamepad", any(handle_set_gamepad))
+        .route("/gamepad/record/start", any(handle_gamepad_record_start))
+        .route("/gamepad/record/status", any(handle_gamepad_record_status))
+        .route("/gamepad/record/cancel", any(handle_gamepad_record_cancel))
+        .route("/check_gamepad_conflicts", any(handle_check_gamepad_conflicts))
         .route("/report_state", any(handle_report_state))
         .route("/browser_state", any(handle_browser_state))
         .route("/trigger_diagnostic", any(handle_trigger_diagnostic))
@@ -2195,6 +2200,206 @@ async fn handle_restore_external_hotkey(
         StatusCode::BAD_REQUEST
     };
     json_response(status, &payload)
+}
+
+async fn handle_set_gamepad(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Response {
+    mark_client_poll(&inner);
+    let req_map = parse_lenient_json_map(&body);
+    let req_val = Value::Object(req_map.clone());
+
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+
+    if let Some(cb) = cb_opt {
+        let res = tokio::task::spawn_blocking(move || cb.on_set_gamepad(&req_val)).await;
+        return match res {
+            Ok(Ok(val)) => {
+                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                json_response(
+                    if ok {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    },
+                    &val,
+                )
+            }
+            Ok(Err(e)) => json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": e.to_string()}),
+            ),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"ok": false, "error": e.to_string()}),
+            ),
+        };
+    }
+
+    let gp_json = {
+        let mut cfg = inner.config.write().expect("config lock poisoned");
+        if let Some(b) = req_map.get("enabled").and_then(Value::as_bool) {
+            cfg.gamepad.enabled = b;
+        }
+        if let Some(b) = req_map
+            .get("hud_safe_area")
+            .or_else(|| req_map.get("gamepad_hud_layout"))
+            .and_then(Value::as_bool)
+        {
+            cfg.gamepad.hud_safe_area = b;
+        }
+        if let Some(gs) = req_map.get("glyph_style").and_then(Value::as_str) {
+            cfg.gamepad.glyph_style = gs.to_owned();
+        }
+        if let Some(tt) = json_f64(req_map.get("trigger_threshold"))
+            && tt.is_finite()
+        {
+            cfg.gamepad.trigger_threshold = tt as f32;
+        }
+        if let Some(sd) = json_f64(req_map.get("stick_deadzone"))
+            && sd.is_finite()
+        {
+            cfg.gamepad.stick_deadzone = sd as f32;
+        }
+        if req_map.get("clear").and_then(Value::as_bool) == Some(true) {
+            cfg.gamepad.bindings.clear();
+        }
+        if req_map
+            .get("preset")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("safe"))
+        {
+            cfg.gamepad.bindings = gh_core::gamepad::safe_default_gamepad_bindings();
+        }
+        if let Some(obj) = req_map.get("bindings").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(combo) = v.as_str() {
+                    cfg.gamepad.set_action_binding(k, combo);
+                }
+            }
+        }
+        if let (Some(act), Some(combo)) = (
+            req_map.get("action").and_then(Value::as_str),
+            req_map
+                .get("combo")
+                .or_else(|| req_map.get("binding"))
+                .and_then(Value::as_str),
+        ) {
+            cfg.gamepad.set_action_binding(act, combo);
+        }
+        cfg.gamepad.normalize();
+        save_standalone_config(&inner, &cfg);
+        json!({
+            "enabled": cfg.gamepad.enabled,
+            "hud_safe_area": cfg.gamepad.hud_safe_area,
+            "glyph_style": cfg.gamepad.glyph_style,
+            "detected_glyph_style": cfg.gamepad.glyph_style,
+            "trigger_threshold": cfg.gamepad.trigger_threshold,
+            "stick_deadzone": cfg.gamepad.stick_deadzone,
+            "bindings": cfg.gamepad.resolved_bindings_map(),
+            "connected_controllers": [],
+        })
+    };
+
+    broadcast_inner(
+        &inner,
+        json!({"type": "GAMEPAD_UPDATED", "gamepad": gp_json}),
+        false,
+        false,
+    );
+    json_response(StatusCode::OK, &json!({"ok": true, "gamepad": gp_json}))
+}
+
+async fn handle_gamepad_record_mode(
+    inner: Arc<SyncInner>,
+    mode: &'static str,
+    body: Bytes,
+) -> Response {
+    mark_client_poll(&inner);
+    let req_val = Value::Object(parse_lenient_json_map(&body));
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+
+    if let Some(cb) = cb_opt {
+        let res = tokio::task::spawn_blocking(move || cb.on_gamepad_record(mode, &req_val)).await;
+        return match res {
+            Ok(Ok(val)) => {
+                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                json_response(
+                    if ok {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    },
+                    &val,
+                )
+            }
+            Ok(Err(e)) => json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": e.to_string()}),
+            ),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"ok": false, "error": e.to_string()}),
+            ),
+        };
+    }
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": mode != "start",
+            "record": {"state": "idle"},
+        }),
+    )
+}
+
+async fn handle_gamepad_record_start(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Response {
+    handle_gamepad_record_mode(inner, "start", body).await
+}
+
+async fn handle_gamepad_record_status(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Response {
+    handle_gamepad_record_mode(inner, "status", body).await
+}
+
+async fn handle_gamepad_record_cancel(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Response {
+    handle_gamepad_record_mode(inner, "cancel", body).await
+}
+
+async fn handle_check_gamepad_conflicts(
+    State(inner): State<Arc<SyncInner>>,
+    body: Bytes,
+) -> Response {
+    mark_client_poll(&inner);
+    let req_val = Value::Object(parse_lenient_json_map(&body));
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+
+    if let Some(cb) = cb_opt {
+        let res =
+            tokio::task::spawn_blocking(move || cb.on_check_gamepad_conflicts(&req_val)).await;
+        return match res {
+            Ok(Ok(val)) => json_response(StatusCode::OK, &val),
+            Ok(Err(e)) => json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": e.to_string()}),
+            ),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"ok": false, "error": e.to_string()}),
+            ),
+        };
+    }
+
+    json_response(StatusCode::OK, &json!({"ok": true, "actions": {}}))
 }
 
 async fn handle_report_state(
@@ -7176,5 +7381,49 @@ mod tests {
             t0.elapsed()
         );
         drop(tcp);
+    }
+
+    #[tokio::test]
+    async fn gamepad_routes_roundtrip_and_broadcast_updates() {
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start SyncServer");
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::new();
+
+        // 1. /set_gamepad with safe preset updates config and broadcasts GAMEPAD_UPDATED.
+        let r1 = client
+            .post(format!("{base}/set_gamepad"))
+            .json(&json!({"enabled": true, "hud_safe_area": true, "preset": "safe"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let val1: Value = r1.json().await.unwrap();
+        assert_eq!(val1["ok"], true);
+        assert_eq!(val1["gamepad"]["enabled"], true);
+        assert_eq!(val1["gamepad"]["hud_safe_area"], true);
+        assert_eq!(val1["gamepad"]["bindings"]["nav_mark"], "r3+x");
+
+        // 2. Record status + check conflicts fallback return 200 OK cleanly.
+        let r2 = client
+            .get(format!("{base}/gamepad/record/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        let r3 = client
+            .post(format!("{base}/check_gamepad_conflicts"))
+            .json(&json!({"bindings": {"nav_mark": "dpad_up"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+
+        srv.stop().await;
     }
 }

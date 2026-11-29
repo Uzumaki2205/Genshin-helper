@@ -236,6 +236,36 @@ document.addEventListener('DOMContentLoaded', () => {
   const presetButtons = Array.from(document.querySelectorAll('.preset-btn[data-target]'));
   const hotkeyBackupsBar = document.getElementById('hotkey-backups-bar');
   const btnSaveHotkeys = document.getElementById('btn-save-hotkeys');
+
+  // Tab 3: Mode Sub-Switch & Controller (Gamepad) View
+  const settingsIcoKb = document.getElementById('settings-ico-kb');
+  const settingsIcoGp = document.getElementById('settings-ico-gp');
+  const settingsModeTitle = document.getElementById('settings-mode-title');
+  const btnHkModeKb = document.getElementById('hk-mode-kb');
+  const btnHkModeGp = document.getElementById('hk-mode-gp');
+  const hkKbView = document.getElementById('hk-kb-view');
+  const hkGpView = document.getElementById('hk-gp-view');
+  const gpEnabledToggle = document.getElementById('gp-enabled-toggle');
+  const gpConnPill = document.getElementById('gp-conn-pill');
+  const gpConnText = document.getElementById('gp-conn-text');
+  const gpSafeAreaToggle = document.getElementById('gp-safe-area-toggle');
+  const gpGlyphSelect = document.getElementById('gp-glyph-select');
+  const btnGpSafePreset = document.getElementById('btn-gp-safe-preset');
+  const btnGpClearAll = document.getElementById('btn-gp-clear-all');
+  const gpRecGrid = document.getElementById('gp-rec-grid');
+  const gpOnboardingTip = document.getElementById('gp-onboarding-tip');
+  const gpConflictBanner = document.getElementById('gp-conflict-banner');
+  const gpBoxes = {};
+  for (const act of HOTKEY_ACTIONS) {
+    const box = document.getElementById(`gp-box-${act}`);
+    if (!box) continue;
+    gpBoxes[act] = {
+      box,
+      display: document.getElementById(`gp-display-${act}`),
+      badge: document.getElementById(`gp-badge-${act}`),
+      unbindBtn: document.querySelector(`.gp-unbind-btn[data-gp-unbind="${act}"]`)
+    };
+  }
   const diagDrawer = document.getElementById('diag-drawer');
   const btnDiagToggle = document.getElementById('btn-diag-toggle');
   const btnDiagClose = document.getElementById('btn-diag-close');
@@ -294,6 +324,11 @@ document.addEventListener('DOMContentLoaded', () => {
   let hotkeysDirty = false;
   let activeRecordTarget = null;
   let activeExtRecord = null;
+  let settingsInputMode = 'kb';
+  let activeGpRecord = null;
+  let gpRecordPollTimer = null;
+  let gpConflictSeq = 0;
+  let initialGpConflictChecked = false;
   let conflictCheckSeq = 0;
   let initialConflictChecked = false;
   let feedbackTimer = null;
@@ -382,6 +417,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (lastDiagBundle && diagZipMeta) {
       renderDiagResultMeta(lastDiagBundle);
+    }
+    if (settingsModeTitle) {
+      settingsModeTitle.textContent = settingsInputMode === 'gp'
+        ? t('popup.gamepad.section')
+        : t('popup.hotkeys.section');
+    }
+    for (const [act, slot] of Object.entries(gpBoxes)) {
+      if (activeGpRecord === act) {
+        if (slot.display) slot.display.textContent = t('popup.gamepad.press_btn');
+        if (slot.badge) slot.badge.textContent = t('popup.hotkeys.badge_listening');
+      } else if (slot.badge) {
+        slot.badge.textContent = t('popup.gamepad.badge_set');
+      }
     }
     applyState({
       connected: currentConnected,
@@ -530,6 +578,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (activeRecordTarget || activeExtRecord) {
       stopRecording(null, null, false);
     }
+    if (tabName !== 'settings' && activeGpRecord) {
+      stopGamepadRecording(true);
+    }
     for (const btn of tabButtons) {
       const active = btn.getAttribute('data-tab') === tabName;
       btn.classList.toggle('is-active', active);
@@ -545,7 +596,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (lanRunning && (!lanInfo || !lanInfo.qr_svg)) fetchLanStatus();
     }
     if (tabName === 'settings') {
-      checkHotkeyConflicts();
+      if (settingsInputMode === 'gp') {
+        checkGamepadConflicts();
+      } else {
+        checkHotkeyConflicts();
+      }
     }
   }
 
@@ -837,6 +892,7 @@ document.addEventListener('DOMContentLoaded', () => {
         toggleRadarEnabled.checked = currentLastStatus.radar_enabled;
       }
       renderHotkeysFromStatus(currentLastStatus);
+      renderGamepadFromStatus(currentLastStatus.gamepad);
 
       if (!lanBusy) {
         const nextLanOn = Boolean(
@@ -1461,6 +1517,442 @@ document.addEventListener('DOMContentLoaded', () => {
       hotkeysDirty = true;
       checkHotkeyConflicts();
     });
+  }
+
+  // Controller / Gamepad Mode & Capture Handlers
+  function getGamepadActionLabel(act) {
+    const k = `popup.hotkeys.${act}_title`;
+    const txt = t(k);
+    return (txt && txt !== k) ? txt : act;
+  }
+
+  function formatGlyphBadgeLabel(styleRaw) {
+    const s = String(styleRaw || 'xbox').toLowerCase();
+    if (s === 'playstation') return 'PS';
+    if (s === 'nintendo') return 'NS';
+    return 'Xbox';
+  }
+
+  function createPsGlyphSvg(sym) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('class', 'gp-ps-glyph');
+    svg.setAttribute('viewBox', '0 0 12 12');
+    svg.setAttribute('width', '10');
+    svg.setAttribute('height', '10');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.8');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    if (sym === '✕') {
+      const l1 = document.createElementNS(NS, 'line');
+      l1.setAttribute('x1', '2.2'); l1.setAttribute('y1', '2.2');
+      l1.setAttribute('x2', '9.8'); l1.setAttribute('y2', '9.8');
+      const l2 = document.createElementNS(NS, 'line');
+      l2.setAttribute('x1', '9.8'); l2.setAttribute('y1', '2.2');
+      l2.setAttribute('x2', '2.2'); l2.setAttribute('y2', '9.8');
+      svg.appendChild(l1);
+      svg.appendChild(l2);
+    } else if (sym === '○') {
+      const c = document.createElementNS(NS, 'circle');
+      c.setAttribute('cx', '6'); c.setAttribute('cy', '6'); c.setAttribute('r', '4.1');
+      svg.appendChild(c);
+    } else if (sym === '□') {
+      const r = document.createElementNS(NS, 'rect');
+      r.setAttribute('x', '2.1'); r.setAttribute('y', '2.1');
+      r.setAttribute('width', '7.8'); r.setAttribute('height', '7.8');
+      r.setAttribute('rx', '1');
+      svg.appendChild(r);
+    } else if (sym === '△') {
+      const p = document.createElementNS(NS, 'polygon');
+      p.setAttribute('points', '6,1.9 10.3,9.7 1.7,9.7');
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  function renderGamepadComboDisplay(el, text) {
+    if (!el) return;
+    const raw = String(text || '');
+    if (!/[✕○□△]/.test(raw)) {
+      el.textContent = raw;
+      return;
+    }
+    el.textContent = '';
+    const chunks = raw.split(/([✕○□△])/);
+    for (const part of chunks) {
+      if (!part) continue;
+      if (part === '✕' || part === '○' || part === '□' || part === '△') {
+        el.appendChild(createPsGlyphSvg(part));
+      } else {
+        el.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+
+  function syncGamepadOnboardingVisibility(hasAnyBound) {
+    if (!gpOnboardingTip) return;
+    const conflictShown = Boolean(gpConflictBanner && !gpConflictBanner.hidden);
+    gpOnboardingTip.hidden = Boolean(hasAnyBound || conflictShown);
+  }
+
+  function renderGamepadFromStatus(gp) {
+    if (!gp || typeof gp !== 'object') {
+      syncGamepadOnboardingVisibility(false);
+      return;
+    }
+    const isEnabled = Boolean(gp.enabled);
+    if (gpEnabledToggle) {
+      gpEnabledToggle.checked = isEnabled;
+    }
+    if (gpRecGrid) {
+      gpRecGrid.classList.toggle('is-paused', !isEnabled);
+    }
+    if (gpSafeAreaToggle && typeof gp.hud_safe_area === 'boolean') {
+      gpSafeAreaToggle.checked = gp.hud_safe_area;
+    }
+    if (gpGlyphSelect && typeof gp.glyph_style === 'string' && document.activeElement !== gpGlyphSelect) {
+      if (Array.from(gpGlyphSelect.options).some((o) => o.value === gp.glyph_style)) {
+        gpGlyphSelect.value = gp.glyph_style;
+      }
+    }
+    if (gpConnPill && gpConnText) {
+      const ctrls = Array.isArray(gp.connected_controllers) ? gp.connected_controllers : [];
+      if (ctrls.length > 0 && currentConnected) {
+        gpConnPill.classList.add('is-connected');
+        gpConnText.textContent = t('popup.gamepad.connected_count', {
+          count: ctrls.length,
+          style: formatGlyphBadgeLabel(gp.detected_glyph_style || ctrls[0].glyph_family)
+        });
+      } else {
+        gpConnPill.classList.remove('is-connected');
+        gpConnText.textContent = t('popup.gamepad.disconnected_badge');
+      }
+    }
+    const dispMap = (gp.display_bindings && typeof gp.display_bindings === 'object') ? gp.display_bindings : {};
+    const rawMap = (gp.bindings && typeof gp.bindings === 'object') ? gp.bindings : {};
+    let boundCount = 0;
+    for (const [act, slot] of Object.entries(gpBoxes)) {
+      const rawCombo = String(rawMap[act] || '').trim();
+      const disp = String(dispMap[act] || rawCombo || '').trim();
+      if (disp) boundCount += 1;
+      if (activeGpRecord === act) continue;
+      if (slot.display) renderGamepadComboDisplay(slot.display, disp || '—');
+      if (slot.badge) slot.badge.textContent = t('popup.gamepad.badge_set');
+      slot.box.classList.toggle('is-bound', Boolean(disp));
+      slot.box.classList.remove('is-dirty', 'is-recording');
+      if (slot.unbindBtn) {
+        slot.unbindBtn.hidden = !disp;
+      }
+    }
+    if (btnGpSafePreset) {
+      btnGpSafePreset.classList.toggle('pill-btn--primary', boundCount === 0);
+      btnGpSafePreset.classList.toggle('pill-btn--secondary', boundCount > 0);
+    }
+    syncGamepadOnboardingVisibility(boundCount > 0);
+    if (!initialGpConflictChecked && currentConnected && settingsInputMode === 'gp') {
+      initialGpConflictChecked = true;
+      checkGamepadConflicts();
+    }
+  }
+
+  function renderGamepadConflicts(data) {
+    if (!gpConflictBanner) return;
+    gpConflictBanner.textContent = '';
+    const actions = (data && data.actions && typeof data.actions === 'object') ? data.actions : {};
+    const issues = [];
+    for (const act of HOTKEY_ACTIONS) {
+      const slot = gpBoxes[act];
+      const entry = actions[act];
+      if (!entry || entry.ok !== false) {
+        if (slot) {
+          slot.box.classList.remove('is-conflict-warn', 'is-conflict-err');
+          slot.box.removeAttribute('title');
+        }
+        continue;
+      }
+      const list = Array.isArray(entry.conflicts) ? entry.conflicts : [];
+      const primary = list.find((c) => c && c.severity === 'error') || list[0];
+      if (slot && primary) {
+        slot.box.classList.toggle('is-conflict-err', primary.severity === 'error');
+        slot.box.classList.toggle('is-conflict-warn', primary.severity !== 'error');
+        if (primary.detail) slot.box.title = primary.detail;
+      }
+      if (primary) {
+        issues.push({
+          action: act,
+          conflict: primary,
+          suggestions: Array.isArray(entry.suggestions) ? entry.suggestions : []
+        });
+      }
+    }
+    if (issues.length === 0) {
+      gpConflictBanner.hidden = true;
+      gpConflictBanner.classList.remove('is-error');
+      const hasAny = Object.values(gpBoxes).some((s) => s.box.classList.contains('is-bound'));
+      syncGamepadOnboardingVisibility(hasAny);
+      return;
+    }
+    const firstIssue = issues[0];
+    gpConflictBanner.hidden = false;
+    gpConflictBanner.classList.toggle('is-error', issues.some((i) => i.conflict.severity === 'error'));
+    syncGamepadOnboardingVisibility(true);
+
+    const actionLabel = getGamepadActionLabel(firstIssue.action);
+    const extraSuffix = issues.length > 1
+      ? ` ${t('popup.gamepad.more_conflicts', { count: issues.length - 1 })}`
+      : '';
+    const msgSpan = document.createElement('span');
+    msgSpan.textContent = `[${actionLabel}] ${firstIssue.conflict.detail || ''}${extraSuffix}`;
+    gpConflictBanner.appendChild(msgSpan);
+
+    const sugs = firstIssue.suggestions.slice(0, 2);
+    if (sugs.length > 0) {
+      const sugWrap = document.createElement('div');
+      sugWrap.className = 'gp-conflict-sug';
+      for (const sug of sugs) {
+        if (!sug || !sug.combo) continue;
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'conflict-suggest-pill';
+        renderGamepadComboDisplay(pill, sug.display || sug.combo);
+        pill.addEventListener('click', () => {
+          applyGamepadPatch(
+            { action: firstIssue.action, combo: sug.combo },
+            t('popup.gamepad.saved_slot', {
+              action: actionLabel,
+              display: sug.display || sug.combo
+            })
+          );
+        });
+        sugWrap.appendChild(pill);
+      }
+      gpConflictBanner.appendChild(sugWrap);
+    }
+  }
+
+  async function checkGamepadConflicts() {
+    if (!currentConnected) {
+      renderGamepadConflicts(null);
+      return;
+    }
+    const seq = ++gpConflictSeq;
+    const res = await apiRequest('/check_gamepad_conflicts', 'POST', { lang: getActiveLang() });
+    if (seq !== gpConflictSeq) return;
+    if (res && res.ok && res.data && res.data.actions) {
+      renderGamepadConflicts(res.data);
+    }
+  }
+
+  async function applyGamepadPatch(patch, okToastText) {
+    if (!currentConnected) {
+      showFeedback(t('popup.gamepad.offline_error'), 'error', 2800);
+      return null;
+    }
+    const res = await apiRequest('/set_gamepad', 'POST', patch);
+    if (res && res.ok && res.data && res.data.gamepad) {
+      if (currentLastStatus && typeof currentLastStatus === 'object') {
+        currentLastStatus.gamepad = res.data.gamepad;
+      } else {
+        currentLastStatus = { gamepad: res.data.gamepad };
+      }
+      renderGamepadFromStatus(res.data.gamepad);
+      checkGamepadConflicts();
+      if (okToastText) {
+        showFeedback(okToastText, 'success', 2600);
+      }
+      return res.data.gamepad;
+    }
+    showFeedback(t('popup.gamepad.offline_error'), 'error', 2800);
+    return null;
+  }
+
+  function stopGamepadRecording(sendCancel = false) {
+    if (gpRecordPollTimer) {
+      clearInterval(gpRecordPollTimer);
+      gpRecordPollTimer = null;
+    }
+    const prevAct = activeGpRecord;
+    activeGpRecord = null;
+    if (prevAct && gpBoxes[prevAct]) {
+      gpBoxes[prevAct].box.classList.remove('is-recording');
+    }
+    if (sendCancel && currentConnected) {
+      apiRequest('/gamepad/record/cancel', 'POST', {}).catch(() => {});
+    }
+    renderGamepadFromStatus(currentLastStatus && currentLastStatus.gamepad);
+  }
+
+  async function startGamepadRecording(act) {
+    if (activeRecordTarget || activeExtRecord) {
+      stopRecording(null, null, false);
+    }
+    if (!currentConnected) {
+      showFeedback(t('popup.gamepad.offline_error'), 'error', 2800);
+      return;
+    }
+    if (activeGpRecord) {
+      stopGamepadRecording(true);
+    }
+    const startRes = await apiRequest('/gamepad/record/start', 'POST', { action: act });
+    if (!startRes || !startRes.ok || !startRes.data || startRes.data.ok === false) {
+      showFeedback(t('popup.gamepad.offline_error'), 'error', 2800);
+      return;
+    }
+
+    activeGpRecord = act;
+    const slot = gpBoxes[act];
+    if (slot) {
+      slot.box.classList.add('is-recording');
+      if (slot.display) slot.display.textContent = t('popup.gamepad.press_btn');
+      if (slot.badge) slot.badge.textContent = t('popup.hotkeys.badge_listening');
+      if (slot.unbindBtn) slot.unbindBtn.hidden = true;
+    }
+
+    gpRecordPollTimer = setInterval(async () => {
+      if (activeGpRecord !== act) {
+        stopGamepadRecording(false);
+        return;
+      }
+      const stRes = await apiRequest('/gamepad/record/status', 'GET');
+      if (!stRes || !stRes.ok || !stRes.data || !stRes.data.record) return;
+      const rec = stRes.data.record;
+      if (rec.state === 'listening') {
+        if (slot && slot.display) {
+          if (rec.live_display) {
+            renderGamepadComboDisplay(slot.display, `${rec.live_display} ...`);
+          } else {
+            slot.display.textContent = t('popup.gamepad.press_btn');
+          }
+        }
+        return;
+      }
+      if (rec.state === 'captured' && rec.combo) {
+        const capturedCombo = rec.combo;
+        const capturedDisplay = rec.display || rec.combo;
+        const wasEnabled = Boolean(currentLastStatus && currentLastStatus.gamepad && currentLastStatus.gamepad.enabled);
+        stopGamepadRecording(false);
+        const patch = wasEnabled ? { action: act, combo: capturedCombo } : { enabled: true, action: act, combo: capturedCombo };
+        await applyGamepadPatch(
+          patch,
+          t('popup.gamepad.saved_slot', {
+            action: getGamepadActionLabel(act),
+            display: capturedDisplay
+          })
+        );
+        return;
+      }
+      stopGamepadRecording(false);
+    }, 120);
+  }
+
+  function setSettingsInputMode(mode) {
+    const nextMode = mode === 'gp' ? 'gp' : 'kb';
+    if (settingsInputMode === nextMode) return;
+    settingsInputMode = nextMode;
+    if (activeRecordTarget || activeExtRecord) {
+      stopRecording(null, null, false);
+    }
+    if (activeGpRecord) {
+      stopGamepadRecording(true);
+    }
+    if (btnHkModeKb) {
+      btnHkModeKb.classList.toggle('is-active', nextMode === 'kb');
+      btnHkModeKb.setAttribute('aria-selected', nextMode === 'kb' ? 'true' : 'false');
+    }
+    if (btnHkModeGp) {
+      btnHkModeGp.classList.toggle('is-active', nextMode === 'gp');
+      btnHkModeGp.setAttribute('aria-selected', nextMode === 'gp' ? 'true' : 'false');
+    }
+    if (settingsIcoKb) settingsIcoKb.hidden = nextMode !== 'kb';
+    if (settingsIcoGp) settingsIcoGp.hidden = nextMode !== 'gp';
+    if (hkKbView) hkKbView.hidden = nextMode !== 'kb';
+    if (hkGpView) hkGpView.hidden = nextMode !== 'gp';
+    if (settingsModeTitle) {
+      settingsModeTitle.textContent = nextMode === 'gp'
+        ? t('popup.gamepad.section')
+        : t('popup.hotkeys.section');
+    }
+    if (nextMode === 'gp') {
+      renderGamepadFromStatus(currentLastStatus && currentLastStatus.gamepad);
+      if (currentConnected) checkGamepadConflicts();
+    } else if (nextMode === 'kb') {
+      checkHotkeyConflicts();
+    }
+  }
+
+  if (btnHkModeKb) {
+    btnHkModeKb.addEventListener('click', () => setSettingsInputMode('kb'));
+  }
+  if (btnHkModeGp) {
+    btnHkModeGp.addEventListener('click', () => setSettingsInputMode('gp'));
+  }
+  if (gpEnabledToggle) {
+    gpEnabledToggle.addEventListener('change', () => {
+      applyGamepadPatch({ enabled: Boolean(gpEnabledToggle.checked) });
+    });
+  }
+  if (gpSafeAreaToggle) {
+    gpSafeAreaToggle.addEventListener('change', () => {
+      applyGamepadPatch({ hud_safe_area: Boolean(gpSafeAreaToggle.checked) });
+    });
+  }
+  if (gpGlyphSelect) {
+    gpGlyphSelect.addEventListener('change', () => {
+      applyGamepadPatch({ glyph_style: gpGlyphSelect.value });
+    });
+  }
+  if (btnGpSafePreset) {
+    btnGpSafePreset.addEventListener('click', () => {
+      applyGamepadPatch({ enabled: true, preset: 'safe' }, t('popup.gamepad.preset_applied'));
+    });
+  }
+  if (btnGpClearAll) {
+    btnGpClearAll.addEventListener('click', () => {
+      applyGamepadPatch({ clear: true }, t('popup.gamepad.cleared_all'));
+    });
+  }
+  for (const [act, slot] of Object.entries(gpBoxes)) {
+    slot.box.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (activeGpRecord === act) {
+        stopGamepadRecording(true);
+      } else {
+        startGamepadRecording(act);
+      }
+    });
+    slot.box.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeGpRecord === act) {
+          stopGamepadRecording(true);
+        } else {
+          startGamepadRecording(act);
+        }
+      }
+    });
+    slot.box.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (activeGpRecord) return;
+      applyGamepadPatch(
+        { action: act, combo: '' },
+        t('popup.gamepad.unbound_slot', { action: getGamepadActionLabel(act) })
+      );
+    });
+    if (slot.unbindBtn) {
+      slot.unbindBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (activeGpRecord) return;
+        applyGamepadPatch(
+          { action: act, combo: '' },
+          t('popup.gamepad.unbound_slot', { action: getGamepadActionLabel(act) })
+        );
+      });
+    }
   }
 
   // Event Listeners
@@ -2842,6 +3334,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && activeGpRecord) {
+      e.preventDefault();
+      stopGamepadRecording(true);
+      return;
+    }
     if (e.key !== 'Escape' || activeRecordTarget || activeExtRecord) return;
     if (updateDrawer && !updateDrawer.hidden) {
       e.preventDefault();

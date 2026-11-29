@@ -126,7 +126,7 @@ async function main() {
   }
   try { rmSync(join(PROFILE, 'DevToolsActivePort'), { force: true }); } catch (e) {}
   const proc = spawn(chrome, [
-    '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${PROFILE}`,
+    '--headless=new', '--mute-audio', '--remote-debugging-port=0', `--user-data-dir=${PROFILE}`,
     `--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`,
     // Desktop-sized viewport: at the small default headless size HoYoLAB lays the pin popup out with
     // 0x0 buttons, which the extension (correctly) refuses to click.

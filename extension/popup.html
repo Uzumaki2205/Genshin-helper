@@ -553,14 +553,25 @@
       <section id="tab-panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-settings" hidden>
         <div class="hk-head-row">
           <div class="tool-head">
-            <svg class="ui-ico ui-ico--brass" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <svg id="settings-ico-kb" class="ui-ico ui-ico--brass" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path fill-rule="evenodd" d="M4.5 5.2H19.5L21.5 7.2V16.8L19.5 18.8H4.5L2.5 16.8V7.2ZM6.2 8.7V10.7H8.6V8.7ZM10.8 8.7V10.7H13.2V8.7ZM15.4 8.7V10.7H17.8V8.7ZM7.4 13.3V15.3H16.6V13.3Z"/>
             </svg>
-            <h2 class="tool-title" data-i18n="popup.hotkeys.section">PHÍM TẮT &amp; CHUỘT</h2>
+            <svg id="settings-ico-gp" class="ui-ico ui-ico--brass" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden>
+              <path fill-rule="evenodd" d="M6.8 6.4H17.2C19.6 6.4 21.5 8.5 21.8 11.2L22.3 15.8C22.5 17.6 21.1 19.0 19.5 19.0C18.4 19.0 17.4 18.3 16.9 17.2L15.8 14.8H8.2L7.1 17.2C6.6 18.3 5.6 19.0 4.5 19.0C2.9 19.0 1.5 17.6 1.7 15.8L2.2 11.2C2.5 8.5 4.4 6.4 6.8 6.4ZM6.6 9.3V10.9H5.0V12.3H6.6V13.9H8.0V12.3H9.6V10.9H8.0V9.3ZM16.5 9.8A1.1 1.1 0 1 0 16.5 12.0A1.1 1.1 0 1 0 16.5 9.8ZM14.2 11.9A1.1 1.1 0 1 0 14.2 14.1A1.1 1.1 0 1 0 14.2 11.9ZM18.8 11.9A1.1 1.1 0 1 0 18.8 14.1A1.1 1.1 0 1 0 18.8 11.9Z"/>
+            </svg>
+            <h2 id="settings-mode-title" class="tool-title" data-i18n="popup.hotkeys.section">PHÍM TẮT &amp; CHUỘT</h2>
           </div>
-          <span class="mini-note" data-i18n="popup.hotkeys.mini_note">Click ô để gõ phím hoặc chọn nhanh</span>
+          <div class="hk-mode-switch" role="tablist" aria-label="Input mode">
+            <button id="hk-mode-kb" type="button" class="hk-mode-btn is-active" role="tab" aria-selected="true" data-hk-mode="kb">
+              <span class="btn-label" data-i18n="popup.gamepad.mode_kb">Bàn phím / Chuột</span>
+            </button>
+            <button id="hk-mode-gp" type="button" class="hk-mode-btn" role="tab" aria-selected="false" data-hk-mode="gp">
+              <span class="btn-label" data-i18n="popup.gamepad.mode_gp">Tay cầm</span>
+            </button>
+          </div>
         </div>
 
+        <div id="hk-kb-view" class="hk-mode-pane">
         <!-- Sheet 1: Primary Global Hotkeys & Mouse Quick-Picks -->
         <section class="t3-sheet hk-primary-sheet">
           <!-- Sync & Ghim -->
@@ -718,6 +729,219 @@
           </span>
           <span class="btn-label" data-i18n="popup.hotkeys.save_btn">Lưu phím tắt</span>
         </button>
+        </div>
+
+        <div id="hk-gp-view" class="hk-mode-pane" hidden>
+          <section class="t3-sheet gp-top-sheet">
+            <div class="gp-top-row">
+              <label class="gp-toggle-lbl" for="gp-enabled-toggle">
+                <span class="switch switch--sm">
+                  <input id="gp-enabled-toggle" type="checkbox">
+                  <span class="switch-track">
+                    <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                    <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                    <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                  </span>
+                </span>
+                <span class="gp-toggle-txt" data-i18n="popup.gamepad.enable_label">Bật tay cầm</span>
+              </label>
+
+              <span id="gp-conn-pill" class="gp-conn-pill">
+                <span class="gp-conn-dot" aria-hidden="true"></span>
+                <span id="gp-conn-text" data-i18n="popup.gamepad.disconnected_badge">Chưa nối</span>
+              </span>
+
+              <label class="gp-toggle-lbl" for="gp-safe-area-toggle" data-i18n-title="popup.gamepad.safe_area_tooltip" title="Điều chỉnh vùng nhận diện Minimap &amp; Mini-HUD theo lề tay cầm trong Genshin">
+                <span class="switch switch--sm">
+                  <input id="gp-safe-area-toggle" type="checkbox">
+                  <span class="switch-track">
+                    <svg class="sw-star" viewBox="0 0 12 12" width="7" height="7" fill="currentColor" aria-hidden="true"><path d="M6 1L7.3 4.7L11 6L7.3 7.3L6 11L4.7 7.3L1 6L4.7 4.7Z"/></svg>
+                    <svg class="sw-diam" viewBox="0 0 12 12" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><polygon points="6,2 10,6 6,10 2,6"/></svg>
+                    <span class="switch-knob" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="knob-outer" cx="8" cy="8" r="7.2" stroke-width="1.2"/><circle class="knob-ring" cx="8" cy="8" r="3.6" fill="none" stroke-width="1.6"/></svg></span>
+                  </span>
+                </span>
+                <span class="gp-toggle-txt" data-i18n="popup.gamepad.safe_area_label">HUD Safe-Area</span>
+              </label>
+            </div>
+
+            <div class="t3-hud-tray gp-ctrl-row">
+              <div class="gp-glyph-wrap">
+                <label class="t3-hud-lbl" for="gp-glyph-select" data-i18n="popup.gamepad.glyph_label">Biểu tượng</label>
+                <select id="gp-glyph-select" class="select-input gp-glyph-select" data-i18n-aria-label="popup.gamepad.glyph_label" aria-label="Biểu tượng">
+                  <option value="auto" data-i18n="popup.gamepad.glyph_auto">Tự động (Auto)</option>
+                  <option value="xbox">Xbox (A/B/X/Y)</option>
+                  <option value="playstation">PlayStation</option>
+                  <option value="nintendo">Nintendo Switch</option>
+                </select>
+              </div>
+              <div class="gp-preset-actions">
+                <button id="btn-gp-safe-preset" type="button" class="pill-btn pill-btn--primary pill-btn--sm" data-i18n-title="popup.gamepad.safe_preset_tooltip" title="Nạp bộ tổ hợp R3+ / L3+ an toàn, ít đụng phím Genshin">
+                  <span class="pill-disc" aria-hidden="true">
+                    <svg class="ui-ico" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.5L14.6 8.3L20.8 9.1L16.2 13.4L17.4 19.5L12 16.5L6.6 19.5L7.8 13.4L3.2 9.1L9.4 8.3Z"/></svg>
+                  </span>
+                  <span class="btn-label" data-i18n="popup.gamepad.safe_preset_btn">Bộ an toàn</span>
+                </button>
+                <button id="btn-gp-clear-all" type="button" class="pill-btn pill-btn--secondary pill-btn--sm" data-i18n-title="popup.gamepad.clear_all_tooltip" title="Xóa toàn bộ phím tay cầm">
+                  <span class="pill-disc" aria-hidden="true">
+                    <svg class="ui-ico" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6.4 5L12 10.6L17.6 5L19 6.4L13.4 12L19 17.6L17.6 19L12 13.4L6.4 19L5 17.6L10.6 12L5 6.4Z"/></svg>
+                  </span>
+                  <span class="btn-label" data-i18n="popup.gamepad.clear_all_btn">Xóa hết</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <div class="recorder-subhead" data-i18n="popup.gamepad.actions_subhead">BẤM Ô ĐỂ NHẤN TRỰC TIẾP TAY CẦM (CHUỘT PHẢI ĐỂ GỠ)</div>
+          <section id="gp-rec-grid" class="t3-sheet nav-rec-grid gp-rec-grid">
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_mark">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_mark_title">Ghim mục tiêu</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_mark" class="recorder-box gp-box is-emerald" tabindex="0" role="button" data-gp-action="nav_mark">
+                    <span id="gp-display-nav_mark" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_mark" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_mark" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_undo">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_undo_title">Hoàn tác ghim</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_undo" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="nav_undo">
+                    <span id="gp-display-nav_undo" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_undo" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_undo" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_next">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_next_title">Mục tiêu kế</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_next" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_next">
+                    <span id="gp-display-nav_next" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_next" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_next" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_guide">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_guide_title">Thẻ hướng dẫn</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_guide" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_guide">
+                    <span id="gp-display-nav_guide" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_guide" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_guide" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_guide_next">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_guide_next_title">Gợi ý hướng dẫn khác</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_guide_next" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_guide_next">
+                    <span id="gp-display-nav_guide_next" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_guide_next" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_guide_next" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_unlock">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_unlock_title">Hủy khóa ghim</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_unlock" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="nav_unlock">
+                    <span id="gp-display-nav_unlock" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_unlock" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_unlock" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_toggle">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_toggle_title">Ẩn/Hiện HUD</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_toggle" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="nav_toggle">
+                    <span id="gp-display-nav_toggle" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_toggle" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_toggle" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="radar_toggle">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.radar_toggle_title">Bật/Tắt Radar Map</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-radar_toggle" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="radar_toggle">
+                    <span id="gp-display-radar_toggle" class="recorder-value">—</span>
+                    <span id="gp-badge-radar_toggle" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="radar_toggle" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="sync">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.sync_title">Sync &amp; Ghim</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-sync" class="recorder-box gp-box is-sky" tabindex="0" role="button" data-gp-action="sync">
+                    <span id="gp-display-sync" class="recorder-value">—</span>
+                    <span id="gp-badge-sync" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="sync" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="switch">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.switch_title">Chuyển nhanh Game ↔ Map</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-switch" class="recorder-box gp-box is-emerald" tabindex="0" role="button" data-gp-action="switch">
+                    <span id="gp-display-switch" class="recorder-value">—</span>
+                    <span id="gp-badge-switch" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="switch" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="nav_layout">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.nav_layout_title">Kéo vị trí HUD</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-nav_layout" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="nav_layout">
+                    <span id="gp-display-nav_layout" class="recorder-value">—</span>
+                    <span id="gp-badge-nav_layout" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="nav_layout" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+            <div class="recorder-group recorder-group--compact" data-gp-group="debug">
+              <div class="hk-nav-line">
+                <span class="recorder-title" data-i18n="popup.hotkeys.debug_title">Chụp Chẩn Đoán</span>
+                <div class="gp-slot-controls">
+                  <div id="gp-box-debug" class="recorder-box gp-box is-brass" tabindex="0" role="button" data-gp-action="debug">
+                    <span id="gp-display-debug" class="recorder-value">—</span>
+                    <span id="gp-badge-debug" class="recorder-badge" data-i18n="popup.gamepad.badge_set">Gán</span>
+                  </div>
+                  <button type="button" class="gp-unbind-btn" data-gp-unbind="debug" data-i18n-aria-label="popup.gamepad.unbind_aria" aria-label="Gỡ phím tay cầm" hidden>×</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <div id="gp-onboarding-tip" class="gp-onboarding-tip" data-i18n="popup.gamepad.onboarding_tip">Bấm Bộ an toàn để gán nhanh tổ hợp R3+ / L3+ tránh đụng phím trong Genshin, hoặc bấm từng ô rồi nhấn tay cầm.</div>
+          <div id="gp-conflict-banner" class="gp-conflict-banner" hidden></div>
+        </div>
       </section>
     </div>
 

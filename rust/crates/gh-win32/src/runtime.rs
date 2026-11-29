@@ -57,9 +57,26 @@ impl Drop for HighResTimer {
 /// no foreground/focus changes (`WindowSwitcher`) and no global `WH_*_LL` input hooks.
 pub const DESKTOP_SANDBOX_ENV: &str = "GH_DESKTOP_SANDBOX";
 
+/// Env flag set by test runners (`scripts/check.ps1`, `scripts/test_vigem_gamepad.py`) to
+/// mute real `PlaySoundW` speaker output during automated runs without altering audio logic.
+pub const AUDIO_MUTE_ENV: &str = "GH_MUTE_AUDIO";
+
 /// Returns true when `GH_DESKTOP_SANDBOX` is set to a truthy value (`1`/`true`/`yes`/`on`).
 pub fn is_desktop_sandbox_env() -> bool {
     desktop_sandbox_flag(std::env::var(DESKTOP_SANDBOX_ENV).ok().as_deref())
+}
+
+/// Returns true when test audio should be muted (`GH_MUTE_AUDIO` or `GH_DESKTOP_SANDBOX`).
+pub fn is_audio_muted_env() -> bool {
+    audio_muted_flag(
+        std::env::var(DESKTOP_SANDBOX_ENV).ok().as_deref(),
+        std::env::var(AUDIO_MUTE_ENV).ok().as_deref(),
+    )
+}
+
+/// Pure parser for muting speaker audio under `GH_DESKTOP_SANDBOX` or `GH_MUTE_AUDIO`.
+pub fn audio_muted_flag(sandbox_raw: Option<&str>, mute_raw: Option<&str>) -> bool {
+    desktop_sandbox_flag(sandbox_raw) || desktop_sandbox_flag(mute_raw)
 }
 
 /// Pure parser for the `GH_DESKTOP_SANDBOX` flag value.
@@ -240,11 +257,15 @@ mod tests {
     fn desktop_sandbox_flag_accepts_only_truthy_values() {
         for on in ["1", "true", " TRUE ", "yes", "on"] {
             assert!(desktop_sandbox_flag(Some(on)), "{on:?} must enable sandbox");
+            assert!(audio_muted_flag(Some(on), None));
+            assert!(audio_muted_flag(None, Some(on)));
         }
         for off in ["", "0", "false", "off", "no", "2"] {
             assert!(!desktop_sandbox_flag(Some(off)), "{off:?} must not enable sandbox");
+            assert!(!audio_muted_flag(Some(off), Some(off)));
         }
         assert!(!desktop_sandbox_flag(None));
+        assert!(!audio_muted_flag(None, None));
     }
 
     #[test]

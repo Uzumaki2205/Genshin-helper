@@ -12,6 +12,10 @@ use crate::mmap_guide::{
 use crate::mmap_view::MMapViewEngine;
 use gh_core::config::{AppConfig, VALID_MMAP_OVERLAY_MODES};
 use gh_core::frame::RectI32;
+use gh_core::gamepad::{
+    GAMEPAD_ACTION_NAMES, GamepadGlyphStyle, format_gamepad_combo_display,
+    safe_default_gamepad_bindings,
+};
 use gh_core::i18n::{get_language, set_language, t};
 use gh_core::map_bridge::PerMapAffineRegistry;
 use gh_core::multimap::MultimapDb;
@@ -48,6 +52,7 @@ use gh_net::sync_server::{HOTKEY_ACTIONS, SyncServer};
 use gh_win32::audio::AudioFeedback;
 use gh_win32::capture::WindowFinder;
 use gh_win32::game_settings::UipiStatus;
+use gh_win32::gamepad::GamepadManager;
 use gh_win32::hotkey::UnifiedHotkeyManager;
 use gh_win32::hotkey_conflicts::HotkeyConflictAdvisor;
 use gh_win32::locale::Win32LocaleProvider;
@@ -464,6 +469,7 @@ pub struct AppState {
     pub audio: Arc<AudioFeedback>,
     pub tray: Mutex<Option<Arc<SystemTrayApp>>>,
     pub hotkey_mgr: Arc<UnifiedHotkeyManager>,
+    pub gamepad_mgr: Arc<GamepadManager>,
     pub suppress_ctx: Arc<HotkeySuppressContext>,
     pub conflict_advisor: Arc<HotkeyConflictAdvisor>,
     pub guide_fetcher: PinGuideFetcher,
@@ -1606,14 +1612,37 @@ impl AppState {
         self.push_lan_snapshot(true);
     }
 
+    pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
+        let gp_cfg = self.config.read().expect("config lock poisoned").gamepad.clone();
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
+
+        let resolve = |act: &str| -> String {
+            if gp_cfg.enabled
+                && let Some(raw) = gp_cfg.bindings.get(act)
+                && !raw.trim().is_empty()
+            {
+                let disp = format_gamepad_combo_display(raw, style);
+                if !disp.is_empty() {
+                    return disp;
+                }
+            }
+            self.hotkey_mgr.get_display_name(act)
+        };
+
+        (
+            resolve("nav_mark"),
+            resolve("nav_guide"),
+            resolve("nav_layout"),
+            resolve("nav_guide_next"),
+        )
+    }
+
     pub fn refresh_nav_hud_labels(&self) {
-        let mark = self.hotkey_mgr.get_display_name("nav_mark");
-        let guide = self.hotkey_mgr.get_display_name("nav_guide");
-        let layout = self.hotkey_mgr.get_display_name("nav_layout");
+        let (mark, guide, layout, guide_next) = self.resolve_nav_hud_labels();
         self.nav_hud
             .set_hotkey_labels(Some(&mark), Some(&guide), Some(&layout));
-        self.nav_hud
-            .set_guide_next_hotkey_label(&self.hotkey_mgr.get_display_name("nav_guide_next"));
+        self.nav_hud.set_guide_next_hotkey_label(&guide_next);
     }
 
     pub fn nav_flash(&self, key: &str, kind: HudPalette, duration_s: f64, args: &[(&str, &str)]) {
@@ -1874,6 +1903,195 @@ impl AppState {
             "ok": all_ok,
             "results": results,
         }))
+    }
+
+    pub fn is_foreground_for_gamepad(&self) -> bool {
+        if !self.engine_active.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut own_hwnds = Vec::new();
+        if let Some(h) = self.nav_hud.hwnd() {
+            own_hwnds.push(h);
+        }
+        own_hwnds.extend(self.mmap_overlay.hwnds());
+        if let Ok(guard) = self.radar_map.try_lock()
+            && let Some(ref ctrl) = *guard
+            && let Some(h) = ctrl.hwnd()
+        {
+            own_hwnds.push(h);
+        }
+        if WindowFinder::is_foreground_game_or_own(&WINDOW_TITLES, &own_hwnds) {
+            return true;
+        }
+        let active_prov = self.server.active_provider();
+        WindowFinder::is_foreground_map_browser(Some(active_prov.as_str()))
+    }
+
+    pub fn gamepad_status_json(&self) -> Value {
+        let gp_cfg = self.config.read().expect("config lock poisoned").gamepad.clone();
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
+        let bindings = gp_cfg.resolved_bindings_map();
+        let mut display_bindings = Map::new();
+        for act in GAMEPAD_ACTION_NAMES {
+            let combo = bindings.get(act).map(String::as_str).unwrap_or("");
+            let disp = if combo.is_empty() {
+                String::new()
+            } else {
+                format_gamepad_combo_display(combo, style)
+            };
+            display_bindings.insert(act.to_owned(), Value::String(disp));
+        }
+
+        json!({
+            "enabled": gp_cfg.enabled,
+            "hud_safe_area": gp_cfg.hud_safe_area,
+            "glyph_style": gp_cfg.glyph_style,
+            "detected_glyph_style": snap.detected_glyph_style,
+            "trigger_threshold": gp_cfg.trigger_threshold,
+            "stick_deadzone": gp_cfg.stick_deadzone,
+            "bindings": bindings,
+            "display_bindings": Value::Object(display_bindings),
+            "connected_controllers": snap.connected_controllers,
+            "poll_hz": snap.poll_hz,
+            "foreground_active": snap.foreground_active,
+        })
+    }
+
+    pub fn set_gamepad(self: &Arc<Self>, payload: &Value) -> CoreResult<Value> {
+        let req = payload.as_object().cloned().unwrap_or_default();
+        let (_cfg_clone, (next_gp, safe_changed), _) = self.mutate_and_save_config(|cfg| {
+            let prev_safe = cfg.gamepad.hud_safe_area;
+
+            if let Some(b) = req.get("enabled").and_then(Value::as_bool) {
+                cfg.gamepad.enabled = b;
+            }
+            if let Some(b) = req
+                .get("hud_safe_area")
+                .or_else(|| req.get("gamepad_hud_layout"))
+                .and_then(Value::as_bool)
+            {
+                cfg.gamepad.hud_safe_area = b;
+            }
+            if let Some(gs) = req.get("glyph_style").and_then(Value::as_str) {
+                cfg.gamepad.glyph_style = gs.to_owned();
+            }
+            if let Some(tt) = req.get("trigger_threshold").and_then(Value::as_f64)
+                && tt.is_finite()
+            {
+                cfg.gamepad.trigger_threshold = tt as f32;
+            }
+            if let Some(sd) = req.get("stick_deadzone").and_then(Value::as_f64)
+                && sd.is_finite()
+            {
+                cfg.gamepad.stick_deadzone = sd as f32;
+            }
+            if req.get("clear").and_then(Value::as_bool) == Some(true) {
+                cfg.gamepad.bindings.clear();
+            }
+            if let Some(preset) = req.get("preset").and_then(Value::as_str)
+                && preset.trim().eq_ignore_ascii_case("safe")
+            {
+                cfg.gamepad.bindings = safe_default_gamepad_bindings();
+            }
+            if let Some(map) = req.get("bindings").and_then(Value::as_object) {
+                for (act, val) in map {
+                    if let Some(combo) = val.as_str() {
+                        cfg.gamepad.set_action_binding(act, combo);
+                    }
+                }
+            }
+            if let (Some(act), Some(combo)) = (
+                req.get("action").and_then(Value::as_str),
+                req.get("combo").or_else(|| req.get("binding")).and_then(Value::as_str),
+            ) {
+                cfg.gamepad.set_action_binding(act, combo);
+            }
+
+            cfg.gamepad.normalize();
+            let safe_changed = cfg.gamepad.hud_safe_area != prev_safe;
+            (cfg.gamepad.clone(), safe_changed)
+        });
+
+        self.gamepad_mgr.update_config(next_gp.clone());
+        if safe_changed {
+            self.nav_hud.set_gamepad_mode(next_gp.hud_safe_area);
+        }
+        self.refresh_nav_hud_labels();
+        let status_json = self.gamepad_status_json();
+        self.server.broadcast(
+            json!({
+                "type": "GAMEPAD_UPDATED",
+                "gamepad": status_json,
+            }),
+            false,
+            false,
+        );
+        Ok(json!({
+            "ok": true,
+            "gamepad": status_json,
+        }))
+    }
+
+    pub fn handle_gamepad_record(&self, mode: &str, payload: &Value) -> CoreResult<Value> {
+        let req = payload.as_object().cloned().unwrap_or_default();
+        match mode {
+            "start" => {
+                let action = req
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                self.gamepad_mgr
+                    .start_recording(action)
+                    .map_err(CoreError::InvalidArgument)?;
+            }
+            "cancel" => {
+                self.gamepad_mgr.cancel_recording();
+            }
+            _ => {}
+        }
+        let record = self.gamepad_mgr.poll_record_status();
+        Ok(json!({
+            "ok": true,
+            "record": record,
+        }))
+    }
+
+    pub fn check_gamepad_conflicts(&self, payload: &Value) -> CoreResult<Value> {
+        let req = payload.as_object().cloned().unwrap_or_default();
+        let cfg_gp = self.config.read().expect("config lock poisoned").gamepad.clone();
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let lang = req
+            .get("lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(get_language);
+
+        let mut bindings = cfg_gp.bindings;
+        if let Some(map) = req.get("bindings").and_then(Value::as_object) {
+            for (k, v) in map {
+                if let Some(s) = v.as_str() {
+                    bindings.insert(k.to_ascii_lowercase(), s.to_owned());
+                }
+            }
+        }
+        let raw_style = req
+            .get("glyph_style")
+            .and_then(Value::as_str)
+            .unwrap_or(&cfg_gp.glyph_style);
+        let style = match GamepadGlyphStyle::from_str_lossy(raw_style) {
+            GamepadGlyphStyle::Auto => GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style),
+            other => other,
+        };
+
+        Ok(HotkeyConflictAdvisor::analyze_gamepad_bindings(
+            &bindings,
+            &lang,
+            style,
+        ))
     }
 
     pub fn set_language(self: &Arc<Self>, lang: &str) -> CoreResult<Value> {
@@ -2490,6 +2708,7 @@ impl AppState {
         let tracking_perf = self
             .diag_perf
             .snapshot(self.start_instant.elapsed().as_millis() as u64);
+        let gamepad_health = self.gamepad_mgr.telemetry_snapshot();
 
         json!({
             "uptime_sec": self.start_instant.elapsed().as_secs(),
@@ -2512,6 +2731,8 @@ impl AppState {
             "mmap_overlay_capture_visible": self.mmap_overlay.capture_visible(),
             "hotkey_conflicts_summary": conflicts_summary,
             "hook_health": hook_health,
+            "connected_controllers": gamepad_health.connected_controllers,
+            "gamepad_health": gamepad_health,
             "process_resources": process_resources,
             "tracking_perf": tracking_perf,
             "provider_and_overlays": provider_and_overlays,
@@ -3455,9 +3676,13 @@ fn make_test_state_full(
         hud_toast: Arc::new(HudToastOverlay::with_screen_offset(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
-        audio: Arc::new(AudioFeedback::new(false, 50)),
+        audio: Arc::new(AudioFeedback::with_sink(false, 50, Arc::new(|_| {}))),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
+        gamepad_mgr: GamepadManager::new(
+            gh_core::gamepad::GamepadConfig::default(),
+            Arc::new(|_| {}),
+        ),
         suppress_ctx: Arc::new(HotkeySuppressContext::new(false)),
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: custom_guide_fetcher
@@ -5131,5 +5356,77 @@ mod tests {
         assert_eq!(legs_hy.len(), 2, "HoYoLAB sections must NOT bridge");
         let status_hy = nav_hy.route_status_json();
         assert!(status_hy["next_section_start"].is_null());
+    }
+
+    #[test]
+    fn set_gamepad_record_and_conflicts_roundtrip() {
+        static GP_SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let seq = GP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_gamepad_state_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        let res = state
+            .set_gamepad(&json!({
+                "enabled": true,
+                "hud_safe_area": true,
+                "glyph_style": "playstation",
+                "preset": "safe",
+            }))
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["gamepad"]["enabled"], true);
+        assert_eq!(res["gamepad"]["hud_safe_area"], true);
+        assert_eq!(res["gamepad"]["bindings"]["nav_mark"], "r3+x");
+        assert_eq!(res["gamepad"]["display_bindings"]["nav_mark"], "R3 + □");
+
+        // Unbind a single action cleanly.
+        let res_unbind = state
+            .set_gamepad(&json!({ "action": "nav_mark", "combo": "" }))
+            .unwrap();
+        assert_eq!(res_unbind["gamepad"]["bindings"]["nav_mark"], "");
+
+        // Record start/cancel roundtrip without physical hardware.
+        let rec_start = state
+            .handle_gamepad_record("start", &json!({ "action": "nav_mark" }))
+            .unwrap();
+        assert_eq!(rec_start["record"]["state"], "listening");
+        let rec_cancel = state
+            .handle_gamepad_record("cancel", &json!({}))
+            .unwrap();
+        assert_eq!(rec_cancel["record"]["state"], "cancelled");
+
+        // Conflict check catches un-anchored single button warning.
+        let conf = state
+            .check_gamepad_conflicts(&json!({
+                "bindings": { "nav_mark": "dpad_up" },
+                "lang": "vi"
+            }))
+            .unwrap();
+        assert_eq!(conf["actions"]["nav_mark"]["ok"], false);
+
+        // Mini-HUD labels prefer gamepad glyphs when enabled, and revert to KB when disabled.
+        state
+            .set_gamepad(&json!({
+                "enabled": true,
+                "glyph_style": "playstation",
+                "preset": "safe",
+            }))
+            .unwrap();
+        let (gp_mark, gp_guide, _gp_layout, gp_guide_next) = state.resolve_nav_hud_labels();
+        assert_eq!(gp_mark, "R3 + □");
+        assert_eq!(gp_guide, "R3 + △");
+        assert_eq!(gp_guide_next, "R3 + ✕");
+
+        state.set_gamepad(&json!({ "enabled": false })).unwrap();
+        let (kb_mark, _, _, _) = state.resolve_nav_hud_labels();
+        assert_ne!(kb_mark, "R3 + □");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -282,6 +282,7 @@ async function main() {
   const profile = mkdtempSync(join(tmpdir(), 'gh_dom_fixtures_'));
   const proc = spawn(chrome, [
     '--headless=new',
+    '--mute-audio',
     '--remote-debugging-port=0',
     `--user-data-dir=${profile}`,
     '--no-first-run',

@@ -654,6 +654,41 @@ impl WindowFinder {
         unsafe { GetForegroundWindow() == target }
     }
 
+    /// Returns true if the current foreground window is the game window or one of our own overlays.
+    pub fn is_foreground_game_or_own(titles: &[&str], own_hwnds: &[isize]) -> bool {
+        // SAFETY: Querying current Win32 foreground window handle.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return false;
+        }
+        if own_hwnds.contains(&(fg.0 as isize)) {
+            return true;
+        }
+        let cls = get_class_name(fg);
+        let title = get_window_text_trimmed(fg);
+        let proc_name = get_hwnd_process_basename(fg);
+        matches_game_window_with_proc(&title, &cls, &proc_name, titles)
+    }
+
+    /// Returns true if the current foreground window is an interactive map browser window.
+    pub fn is_foreground_map_browser(preferred_provider: Option<&str>) -> bool {
+        // SAFETY: Querying current Win32 foreground window handle.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return false;
+        }
+        let title = get_window_text_trimmed(fg);
+        if title.is_empty() {
+            return false;
+        }
+        let cls = get_class_name(fg);
+        let proc_name = get_hwnd_process_basename(fg);
+        let pref = preferred_provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        classify_browser_window_for_provider(&title, &cls, &proc_name, pref, true).is_some()
+    }
+
     pub fn foreground_covers_game(
         game_rect: (i32, i32, i32, i32),
         fg_rect: Option<(i32, i32, i32, i32)>,

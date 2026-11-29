@@ -435,6 +435,7 @@ async function main() {
 
   const proc = spawn(chrome, [
     '--headless=new',
+    '--mute-audio',
     '--remote-debugging-port=0',
     `--user-data-dir=${profile}`,
     `--disable-extensions-except=${extPathToLoad}`,

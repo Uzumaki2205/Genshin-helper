@@ -114,6 +114,7 @@ try {
         "`"--user-data-dir=$UserDataDir`""
         "`"--load-extension=$ExtDir`""
         "`"--disable-extensions-except=$ExtDir`""
+        '--mute-audio'
         '--no-first-run'
         '--no-default-browser-check'
     ) + $windowArgs + @("`"$mapUrl`"") -join ' '

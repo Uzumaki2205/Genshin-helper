@@ -204,6 +204,7 @@ async function run() {
       `user_pref("marionette.port", ${port});`,
       'user_pref("xpinstall.signatures.required", false);',
       'user_pref("intl.accept_languages", "vi-VN, vi, en-US, en");',
+      'user_pref("media.volume_scale", "0.0");',
       'user_pref("browser.shell.checkDefaultBrowser", false);',
       'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);'
     ].join('\n'),

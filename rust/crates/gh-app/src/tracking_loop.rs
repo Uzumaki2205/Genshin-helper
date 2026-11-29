@@ -609,7 +609,14 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
             };
         }
 
-        if do_minimap && let Ok(layout) = compute_ui_layout(cw as u32, ch as u32, false) {
+        let gamepad_safe = state
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .gamepad
+            .hud_safe_area;
+
+        if do_minimap && let Ok(layout) = compute_ui_layout(cw as u32, ch as u32, gamepad_safe) {
             let (hud_w, hud_h) = compute_tracker_hud_crop(&layout);
 
             // Single-capture guarantee when SessionRecorder is active: capture the full client
@@ -664,7 +671,7 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                             cw as u32,
                             ch as u32,
                             Some(ts),
-                            false,
+                            gamepad_safe,
                             None,
                         )
                         .ok()?;

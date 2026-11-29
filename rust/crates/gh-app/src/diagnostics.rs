@@ -1812,7 +1812,9 @@ impl DiagnosticManager {
             }
         };
         let hdr_report = game_frame.map(|gf| detect_hdr_clipping(gf.as_view()));
-        let ui_layout = game_frame.and_then(|gf| compute_ui_layout(gf.width, gf.height, false).ok());
+        let cfg_snap = self.config.read().expect("config lock poisoned").clone();
+        let ui_layout = game_frame
+            .and_then(|gf| compute_ui_layout(gf.width, gf.height, cfg_snap.gamepad.hud_safe_area).ok());
         let luma_mean = game_frame.and_then(compute_frame_luma_mean);
 
         let browser_state =
@@ -1820,7 +1822,6 @@ impl DiagnosticManager {
         let nav_state = nav_state_override
             .or_else(|| (self.read_nav_state)())
             .unwrap_or_else(|| Value::Object(Map::new()));
-        let cfg_snap = self.config.read().expect("config lock poisoned").clone();
         let install_mode = match self.paths.mode {
             RuntimeMode::Installed => "installed",
             RuntimeMode::Dev => "dev",
@@ -1891,6 +1892,8 @@ impl DiagnosticManager {
             "mmap_overlay_capture_visible": env_h.get("mmap_overlay_capture_visible").cloned().unwrap_or(Value::Null),
             "hotkey_conflicts_summary": env_h.get("hotkey_conflicts_summary").cloned().unwrap_or_else(|| json!({})),
             "hook_health": env_h.get("hook_health").cloned().unwrap_or(Value::Null),
+            "connected_controllers": env_h.get("connected_controllers").cloned().unwrap_or_else(|| json!([])),
+            "gamepad_health": env_h.get("gamepad_health").cloned().unwrap_or(Value::Null),
             "process_resources": env_h.get("process_resources").cloned().unwrap_or(Value::Null),
             "tracking_perf": env_h.get("tracking_perf").cloned().unwrap_or(Value::Null),
             "provider_and_overlays": env_h.get("provider_and_overlays").cloned().unwrap_or(Value::Null),
@@ -1929,6 +1932,14 @@ impl DiagnosticManager {
             "chest_search_radius": cfg_snap.chest_search_radius,
             "ws_port": cfg_snap.ws_port,
             "app_update_mode": cfg_snap.app_update_mode,
+            "gamepad": {
+                "enabled": cfg_snap.gamepad.enabled,
+                "hud_safe_area": cfg_snap.gamepad.hud_safe_area,
+                "glyph_style": cfg_snap.gamepad.glyph_style,
+                "trigger_threshold": cfg_snap.gamepad.trigger_threshold,
+                "stick_deadzone": cfg_snap.gamepad.stick_deadzone,
+                "bindings": cfg_snap.gamepad.bindings,
+            },
         });
 
         let system_report = json!({
@@ -2842,6 +2853,61 @@ mod tests {
         assert!(!report["user_note"].as_str().unwrap().contains('\u{0007}'));
         assert!(report["engine_health"]["runtime_timeline"].as_array().unwrap().len() == 4);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gamepad_diagnostic_telemetry_is_non_pii_and_roundtrips() {
+        let (root, paths) = temp_diag_paths("gp_telemetry");
+        let mgr = DiagnosticManager::new(
+            paths,
+            Arc::new(gh_win32::capture::ScreenCapturer::new(2)) as Arc<dyn FrameCapturer>,
+            None,
+            Arc::new(RwLock::new(AppConfig::default())),
+            Arc::new(Map::new),
+            Arc::new(|| None),
+            Arc::new(|| None),
+        )
+        .with_env_health_reader(Arc::new(|| {
+            json!({
+                "connected_controllers": [{
+                    "backend": "rawinput_hid",
+                    "vid_pid": "054C:0CE6",
+                    "slot": null,
+                    "protocol": "dualsense_usb_01",
+                    "glyph_family": "playstation",
+                    "last_event_age_ms": 120,
+                    "deadzone": 0.25,
+                    "poll_hz": 60,
+                }],
+                "gamepad_health": {
+                    "enabled": true,
+                    "hud_safe_area": false,
+                    "glyph_style": "auto",
+                    "detected_glyph_style": "playstation",
+                    "trigger_threshold": 0.5,
+                    "stick_deadzone": 0.25,
+                    "poll_hz": 60,
+                    "foreground_active": true,
+                }
+            })
+        }));
+
+        let res = mgr
+            .create_bundle_with_frames(None, None, "Test", "gp", true, None)
+            .unwrap();
+        let bdir = PathBuf::from(res["bundle_dir"].as_str().unwrap());
+        let text = std::fs::read_to_string(bdir.join("03_report.json")).unwrap();
+        let report: Value = serde_json::from_str(&text).unwrap();
+        let ctrl = &report["engine_health"]["connected_controllers"][0];
+        assert_eq!(ctrl["backend"], "rawinput_hid");
+        assert_eq!(ctrl["vid_pid"], "054C:0CE6");
+        assert_eq!(ctrl["protocol"], "dualsense_usb_01");
+        assert_eq!(ctrl["poll_hz"], 60);
+        for pii in ["serial", "mac_address", "device_name", "product_string"] {
+            assert!(ctrl.get(pii).is_none(), "unexpected pii field {pii}");
+        }
+        assert!(report["config"]["gamepad"]["enabled"].is_boolean());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

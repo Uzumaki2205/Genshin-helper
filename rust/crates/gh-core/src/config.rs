@@ -2,6 +2,7 @@
 //! extended with optional overridable `hoyolab_sync` settings.
 
 use crate::atomic_io;
+use crate::gamepad::GamepadConfig;
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -236,6 +237,7 @@ pub struct AppConfig {
     pub app_update_mode: String,
     /// Legacy/mirror boolean kept in sync with `app_update_mode != "off"`.
     pub auto_check_app_updates: bool,
+    pub gamepad: GamepadConfig,
     pub hoyolab_sync: HoyolabSyncConfig,
     pub instructions: String,
 }
@@ -280,6 +282,7 @@ impl Default for AppConfig {
             lan_companion_port: crate::DEFAULT_LAN_PORT,
             app_update_mode: "notify".to_owned(),
             auto_check_app_updates: true,
+            gamepad: GamepadConfig::default(),
             hoyolab_sync: HoyolabSyncConfig::default(),
             instructions: DEFAULT_INSTRUCTIONS_VI.to_owned(),
         }
@@ -400,6 +403,10 @@ impl AppConfig {
             } else {
                 "off".to_owned()
             };
+        }
+
+        if let Some(gp_obj) = map.get("gamepad").and_then(Value::as_object) {
+            cfg.gamepad = GamepadConfig::from_json_map(gp_obj);
         }
 
         if let Some(sync_obj) = map.get("hoyolab_sync").and_then(Value::as_object) {
@@ -543,6 +550,7 @@ impl AppConfig {
         };
         self.auto_check_app_updates = self.app_update_mode != "off";
 
+        self.gamepad.normalize();
         self.hoyolab_sync.normalize();
     }
 
@@ -965,5 +973,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_config_without_gamepad_defaults_cleanly_and_with_gamepad_roundtrips() {
+        let legacy = AppConfig::from_json_str(r#"{"hotkey": "alt+f11"}"#).expect("legacy json");
+        assert!(!legacy.gamepad.enabled);
+        assert_eq!(legacy.gamepad.glyph_style, "auto");
+        assert!(!legacy.gamepad.hud_safe_area);
+        assert!(legacy.gamepad.bindings.is_empty());
+
+        let with_gp = AppConfig::from_json_str(
+            r#"{
+                "gamepad": {
+                    "enabled": true,
+                    "glyph_style": "xbox",
+                    "hud_safe_area": true,
+                    "bindings": { "nav_mark": "R3 + Square" }
+                }
+            }"#,
+        )
+        .expect("gamepad json");
+        assert!(with_gp.gamepad.enabled);
+        assert!(with_gp.gamepad.hud_safe_area);
+        assert_eq!(with_gp.gamepad.bindings["nav_mark"], "r3+x");
+
+        let serialized = with_gp.to_json_pretty().expect("serialize");
+        let reparsed = AppConfig::from_json_str(&serialized).expect("reparse");
+        assert_eq!(with_gp.gamepad, reparsed.gamepad);
     }
 }
