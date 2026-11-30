@@ -234,6 +234,7 @@ pub struct LoopRuntimeState {
     nav_hud_visible: bool,
     last_hud_sig: Option<HudSig>,
     last_mm_bcast_ts: Option<f64>,
+    last_mm_pos_bcast_ts: Option<f64>,
     last_mm_bcast_state: Option<MmBcastState>,
     last_pose_tracking: bool,
     gate_reject_streak: usize,
@@ -278,6 +279,8 @@ impl LoopRuntimeState {
 
     pub fn reset_bcast_and_verify(&mut self) {
         self.pending_verify = None;
+        self.last_mm_bcast_ts = None;
+        self.last_mm_pos_bcast_ts = None;
         self.last_mm_bcast_state = None;
         self.map_m_synced_chimed = false;
     }
@@ -1331,17 +1334,26 @@ pub fn apply_tick_output(
                     }
 
                     let now_ts = tick_out.tick_ts;
-                    if rt.last_mm_bcast_ts.is_none_or(|t0| (now_ts - t0) >= 0.05) {
+                    let space_changed = rt.last_mm_bcast_state.as_ref().is_some_and(|prev| {
+                        prev.map_id != eff_mid
+                            || prev.area_id != eff_area_id
+                            || prev.is_underground != eff_ug
+                            || prev.floor_id != eff_fid
+                    });
+                    let rate_ok = if should_bc_pos {
+                        space_changed
+                            || rt.last_mm_pos_bcast_ts.is_none_or(|t0| (now_ts - t0) >= 0.05)
+                    } else {
+                        rt.last_mm_bcast_ts.is_none_or(|t0| (now_ts - t0) >= 0.05)
+                    };
+                    if rate_ok {
                         let should_send = if !should_bc_pos && allow_heading_only {
                             rt.last_mm_bcast_state.as_ref().is_some_and(|prev| {
                                 angle_diff_deg(heading_val, prev.heading) >= 2.0
                                     || angle_diff_deg(cam_val, prev.camera_heading) >= 2.0
                             })
                         } else if let Some(ref prev) = rt.last_mm_bcast_state {
-                            prev.map_id != eff_mid
-                                || prev.area_id != eff_area_id
-                                || prev.is_underground != eff_ug
-                                || prev.floor_id != eff_fid
+                            space_changed
                                 || (eff_lat - prev.lat).hypot(eff_lng - prev.lng) >= 0.8
                                 || angle_diff_deg(heading_val, prev.heading) >= 2.0
                                 || angle_diff_deg(cam_val, prev.camera_heading) >= 2.0
@@ -1351,6 +1363,9 @@ pub fn apply_tick_output(
 
                         if should_send {
                             rt.last_mm_bcast_ts = Some(now_ts);
+                            if should_bc_pos {
+                                rt.last_mm_pos_bcast_ts = Some(now_ts);
+                            }
                             rt.last_mm_bcast_state = Some(MmBcastState {
                                 map_id: eff_mid,
                                 area_id: eff_area_id,
@@ -3686,6 +3701,141 @@ mod tests {
             (slider_rect.x, slider_rect.y, slider_rect.width, slider_rect.height)
         );
         assert_eq!(rects[1], (0, 0, 2560, 1440));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn heading_fast_broadcast_does_not_starve_minimap_position_broadcast() {
+        use gh_cv::minimap_tracker::{MinimapMode, MinimapPose, TrackerState, ZoomRegime};
+
+        let tmp = std::env::temp_dir().join(format!("gh_mm_pos_bcast_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let state = crate::state::make_test_state(&tmp);
+        let mut rt = LoopRuntimeState::new();
+        let mut hide_mmap_overlay = || {};
+        let ctx = PostTickContext {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            route_needs_mmap: false,
+            overlay_mode: MMapOverlayMode::Off,
+            session_rec_active: false,
+            enable_ui_side_effects: false,
+        };
+        let cfg = state.config.read().expect("config lock poisoned").clone();
+
+        let mk_pose = |wx: f64, wy: f64, h: f64, stationary: bool, method: &str, bc: bool| {
+            MinimapPose {
+                state: TrackerState::Tracking,
+                map_id: Some(2),
+                world_x: Some(wx),
+                world_y: Some(wy),
+                lat: Some(wy),
+                lng: Some(wx),
+                confidence: 0.9,
+                timestamp: 1.0,
+                hdr_clipped: false,
+                is_underground: true,
+                floor_id: Some(185),
+                floor_name: "B1".to_owned(),
+                camera_heading: Some(h),
+                body_heading: Some(h),
+                view_heading: Some(h),
+                minimap_mode: MinimapMode::LockDirection,
+                zoom_regime: ZoomRegime::OpenWorld,
+                span_world: 180.0,
+                map_rotation_deg: 0.0,
+                match_method: method.to_owned(),
+                reason: None,
+                paimon_score: 1.0,
+                sift_inliers: 0,
+                zoom_tier: -1,
+                cal_dx_px: 0,
+                cal_dy_px: 0,
+                stationary,
+                should_broadcast_web: bc,
+            }
+        };
+
+        // 1) Initial full-step position broadcast at t = 1.00s.
+        let s1 = apply_tick_output(
+            &state,
+            &mut rt,
+            &cfg,
+            &ctx,
+            TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(mk_pose(100.0, 200.0, 10.0, false, "hd_sobel", true)),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 1.00,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            },
+            None,
+            &mut hide_mmap_overlay,
+        );
+        assert!(s1.broadcast_minimap_pos);
+
+        // 2) MinimapFast heading-only update at t = 1.05s (>= 2 deg heading delta).
+        let s2 = apply_tick_output(
+            &state,
+            &mut rt,
+            &cfg,
+            &ctx,
+            TickOutput {
+                mode: TickMode::MinimapFast,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(mk_pose(100.0, 200.0, 25.0, true, "heading_fast", false)),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 1.05,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            },
+            None,
+            &mut hide_mmap_overlay,
+        );
+        assert!(s2.broadcast_minimap_pos);
+
+        // 3) Full-step position update 20ms later (t = 1.07s, moved 4.0w):
+        // previously blocked because `last_mm_bcast_ts` was stamped by MinimapFast at t = 1.05s;
+        // must send because last position broadcast was 70ms ago (t = 1.00s).
+        let s3 = apply_tick_output(
+            &state,
+            &mut rt,
+            &cfg,
+            &ctx,
+            TickOutput {
+                mode: TickMode::Minimap,
+                full_frame: None,
+                map_pre_state: None,
+                step_res: None,
+                pose: Some(mk_pose(104.0, 200.0, 25.0, false, "hd_sobel", true)),
+                view: None,
+                overlay_capture_safe: false,
+                tick_ts: 1.07,
+                session_frame: None,
+                session_capture_path: None,
+                active_gamepad_hud: Some(false),
+            },
+            None,
+            &mut hide_mmap_overlay,
+        );
+        assert!(s3.broadcast_minimap_pos);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

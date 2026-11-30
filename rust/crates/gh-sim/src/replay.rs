@@ -572,9 +572,9 @@ impl VideoPipeDecoder {
             .take()
             .ok_or_else(|| "ffmpeg stdout pipe missing".to_owned())?;
 
-        let (frame_tx, frame_rx) = sync_channel::<Result<Option<FrameBuf>, String>>(1);
-        let (recycle_tx, recycle_rx) = sync_channel::<FrameBuf>(2);
-        for _ in 0..2 {
+        let (frame_tx, frame_rx) = sync_channel::<Result<Option<FrameBuf>, String>>(3);
+        let (recycle_tx, recycle_rx) = sync_channel::<FrameBuf>(4);
+        for _ in 0..4 {
             let _ = recycle_tx.send(FrameBuf::new_zeroed(w, h, PixelFormat::Bgr8));
         }
 
@@ -1664,6 +1664,55 @@ pub fn run_replay_with_context(
         set_sim_clock(init_rec.ts);
         if state.apply_initial_nav_state(&init_rec.payload) {
             input_replay.initial_state_applied = true;
+        }
+        if let Some(lp) = init_rec.payload.get("last_pos").and_then(Value::as_object) {
+            let wx = lp
+                .get("world_x")
+                .or_else(|| lp.get("lng"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            let wy = lp
+                .get("world_y")
+                .or_else(|| lp.get("lat"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            if let (Some(wx), Some(wy)) = (wx, wy) {
+                let map_id = lp
+                    .get("map_id")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32)
+                    .unwrap_or(2);
+                let is_ug = lp
+                    .get("is_underground")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let floor_id = lp
+                    .get("floor_id")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32);
+                let floor_name = lp
+                    .get("floor_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(if is_ug { "B1" } else { "G" });
+                let mut tr_g = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((ref mut tracker, ref mut last_ts)) = *tr_g
+                    && tracker.state() != gh_cv::minimap_tracker::TrackerState::Tracking
+                {
+                    let init_rel_ts = (init_rec.ts - base_ts).max(0.0);
+                    *last_ts = (*last_ts).max(init_rel_ts);
+                    let _ = tracker.set_manual_anchor(
+                        map_id,
+                        wx,
+                        wy,
+                        is_ug,
+                        floor_id,
+                        floor_name,
+                        false,
+                        Some(init_rel_ts),
+                    );
+                }
+            }
         }
     }
     let capture_nav_snapshots = hook.is_some_and(|h| h.capture_nav_snapshots);

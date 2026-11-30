@@ -1597,6 +1597,12 @@ pub fn compute_auto_jobs(
     cpu_bound.min(mem_bound).clamp(1, work_items.max(1))
 }
 
+/// Computes per-worker FFmpeg decoder threads without oversubscribing logical CPUs:
+/// stays `3` at `jobs=8` on 24 CPUs, and scales up to `8` for `-QaOnly` or partial cache runs.
+pub fn compute_per_job_ffmpeg_threads(logical_cpus: usize, effective_jobs: usize) -> usize {
+    (logical_cpus.max(1) / effective_jobs.max(1)).clamp(1, 8)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_session_result(
     sdir: &Path,
@@ -2320,7 +2326,8 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
             };
             // Bound per-worker ffmpeg decoder threads so N parallel QA sessions do not spawn
             // N * logical_cpus decoder threads competing against Rayon CV workers.
-            let per_job_ffmpeg_threads = Some((cpus / effective_jobs.max(1)).clamp(1, 3));
+            let per_job_ffmpeg_threads =
+                Some(compute_per_job_ffmpeg_threads(cpus, effective_jobs));
 
             let shared_sandbox = TempSandboxDir::new("gh_sim_qa_shared")?;
             let verified_gt = Arc::new(VerifiedGtFile::load_or_default(&opts.gt_file)?);
@@ -4682,6 +4689,15 @@ mod tests {
         assert_eq!(compute_auto_jobs(24, Some(2_048), Some(4_096), 28), 1);
         // Few work items cap workers
         assert_eq!(compute_auto_jobs(24, Some(48_000), Some(65_000), 3), 3);
+    }
+
+    #[test]
+    fn compute_per_job_ffmpeg_threads_scales_for_targeted_and_full_runs() {
+        assert_eq!(compute_per_job_ffmpeg_threads(24, 1), 8);
+        assert_eq!(compute_per_job_ffmpeg_threads(24, 2), 8);
+        assert_eq!(compute_per_job_ffmpeg_threads(24, 4), 6);
+        assert_eq!(compute_per_job_ffmpeg_threads(24, 8), 3);
+        assert_eq!(compute_per_job_ffmpeg_threads(8, 8), 1);
     }
 
     #[test]

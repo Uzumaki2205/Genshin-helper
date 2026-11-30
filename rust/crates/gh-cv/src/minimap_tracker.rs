@@ -40,7 +40,7 @@ use gh_core::ui_layout::{GAMEPAD_HUD_SCALE, UiLayout, compute_ui_layout, detect_
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3, s};
 use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1860,6 +1860,26 @@ pub struct HybridMinimapTracker {
     start_instant: Instant,
 }
 
+#[derive(Clone)]
+struct FloorEval {
+    is_ug: bool,
+    floor_id: Option<i32>,
+    floor_name: String,
+    score: f64,
+    full_zncc: f64,
+    in_zncc: f64,
+    #[allow(dead_code)]
+    in_l1: f64,
+    surf_in_zncc: f64,
+    eligible_from_surface: bool,
+}
+
+enum FloorScoreOutcome {
+    Scored(FloorEval),
+    RejectedGeometry,
+    Unavailable,
+}
+
 impl HybridMinimapTracker {
     pub fn new(
         tile_cache: impl Into<Arc<LruTerrainTileCache>>,
@@ -2970,8 +2990,10 @@ impl HybridMinimapTracker {
         }
         self.just_resumed_from_pause = true;
         self.resume_frames_left = 8;
-        if reason == "map_m_open" && self.anchored_while_map_m_open {
-            // Keep the 2.5s post-M-Map floor grace anchored to when M-Map closes, not opens.
+        if self.anchored_while_map_m_open
+            && (reason == "map_m_open" || reason == "paimon_hidden")
+        {
+            // Keep the 2.5s post-M-Map floor grace anchored to when M-Map + fade-out actually closes.
             self.map_m_floor_grace_until_ts = Some(ts + 2.5);
         }
         self.sift_interframe_budget = 0;
@@ -4137,10 +4159,11 @@ impl HybridMinimapTracker {
             cx: cx_cell as i64,
             cy: cy_cell as i64,
         };
-        let dl_seq = self
-            .tile_cache
-            .provider_load_seq()
-            .wrapping_add(self.ug_overlay_load_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let dl_seq = if is_underground {
+            0
+        } else {
+            self.tile_cache.provider_load_seq()
+        };
 
         if let Some(pos) = self.cell_cache.iter().position(|(k, _)| *k == ckey) {
             if self.cell_cache[pos].1.dl_seq == dl_seq {
@@ -4650,7 +4673,7 @@ impl HybridMinimapTracker {
         }
         let ppu = 0.5_f64;
         let tpl_sz = round_usize_even(span_w * ppu).clamp(48, 220);
-        let half_ext = 0.5 * span_w;
+        let half_ext = (tpl_sz as f64) / (2.0 * ppu);
         let mm_rot_owned;
         let mm_work = if theta_map_deg.abs() > 0.5 {
             let (mh, mw) = mm_gray.dim();
@@ -4696,6 +4719,325 @@ impl HybridMinimapTracker {
             }
         }
         Self::masked_zncc_and_l1_u8(mm_t.view(), comp.view(), &ann).map(|(z, _, _)| z)
+    }
+
+    fn alpha_passes_center_hit(fa: ArrayView2<'_, u8>, ppu: f64) -> bool {
+        let (h, w) = fa.dim();
+        if h == 0 || w == 0 {
+            return false;
+        }
+        let cy = h / 2;
+        let cx = w / 2;
+        if fa[[cy, cx]] >= 128 {
+            return true;
+        }
+        let r = (4.0 * (ppu / 0.5)).round().clamp(2.0, 12.0) as isize;
+        let y0 = (cy as isize - r).max(0) as usize;
+        let y1 = (cy as isize + r + 1).min(h as isize) as usize;
+        let x0 = (cx as isize - r).max(0) as usize;
+        let x1 = (cx as isize + r + 1).min(w as isize) as usize;
+        let mut opaque = 0usize;
+        let mut total = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                total += 1;
+                if fa[[y, x]] >= 128 {
+                    opaque += 1;
+                }
+            }
+        }
+        total > 0 && opaque * 4 >= total
+    }
+
+    fn build_floor_annulus_masks(
+        &mut self,
+        tpl_sz: usize,
+        cone_excl: Option<f64>,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let c = (tpl_sz.saturating_sub(1)) as f64 * 0.5;
+        let r_max = tpl_sz as f64 * 0.5;
+        let mut base_ann = vec![false; tpl_sz * tpl_sz];
+        for y in 0..tpl_sz {
+            let dy = y as f64 - c;
+            for x in 0..tpl_sz {
+                let dx = x as f64 - c;
+                let rr = dx.hypot(dy) / r_max;
+                if (0.16..=0.88).contains(&rr) {
+                    base_ann[y * tpl_sz + x] = true;
+                }
+            }
+        }
+        let cone_mask_u8 = if self.minimap_mode == MinimapMode::LockDirection {
+            cone_excl.map(|ang| self.get_cone_masked_annulus(tpl_sz, Some(ang), 38.0))
+        } else {
+            None
+        };
+        let cone_ann: Vec<bool> = match cone_mask_u8 {
+            Some(ref cm) => base_ann
+                .iter()
+                .zip(cm.iter())
+                .map(|(&b, &m)| b && m > 0)
+                .collect(),
+            None => base_ann.clone(),
+        };
+        (base_ann, cone_ann)
+    }
+
+    fn score_surface_patch(
+        mm_t: ArrayView2<'_, u8>,
+        surf: ArrayView2<'_, u8>,
+        mask_full: &[bool],
+    ) -> Option<(f64, f64)> {
+        Self::masked_zncc_and_l1_u8(mm_t, surf, mask_full)
+            .map(|(sf_z, sf_l1, _)| (sf_z, sf_z - 0.80 * (sf_l1 / 100.0)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_ug_floor_composite(
+        &mut self,
+        mm_t: ArrayView2<'_, u8>,
+        has_surf: bool,
+        surf: ArrayView2<'_, u8>,
+        base_ann: &[bool],
+        cone_ann: &[bool],
+        map_id: i32,
+        floor_id: i32,
+        group_id: Option<i32>,
+        floor_name: String,
+        wx: f64,
+        wy: f64,
+        half_ext: f64,
+        ppu: f64,
+        prewarped: &BTreeMap<i32, (Array2<u8>, Array2<u8>)>,
+    ) -> FloorScoreOutcome {
+        let tpl_sz = mm_t.dim().0;
+        let owned_fg_fa;
+        let (fg, fa): (&Array2<u8>, &Array2<u8>) = if let Some(pair) = prewarped.get(&floor_id) {
+            (&pair.0, &pair.1)
+        } else {
+            let UgOverlayLoad::Ready(ov_idx) =
+                self.load_ug_overlay_cached(map_id, floor_id, group_id)
+            else {
+                return FloorScoreOutcome::Unavailable;
+            };
+            let warped = {
+                let ov = &self.ug_overlay_cache[ov_idx].1;
+                extract_underground_patch_gray_and_alpha(
+                    ov.gray.view(),
+                    ov.alpha.view(),
+                    &ov.bounds,
+                    wx,
+                    wy,
+                    half_ext,
+                    ppu,
+                    None,
+                )
+                .0
+            };
+            let Some((fg_w, fa_w)) = warped else {
+                return FloorScoreOutcome::Unavailable;
+            };
+            if fg_w.dim() != (tpl_sz, tpl_sz) || fa_w.dim() != (tpl_sz, tpl_sz) {
+                return FloorScoreOutcome::Unavailable;
+            }
+            owned_fg_fa = (fg_w, fa_w);
+            (&owned_fg_fa.0, &owned_fg_fa.1)
+        };
+
+        if !Self::alpha_passes_center_hit(fa.view(), ppu) {
+            return FloorScoreOutcome::RejectedGeometry;
+        }
+
+        let mut base_in = vec![false; tpl_sz * tpl_sz];
+        let mut cone_in = vec![false; tpl_sz * tpl_sz];
+        let mut base_cnt = 0usize;
+        let mut cone_cnt = 0usize;
+        for (idx, &a_val) in fa.iter().enumerate() {
+            if a_val >= 128 {
+                if base_ann[idx] {
+                    base_in[idx] = true;
+                    base_cnt += 1;
+                }
+                if cone_ann[idx] {
+                    cone_in[idx] = true;
+                    cone_cnt += 1;
+                }
+            }
+        }
+        if base_cnt < 40 {
+            return FloorScoreOutcome::RejectedGeometry;
+        }
+        let use_cone_for_in = cone_cnt >= 40 && cone_cnt * 2 >= base_cnt;
+        let mask_in = if use_cone_for_in { &cone_in } else { &base_in };
+        let mask_full = if use_cone_for_in { cone_ann } else { base_ann };
+
+        let mut comp = vec![0.0_f32; tpl_sz * tpl_sz];
+        if has_surf {
+            for (dst, &sv) in comp.iter_mut().zip(surf.iter()) {
+                *dst = (sv as f32) * 0.38;
+            }
+        }
+        let lower_siblings = self.lower_sibling_floor_ids(map_id, floor_id);
+        for (sib_gid, sib_fid) in lower_siblings {
+            let sib_owned;
+            let sib_ref = if let Some(pair) = prewarped.get(&sib_fid) {
+                Some(pair)
+            } else if let UgOverlayLoad::Ready(s_idx) =
+                self.load_ug_overlay_cached(map_id, sib_fid, Some(sib_gid))
+            {
+                let ov = &self.ug_overlay_cache[s_idx].1;
+                sib_owned = extract_underground_patch_gray_and_alpha(
+                    ov.gray.view(),
+                    ov.alpha.view(),
+                    &ov.bounds,
+                    wx,
+                    wy,
+                    half_ext,
+                    ppu,
+                    None,
+                )
+                .0;
+                sib_owned.as_ref()
+            } else {
+                None
+            };
+            if let Some((sg, sa)) = sib_ref
+                && sg.dim() == (tpl_sz, tpl_sz)
+            {
+                for y in 0..tpl_sz {
+                    let row = y * tpl_sz;
+                    for x in 0..tpl_sz {
+                        let a_u8 = sa[[y, x]];
+                        if a_u8 >= ALPHA_TRANSPARENT_CUTOFF {
+                            let af = (a_u8 as f32) / 255.0;
+                            let idx = row + x;
+                            comp[idx] =
+                                af * ((sg[[y, x]] as f32) * 0.65) + (1.0 - af) * comp[idx];
+                        }
+                    }
+                }
+            }
+        }
+        let mut comp_f = Array2::<u8>::zeros((tpl_sz, tpl_sz));
+        for y in 0..tpl_sz {
+            let row = y * tpl_sz;
+            for x in 0..tpl_sz {
+                let a_u8 = fa[[y, x]];
+                let val = if a_u8 >= ALPHA_TRANSPARENT_CUTOFF {
+                    let af = (a_u8 as f32) / 255.0;
+                    af * (fg[[y, x]] as f32) + (1.0 - af) * comp[row + x]
+                } else {
+                    comp[row + x]
+                };
+                comp_f[[y, x]] = val.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+
+        let Some((full_zncc, full_l1, _)) =
+            Self::masked_zncc_and_l1_u8(mm_t, comp_f.view(), mask_full)
+        else {
+            return FloorScoreOutcome::Unavailable;
+        };
+        let Some((in_zncc, in_l1, _)) =
+            Self::masked_zncc_and_l1_u8(mm_t, fg.view(), mask_in)
+        else {
+            return FloorScoreOutcome::Unavailable;
+        };
+        let surf_in_zncc = if has_surf {
+            Self::masked_zncc_and_l1_u8(mm_t, surf, mask_in).map_or(0.0, |(z, _, _)| z)
+        } else {
+            0.0
+        };
+
+        let eligible_from_surface = full_zncc >= 0.35
+            && (in_zncc >= 0.25 || full_zncc >= 0.55)
+            && (in_zncc - surf_in_zncc) >= 0.15
+            && in_l1 <= 55.0;
+        let score = 0.55 * full_zncc
+            + 0.45 * in_zncc
+            - 0.35 * (full_l1 / 100.0)
+            - 0.45 * (in_l1 / 100.0);
+        FloorScoreOutcome::Scored(FloorEval {
+            is_ug: true,
+            floor_id: Some(floor_id),
+            floor_name,
+            score,
+            full_zncc,
+            in_zncc,
+            in_l1,
+            surf_in_zncc,
+            eligible_from_surface,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_ug_floor_at_span(
+        &mut self,
+        mm_gray: ArrayView2<'_, u8>,
+        map_id: i32,
+        fid: i32,
+        wx: f64,
+        wy: f64,
+        span_w: f64,
+        cone_mask_opt: Option<f64>,
+    ) -> FloorScoreOutcome {
+        let mm_rot_owned;
+        let mm_work = if self.minimap_mode == MinimapMode::FollowView
+            && self.map_rotation_deg.abs() > 0.5
+        {
+            let (mh, mw) = mm_gray.dim();
+            let m_rot = get_rotation_matrix_2d(
+                ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
+                -self.map_rotation_deg,
+                1.0,
+            );
+            mm_rot_owned = warp_affine_u8(
+                mm_gray,
+                &m_rot,
+                mw,
+                mh,
+                Interpolation::Linear,
+                false,
+                BorderMode::Replicate,
+            )
+            .unwrap_or_else(|_| mm_gray.to_owned());
+            mm_rot_owned.view()
+        } else {
+            mm_gray
+        };
+        let ppu = 0.5_f64;
+        let tpl_sz = round_usize_even(span_w * ppu).clamp(48, 220);
+        let half_ext = (tpl_sz as f64) / (2.0 * ppu);
+        let Ok(mm_t) = resize_u8(mm_work, tpl_sz, tpl_sz, Interpolation::Area) else {
+            return FloorScoreOutcome::Unavailable;
+        };
+        let (base_ann, cone_ann) = self.build_floor_annulus_masks(tpl_sz, cone_mask_opt);
+        let (has_surf, surf) = if let (Some(surf), _) =
+            self.tile_cache.extract_local_patch(map_id, wx, wy, half_ext, ppu)
+            && surf.dim() == (tpl_sz, tpl_sz)
+        {
+            (true, surf)
+        } else {
+            (false, Array2::<u8>::zeros((tpl_sz, tpl_sz)))
+        };
+        let empty_prewarped: BTreeMap<i32, (Array2<u8>, Array2<u8>)> = BTreeMap::new();
+        let cur_fname = self.fsm.floor_name.clone();
+        self.score_ug_floor_composite(
+            mm_t.view(),
+            has_surf,
+            surf.view(),
+            &base_ann,
+            &cone_ann,
+            map_id,
+            fid,
+            None,
+            cur_fname,
+            wx,
+            wy,
+            half_ext,
+            ppu,
+            &empty_prewarped,
+        )
     }
 
     /// Directly scores surface (`G`) and all overlapping underground composite hypotheses
@@ -4749,6 +5091,7 @@ impl HybridMinimapTracker {
                     }
                     if self.direct_floor_streak >= 2 || immediate_relocate {
                         self.fsm.set_floor(false, None, "G");
+                        self.map_m_floor_grace_until_ts = None;
                         self.direct_floor_cand = None;
                         self.direct_floor_streak = 0;
                         self.pending_layer_key = None;
@@ -4813,18 +5156,6 @@ impl HybridMinimapTracker {
             &[self.config.city_span_world, self.config.open_world_span_world]
         };
 
-        #[derive(Clone)]
-        struct FloorEval {
-            is_ug: bool,
-            floor_id: Option<i32>,
-            floor_name: String,
-            score: f64,
-            full_zncc: f64,
-            in_zncc: f64,
-            surf_in_zncc: f64,
-            eligible_from_surface: bool,
-        }
-
         let mut best_span_quality = f64::NEG_INFINITY;
         let mut best_span_evals: Vec<FloorEval> = Vec::new();
         let mut best_span_surf_zncc = 0.0_f64;
@@ -4832,48 +5163,27 @@ impl HybridMinimapTracker {
         let ppu = 0.5_f64;
         for &span_w in probe_spans {
             let tpl_sz = round_usize_even(span_w * ppu).clamp(48, 220);
-            let half_ext = 0.5 * span_w;
+            let half_ext = (tpl_sz as f64) / (2.0 * ppu);
             let Ok(mm_t) = resize_u8(mm_work, tpl_sz, tpl_sz, Interpolation::Area) else {
                 continue;
             };
 
-            let c = (tpl_sz.saturating_sub(1)) as f64 * 0.5;
-            let r_max = tpl_sz as f64 * 0.5;
-            let mut base_ann = vec![false; tpl_sz * tpl_sz];
-            for y in 0..tpl_sz {
-                let dy = y as f64 - c;
-                for x in 0..tpl_sz {
-                    let dx = x as f64 - c;
-                    let rr = dx.hypot(dy) / r_max;
-                    if (0.16..=0.88).contains(&rr) {
-                        base_ann[y * tpl_sz + x] = true;
-                    }
-                }
-            }
-            let cone_mask_u8 = if self.minimap_mode == MinimapMode::LockDirection {
-                cone_excl.map(|ang| self.get_cone_masked_annulus(tpl_sz, Some(ang), 38.0))
-            } else {
-                None
-            };
-            let cone_ann: Vec<bool> = match cone_mask_u8 {
-                Some(ref cm) => base_ann
-                    .iter()
-                    .zip(cm.iter())
-                    .map(|(&b, &m)| b && m > 0)
-                    .collect(),
-                None => base_ann.clone(),
-            };
+            let (base_ann, cone_ann) = self.build_floor_annulus_masks(tpl_sz, cone_excl);
 
-            let (surf, surf_full_zncc, surf_score) = if let (Some(surf), _) = self
+            let (has_surf, surf, surf_full_zncc, surf_score) = if let (Some(surf), _) = self
                 .tile_cache
                 .extract_local_patch(map_id, wx, wy, half_ext, ppu)
                 && surf.dim() == (tpl_sz, tpl_sz)
-                && let Some((sf_z, sf_l1, _)) =
-                    Self::masked_zncc_and_l1_u8(mm_t.view(), surf.view(), &cone_ann)
             {
-                (surf, sf_z, sf_z - 0.15 * (sf_l1 / 100.0))
+                if let Some((sf_z, s_score)) =
+                    Self::score_surface_patch(mm_t.view(), surf.view(), &cone_ann)
+                {
+                    (true, surf, sf_z, s_score)
+                } else {
+                    (true, surf, 0.0, -1.0)
+                }
             } else {
-                (Array2::<u8>::zeros((tpl_sz, tpl_sz)), 0.0, -1.0)
+                (false, Array2::<u8>::zeros((tpl_sz, tpl_sz)), 0.0, -1.0)
             };
 
             let mut evals = Vec::with_capacity(overlapping.len() + 1);
@@ -4884,19 +5194,19 @@ impl HybridMinimapTracker {
                 score: surf_score,
                 full_zncc: surf_full_zncc,
                 in_zncc: surf_full_zncc,
+                in_l1: 0.0,
                 surf_in_zncc: surf_full_zncc,
                 eligible_from_surface: true,
             });
             let mut span_peak_zncc = surf_full_zncc;
 
-            let center_i = (tpl_sz / 2) as isize;
-            let c_rad = 14isize;
-            let cy0 = (center_i - c_rad).max(0) as usize;
-            let cy1 = (center_i + c_rad + 1).min(tpl_sz as isize) as usize;
-            let cx0 = (center_i - c_rad).max(0) as usize;
-            let cx1 = (center_i + c_rad + 1).min(tpl_sz as isize) as usize;
-
+            // Pre-warp each overlapping floor once per span instead of re-warping N^2 times inside
+            // score_ug_floor_composite.
+            let mut prewarped: BTreeMap<i32, (Array2<u8>, Array2<u8>)> = BTreeMap::new();
             for rec in &overlapping {
+                if prewarped.contains_key(&rec.floor_id) {
+                    continue;
+                }
                 let UgOverlayLoad::Ready(ov_idx) =
                     self.load_ug_overlay_cached(map_id, rec.floor_id, Some(rec.group_id))
                 else {
@@ -4916,94 +5226,39 @@ impl HybridMinimapTracker {
                     )
                     .0
                 };
-                let Some((fg, fa)) = warped else {
-                    continue;
-                };
-                if fg.dim() != (tpl_sz, tpl_sz) || fa.dim() != (tpl_sz, tpl_sz) {
-                    continue;
+                if let Some((fg, fa)) = warped
+                    && fg.dim() == (tpl_sz, tpl_sz)
+                    && fa.dim() == (tpl_sz, tpl_sz)
+                {
+                    prewarped.insert(rec.floor_id, (fg, fa));
                 }
+            }
 
-                // Player center hit: floor must exist near the player arrow (<= ~28w).
-                let mut center_hit = false;
-                'hit: for y in cy0..cy1 {
-                    for x in cx0..cx1 {
-                        if fa[[y, x]] >= 128 {
-                            center_hit = true;
-                            break 'hit;
-                        }
-                    }
-                }
-                if !center_hit {
-                    continue;
-                }
-
-                let mut base_in = vec![false; tpl_sz * tpl_sz];
-                let mut cone_in = vec![false; tpl_sz * tpl_sz];
-                let mut base_cnt = 0usize;
-                let mut cone_cnt = 0usize;
-                for (idx, &a_val) in fa.iter().enumerate() {
-                    if a_val >= 128 {
-                        if base_ann[idx] {
-                            base_in[idx] = true;
-                            base_cnt += 1;
-                        }
-                        if cone_ann[idx] {
-                            cone_in[idx] = true;
-                            cone_cnt += 1;
-                        }
-                    }
-                }
-                if base_cnt < 40 {
-                    continue;
-                }
-                let use_cone_for_in = cone_cnt >= 40 && cone_cnt * 2 >= base_cnt;
-                let mask_in = if use_cone_for_in { &cone_in } else { &base_in };
-                let mask_full = if use_cone_for_in { &cone_ann } else { &base_ann };
-
-                let (Some(comp_f), _, _) =
-                    self.extract_ug_composite_patch(map_id, rec.floor_id, wx, wy, half_ext, ppu)
-                else {
-                    continue;
-                };
-                if comp_f.dim() != (tpl_sz, tpl_sz) {
-                    continue;
-                }
-
-                let Some((full_zncc, full_l1, _)) =
-                    Self::masked_zncc_and_l1_u8(mm_t.view(), comp_f.view(), mask_full)
-                else {
-                    continue;
-                };
-                let Some((in_zncc, _, _)) =
-                    Self::masked_zncc_and_l1_u8(mm_t.view(), fg.view(), mask_in)
-                else {
-                    continue;
-                };
-                let surf_in_zncc =
-                    Self::masked_zncc_and_l1_u8(mm_t.view(), surf.view(), mask_in)
-                        .map_or(0.0, |(z, _, _)| z);
-
-                let eligible_from_surface = full_zncc >= 0.35
-                    && (in_zncc >= 0.25 || full_zncc >= 0.55)
-                    && (in_zncc - surf_in_zncc) >= 0.15;
-                let score_f = 0.60 * full_zncc + 0.40 * in_zncc - 0.15 * (full_l1 / 100.0);
-                span_peak_zncc = span_peak_zncc.max(full_zncc);
-
+            for rec in &overlapping {
                 let fname = if rec.floor_short.is_empty() {
                     rec.floor_name.clone()
                 } else {
                     rec.floor_short.clone()
                 };
-                evals.push(FloorEval {
-                    is_ug: true,
-                    floor_id: Some(rec.floor_id),
-                    floor_name: fname,
-                    score: score_f,
-                    full_zncc,
-                    in_zncc,
-                    surf_in_zncc,
-                    eligible_from_surface,
-                });
+                if let FloorScoreOutcome::Scored(ev) = self.score_ug_floor_composite(
+                    mm_t.view(),
+                    has_surf,
+                    surf.view(),
+                    &base_ann,
+                    &cone_ann,
+                    map_id,
+                    rec.floor_id,
+                    Some(rec.group_id),
+                    fname,
+                    wx,
+                    wy,
+                    half_ext,
+                    ppu,
+                    &prewarped,
+                ) {
+                    span_peak_zncc = span_peak_zncc.max(ev.full_zncc);
+                    evals.push(ev);
+                }
             }
 
             if span_peak_zncc > best_span_quality {
@@ -5096,6 +5351,7 @@ impl HybridMinimapTracker {
 
         self.fsm
             .set_floor(winner.is_ug, winner.floor_id, &winner.floor_name);
+        self.map_m_floor_grace_until_ts = None;
         self.direct_floor_cand = None;
         self.direct_floor_streak = 0;
         self.pending_layer_key = None;
@@ -5155,7 +5411,13 @@ impl HybridMinimapTracker {
             (same_group, if inside { 0 } else { 1 }, area)
         };
 
-        let mut candidates: Vec<(bool, Option<i32>, String)> = Vec::new();
+        let cur_gid = cur_floor_id.and_then(|fid| {
+            overlapping
+                .iter()
+                .find(|r| r.floor_id == fid)
+                .map(|r| r.group_id)
+        });
+        let mut candidates: Vec<(bool, Option<i32>, Option<i32>, String)> = Vec::new();
         if !cur_is_ug {
             let mut sorted = overlapping;
             sorted.sort_by(|a, b| {
@@ -5171,14 +5433,10 @@ impl HybridMinimapTracker {
                 } else {
                     rec.floor_short.clone()
                 };
-                candidates.push((true, Some(rec.floor_id), fname));
+                candidates.push((true, Some(rec.floor_id), Some(rec.group_id), fname));
             }
         } else {
-            candidates.push((false, None, "G".to_owned()));
-            let cur_gid = overlapping
-                .iter()
-                .find(|r| Some(r.floor_id) == cur_floor_id)
-                .map(|r| r.group_id);
+            candidates.push((false, None, None, "G".to_owned()));
             let mut siblings: Vec<FloorOverlayRecord> = overlapping
                 .into_iter()
                 .filter(|r| Some(r.floor_id) != cur_floor_id)
@@ -5196,7 +5454,7 @@ impl HybridMinimapTracker {
                 } else {
                     rec.floor_short.clone()
                 };
-                candidates.push((true, Some(rec.floor_id), fname));
+                candidates.push((true, Some(rec.floor_id), Some(rec.group_id), fname));
             }
         }
 
@@ -5208,6 +5466,7 @@ impl HybridMinimapTracker {
         struct LayerCandidate {
             is_ug: bool,
             floor_id: Option<i32>,
+            group_id: Option<i32>,
             floor_name: String,
             ninl: usize,
             wx: f64,
@@ -5215,9 +5474,9 @@ impl HybridMinimapTracker {
             span_w: f64,
             theta_map: f64,
         }
-        let mut best_cand: Option<LayerCandidate> = None;
+        let mut matched_cands: Vec<LayerCandidate> = Vec::new();
 
-        for (c_ug, c_fid, c_fname) in candidates {
+        for (c_ug, c_fid, c_gid, c_fname) in candidates {
             let Some(cell_c_idx) =
                 self.get_or_build_ref_cell(map_id, anchor_x, anchor_y, c_ug, c_fid, -1)
             else {
@@ -5231,31 +5490,20 @@ impl HybridMinimapTracker {
             if ninl < min_cand_ninl {
                 continue;
             }
-            if best_cand.as_ref().is_none_or(|b| ninl > b.ninl) {
-                best_cand = Some(LayerCandidate {
-                    is_ug: c_ug,
-                    floor_id: c_fid,
-                    floor_name: c_fname,
-                    ninl,
-                    wx,
-                    wy,
-                    span_w,
-                    theta_map,
-                });
-            }
+            matched_cands.push(LayerCandidate {
+                is_ug: c_ug,
+                floor_id: c_fid,
+                group_id: c_gid,
+                floor_name: c_fname,
+                ninl,
+                wx,
+                wy,
+                span_w,
+                theta_map,
+            });
         }
 
-        let Some(LayerCandidate {
-            is_ug: c_ug,
-            floor_id: c_fid,
-            floor_name: c_fname,
-            ninl,
-            wx,
-            wy,
-            span_w,
-            theta_map,
-        }) = best_cand
-        else {
+        if matched_cands.is_empty() {
             if cur_ninl >= 10 {
                 self.pending_layer_key = None;
                 self.pending_layer_score = 0;
@@ -5266,20 +5514,31 @@ impl HybridMinimapTracker {
                 }
             }
             return None;
+        }
+
+        matched_cands.sort_by_key(|a| std::cmp::Reverse(a.ninl));
+
+        let empty_prewarped: BTreeMap<i32, (Array2<u8>, Array2<u8>)> = BTreeMap::new();
+        let cone_opt = if self.minimap_mode == MinimapMode::LockDirection {
+            Some(cone_excl)
+        } else {
+            None
         };
 
-        // Photometric veto: if both current & candidate overlays are available and current floor
-        // clearly beats the SIFT candidate on composite ZNCC (e.g. dimmed lower floor bleeding through),
-        // reject the SIFT switch.
-        if cur_is_ug && c_ug && let Some(cur_fid) = cur_floor_id && let Some(cand_fid) = c_fid {
-            let tpl_sz = round_usize_even(span_w * 0.5).clamp(48, 220);
-            let half_ext = 0.5 * span_w;
+        // Unified photometric veto across ALL layer transitions (UG <-> UG, UG -> G, G -> UG).
+        let mut chosen_cand: Option<(LayerCandidate, bool)> = None;
+        for cand in matched_cands {
+            let cand_in_grace = self.is_within_map_m_grace(cand.wx, cand.wy, ts);
+            let req_photo_margin = if cur_is_ug && cand_in_grace { 0.25 } else { 0.05 };
+            let ppu = 0.5_f64;
+            let tpl_sz = round_usize_even(cand.span_w * ppu).clamp(48, 220);
+            let half_ext = (tpl_sz as f64) / (2.0 * ppu);
             let mm_rot_owned;
-            let mm_veto_view = if theta_map.abs() > 0.5 {
+            let mm_veto_view = if cand.theta_map.abs() > 0.5 {
                 let (mh, mw) = mm_gray.dim();
                 let m_rot = get_rotation_matrix_2d(
                     ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
-                    -theta_map,
+                    -cand.theta_map,
                     1.0,
                 );
                 mm_rot_owned = warp_affine_u8(
@@ -5296,26 +5555,188 @@ impl HybridMinimapTracker {
             } else {
                 mm_gray
             };
-            if let Ok(mm_t) = resize_u8(mm_veto_view, tpl_sz, tpl_sz, Interpolation::Area)
-                && let (Some(cur_comp), _, false) =
-                    self.extract_ug_composite_patch(map_id, cur_fid, wx, wy, half_ext, 0.5)
-                && let (Some(cand_comp), _, false) =
-                    self.extract_ug_composite_patch(map_id, cand_fid, wx, wy, half_ext, 0.5)
-                && cur_comp.dim() == (tpl_sz, tpl_sz)
-                && cand_comp.dim() == (tpl_sz, tpl_sz)
+            let Ok(mm_t) = resize_u8(mm_veto_view, tpl_sz, tpl_sz, Interpolation::Area) else {
+                chosen_cand = Some((cand, cand_in_grace));
+                break;
+            };
+            let (base_ann, cone_ann) = self.build_floor_annulus_masks(tpl_sz, cone_opt);
+            let (has_surf, surf, surf_full_zncc, surf_score) = if let (Some(surf), _) = self
+                .tile_cache
+                .extract_local_patch(map_id, cand.wx, cand.wy, half_ext, ppu)
+                && surf.dim() == (tpl_sz, tpl_sz)
             {
-                let mask_full = vec![true; tpl_sz * tpl_sz];
-                if let (Some((cur_z, _, _)), Some((cand_z, _, _))) = (
-                    Self::masked_zncc_and_l1_u8(mm_t.view(), cur_comp.view(), &mask_full),
-                    Self::masked_zncc_and_l1_u8(mm_t.view(), cand_comp.view(), &mask_full),
-                ) && cur_z >= cand_z + 0.15
+                if let Some((sf_z, s_score)) =
+                    Self::score_surface_patch(mm_t.view(), surf.view(), &cone_ann)
                 {
-                    self.pending_layer_key = None;
-                    self.pending_layer_score = 0;
-                    return None;
+                    (true, surf, sf_z, s_score)
+                } else {
+                    (true, surf, 0.0, -1.0)
                 }
+            } else {
+                (false, Array2::<u8>::zeros((tpl_sz, tpl_sz)), 0.0, -1.0)
+            };
+
+            let (allow, effective_in_grace) = if cur_is_ug && cand.is_ug {
+                match (cur_floor_id, cand.floor_id) {
+                    (Some(cur_fid), Some(cand_fid)) => {
+                        let cand_out = self.score_ug_floor_composite(
+                            mm_t.view(),
+                            has_surf,
+                            surf.view(),
+                            &base_ann,
+                            &cone_ann,
+                            map_id,
+                            cand_fid,
+                            cand.group_id,
+                            cand.floor_name.clone(),
+                            cand.wx,
+                            cand.wy,
+                            half_ext,
+                            ppu,
+                            &empty_prewarped,
+                        );
+                        if matches!(cand_out, FloorScoreOutcome::RejectedGeometry) {
+                            (false, cand_in_grace)
+                        } else {
+                            let cur_out = self.score_ug_floor_composite(
+                                mm_t.view(),
+                                has_surf,
+                                surf.view(),
+                                &base_ann,
+                                &cone_ann,
+                                map_id,
+                                cur_fid,
+                                cur_gid,
+                                self.fsm.floor_name.clone(),
+                                cand.wx,
+                                cand.wy,
+                                half_ext,
+                                ppu,
+                                &empty_prewarped,
+                            );
+                            match (cur_out, cand_out) {
+                                (
+                                    FloorScoreOutcome::Scored(cur_ev),
+                                    FloorScoreOutcome::Scored(cand_ev),
+                                ) => (
+                                    cand_ev.full_zncc >= 0.30
+                                        && cand_ev.score >= cur_ev.score + req_photo_margin,
+                                    cand_in_grace,
+                                ),
+                                (
+                                    FloorScoreOutcome::Scored(cur_ev),
+                                    FloorScoreOutcome::Unavailable,
+                                ) => (cur_ev.full_zncc < 0.35, cand_in_grace),
+                                (
+                                    FloorScoreOutcome::RejectedGeometry,
+                                    FloorScoreOutcome::Scored(cand_ev),
+                                ) => (cand_ev.full_zncc >= 0.30, false),
+                                (
+                                    FloorScoreOutcome::Unavailable,
+                                    FloorScoreOutcome::Scored(cand_ev),
+                                ) => (cand_ev.full_zncc >= 0.30, cand_in_grace),
+                                (
+                                    FloorScoreOutcome::RejectedGeometry,
+                                    FloorScoreOutcome::Unavailable,
+                                ) => (true, false),
+                                (
+                                    FloorScoreOutcome::Unavailable,
+                                    FloorScoreOutcome::Unavailable,
+                                ) => (true, cand_in_grace),
+                                (_, FloorScoreOutcome::RejectedGeometry) => (false, cand_in_grace),
+                            }
+                        }
+                    }
+                    _ => (true, cand_in_grace),
+                }
+            } else if cur_is_ug && !cand.is_ug {
+                if let Some(cur_fid) = cur_floor_id {
+                    let cur_out = self.score_ug_floor_composite(
+                        mm_t.view(),
+                        has_surf,
+                        surf.view(),
+                        &base_ann,
+                        &cone_ann,
+                        map_id,
+                        cur_fid,
+                        cur_gid,
+                        self.fsm.floor_name.clone(),
+                        cand.wx,
+                        cand.wy,
+                        half_ext,
+                        ppu,
+                        &empty_prewarped,
+                    );
+                    match cur_out {
+                        FloorScoreOutcome::Scored(cur_ev) if has_surf => (
+                            surf_full_zncc >= 0.35 && surf_score >= cur_ev.score + req_photo_margin,
+                            cand_in_grace,
+                        ),
+                        FloorScoreOutcome::RejectedGeometry => (true, false),
+                        _ => (true, cand_in_grace),
+                    }
+                } else {
+                    (true, cand_in_grace)
+                }
+            } else if !cur_is_ug && cand.is_ug {
+                if let Some(cand_fid) = cand.floor_id {
+                    let cand_out = self.score_ug_floor_composite(
+                        mm_t.view(),
+                        has_surf,
+                        surf.view(),
+                        &base_ann,
+                        &cone_ann,
+                        map_id,
+                        cand_fid,
+                        cand.group_id,
+                        cand.floor_name.clone(),
+                        cand.wx,
+                        cand.wy,
+                        half_ext,
+                        ppu,
+                        &empty_prewarped,
+                    );
+                    match cand_out {
+                        FloorScoreOutcome::RejectedGeometry => (false, cand_in_grace),
+                        FloorScoreOutcome::Scored(cand_ev) if has_surf => (
+                            cand_ev.eligible_from_surface && cand_ev.score >= surf_score + 0.05,
+                            cand_in_grace,
+                        ),
+                        _ => (true, cand_in_grace),
+                    }
+                } else {
+                    (true, cand_in_grace)
+                }
+            } else {
+                (true, cand_in_grace)
+            };
+
+            if allow {
+                chosen_cand = Some((cand, effective_in_grace));
+                break;
             }
         }
+
+        let Some((
+            LayerCandidate {
+                is_ug: c_ug,
+                floor_id: c_fid,
+                group_id: _,
+                floor_name: c_fname,
+                ninl,
+                wx,
+                wy,
+                span_w,
+                theta_map,
+            },
+            chosen_in_grace,
+        )) = chosen_cand
+        else {
+            // SIFT matched only photometrically-vetoed candidates: clear pending streak.
+            self.pending_layer_key = None;
+            self.pending_layer_score = 0;
+            return None;
+        };
 
         let lkey = (c_ug, c_fid, c_fname.clone());
         if self.pending_layer_key.as_ref() == Some(&lkey) {
@@ -5325,11 +5746,14 @@ impl HybridMinimapTracker {
             self.pending_layer_score = 2;
         }
 
-        let in_grace = self.is_within_map_m_grace(anchor_x, anchor_y, ts);
-        let immediate_resume_switch = !(cur_is_ug && in_grace) && was_resumed && cur_ninl == 0 && ninl >= 13;
-        if !(self.pending_layer_score >= 3 || immediate_resume_switch) {
+        let req_score = if cur_is_ug && chosen_in_grace { 6 } else { 3 };
+        let immediate_resume_switch =
+            !(cur_is_ug && chosen_in_grace) && was_resumed && cur_ninl == 0 && ninl >= 13;
+        if !(self.pending_layer_score >= req_score || immediate_resume_switch) {
             return None;
         }
+
+        self.map_m_floor_grace_until_ts = None;
 
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
@@ -6063,7 +6487,6 @@ impl HybridMinimapTracker {
         underground_overlay: Option<UndergroundOverlayInput<'_>>,
     ) -> CvResult<MinimapPose> {
         self.last_match_ms = 0.0;
-        self.anchored_while_map_m_open = false;
         if let Some(ps) = self.pause_start_ts {
             if (ts - ps) >= 1.2 {
                 self.long_pause_pending = true;
@@ -6135,7 +6558,10 @@ impl HybridMinimapTracker {
         }
 
         let mm_gray = mm_gray_opt.expect("valid gate implies non-empty minimap");
-        self.anchored_while_map_m_open = false;
+        if self.anchored_while_map_m_open {
+            self.anchored_while_map_m_open = false;
+            self.map_m_floor_grace_until_ts = Some(ts + 2.5);
+        }
 
         // 2. Extract 360 headings
         self.update_headings_from_color(
@@ -6411,7 +6837,7 @@ impl HybridMinimapTracker {
             && self.minimap_mode == MinimapMode::LockDirection
             && !self.just_resumed_from_pause
             && !self.long_pause_pending
-            && self.consecutive_sift_misses == 0
+            && (self.consecutive_sift_misses == 0 || is_ug)
             && self.pending_layer_score == 0
         {
             let want_z0_fast =
@@ -6431,6 +6857,11 @@ impl HybridMinimapTracker {
                     self.get_or_build_ref_cell(map_id, anchor_x, anchor_y, is_ug, floor_id, -1);
             }
             self.sift_interframe_budget -= 1;
+            let fast_min_corr = if is_ug && self.consecutive_sift_misses >= 2 {
+                self.config.interframe_sobel_min_corr.max(0.52)
+            } else {
+                self.config.interframe_sobel_min_corr
+            };
             if let Some(cf_idx) = cell_fast {
                 let fast_res = self.match_sobel_fast(
                     mm_gray,
@@ -6443,7 +6874,7 @@ impl HybridMinimapTracker {
                     Some(cone_excl),
                 );
                 if let Some((wx, wy, sc)) = fast_res
-                    && sc >= self.config.interframe_sobel_min_corr
+                    && sc >= fast_min_corr
                     && (wx - anchor_x).hypot(wy - anchor_y) <= 24.0
                 {
                     self.last_zoom_tier = z_tier_fast;
@@ -6588,8 +7019,10 @@ impl HybridMinimapTracker {
             && self.config.enable_auto_layer
             && ((sift_res.is_none()
                 && (self.just_resumed_from_pause
-                    || self.consecutive_sift_misses >= 1
-                    || self.pending_layer_score > 0))
+                    || self.pending_layer_score > 0
+                    || self.consecutive_sift_misses == 1
+                    || (self.consecutive_sift_misses >= 2
+                        && self.layer_probe_tick.is_multiple_of(6))))
                 || (self.layer_probe_tick.is_multiple_of(12) && cur_ninl < 10))
         {
             cell_cache_dirty = true;
@@ -6752,37 +7185,114 @@ impl HybridMinimapTracker {
 
         // 5D. Safe Relocating Guard + Tier-3 Full-Teyvat Global Auto-Relocate
         if self.config.enable_relocating_guard && self.long_pause_pending {
-            let strict_sobel = if let Some(c_idx) = cell_opt
-                && self.span_confirmed
-            {
+            let mut strict_sobel_cand: Option<(f64, f64, f64, f64, f64)> = None;
+            if let Some(c_idx) = cell_opt {
                 let is_fv = self.minimap_mode == MinimapMode::FollowView;
-                self.match_sobel_fast(
-                    mm_gray,
-                    c_idx,
-                    anchor_x,
-                    anchor_y,
-                    self.confirmed_span_world,
-                    24.0,
-                    if is_fv { -self.map_rotation_deg } else { 0.0 },
-                    if is_fv {
-                        Some(0.0)
+                let pre_rot = if is_fv { -self.map_rotation_deg } else { 0.0 };
+                let cone_h = if is_fv {
+                    Some(0.0)
+                } else {
+                    self.cone_mask_heading()
+                };
+                if !is_ug {
+                    if self.span_confirmed
+                        && let Some((wx, wy, sc)) = self.match_sobel_fast(
+                            mm_gray,
+                            c_idx,
+                            anchor_x,
+                            anchor_y,
+                            self.confirmed_span_world,
+                            24.0,
+                            pre_rot,
+                            cone_h,
+                        )
+                        && sc >= 0.58
+                    {
+                        strict_sobel_cand =
+                            Some((wx, wy, sc, self.confirmed_span_world, 10.0 + sc));
+                    }
+                } else if let Some(fid) = floor_id {
+                    let probe_spans: &[f64] = if self.span_confirmed {
+                        &[self.confirmed_span_world]
                     } else {
+                        &[180.0, 360.0]
+                    };
+                    let cone_mask_opt = if self.minimap_mode == MinimapMode::LockDirection {
                         self.cone_mask_heading()
-                    },
-                )
-            } else {
-                None
-            };
+                    } else {
+                        None
+                    };
+                    let sobel_min_req = self.config.sobel_min_corr;
+                    for direct_anchor in [false, true] {
+                        if direct_anchor && strict_sobel_cand.is_some() {
+                            break;
+                        }
+                        for &p_span in probe_spans {
+                            let (wx, wy, sc, strict_gate) = if direct_anchor {
+                                (anchor_x, anchor_y, 0.0_f64, true)
+                            } else {
+                                let Some((wx, wy, sc)) = self.match_sobel_fast(
+                                    mm_gray, c_idx, anchor_x, anchor_y, p_span, 24.0, pre_rot,
+                                    cone_h,
+                                ) else {
+                                    continue;
+                                };
+                                if sc < sobel_min_req {
+                                    continue;
+                                }
+                                if self.span_confirmed && sc >= 0.58 {
+                                    let rank = 10.0 + sc;
+                                    if strict_sobel_cand.is_none_or(|b| rank > b.4) {
+                                        strict_sobel_cand = Some((wx, wy, sc, p_span, rank));
+                                    }
+                                    continue;
+                                }
+                                (wx, wy, sc, false)
+                            };
+                            if let FloorScoreOutcome::Scored(ev) = self.score_ug_floor_at_span(
+                                mm_gray,
+                                map_id,
+                                fid,
+                                wx,
+                                wy,
+                                p_span,
+                                cone_mask_opt,
+                            ) {
+                                let passes = if strict_gate {
+                                    ev.full_zncc >= 0.48
+                                        && ev.in_zncc >= 0.45
+                                        && ev.in_l1 <= 40.0
+                                        && ev.score >= 0.20
+                                } else {
+                                    ev.full_zncc >= 0.45
+                                        && ev.in_zncc >= 0.40
+                                        && ev.in_l1 <= 45.0
+                                        && ev.score >= 0.15
+                                };
+                                if passes && strict_sobel_cand.is_none_or(|b| ev.score > b.4) {
+                                    let eff_sc = if direct_anchor {
+                                        ev.full_zncc.clamp(0.45, 0.95)
+                                    } else {
+                                        sc
+                                    };
+                                    strict_sobel_cand = Some((wx, wy, eff_sc, p_span, ev.score));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
-            if let Some((wx, wy, sc)) = strict_sobel
-                && sc >= 0.58
-            {
+            if let Some((wx, wy, sc, matched_span, _)) = strict_sobel_cand {
                 self.long_pause_pending = false;
                 self.relocate_tier2_left = 0;
                 self.just_resumed_from_pause = false;
                 self.motion_fallback_frames = 0;
                 self.global_vote_bins.clear();
                 self.global_query_count = 0;
+                if !self.span_confirmed {
+                    self.update_zoom_from_span(matched_span);
+                }
                 let meas = PoseMeasurement {
                     found: true,
                     map_id: Some(map_id),
@@ -6838,16 +7348,13 @@ impl HybridMinimapTracker {
 
         // 6. Secondary Fallback: Fast Zero-Mean Sobel
         // Underground pure-overlay Sobel maps carry strong artificial alpha-boundary cliffs;
-        // after 2+ consecutive SIFT misses, only accept high-confidence local Sobel locks
-        // (matching 5D `strict_sobel` 0.58) so sparse caves don't walk off-target on weak edges.
+        // after 2+ consecutive SIFT misses, require either high Sobel (>= 0.58) or
+        // photometric verification via eval_ug_composite_zncc so sparse caves still track
+        // smoothly (e.g. 0.38..0.57) while rejecting weak false alpha-cliff locks.
         let ug_strict_sobel = is_ug && self.consecutive_sift_misses >= 2;
-        let sobel_search_rad = if ug_strict_sobel { 18.0 } else { 42.0 };
-        let sobel_min_req = if ug_strict_sobel {
-            self.config.sobel_min_corr.max(0.58)
-        } else {
-            self.config.sobel_min_corr
-        };
-        let mut sobel_res: Option<(f64, f64, f64)> = None;
+        let sobel_search_rad = if ug_strict_sobel { 24.0 } else { 42.0 };
+        let sobel_min_req = self.config.sobel_min_corr;
+        let mut sobel_res: Option<(f64, f64, f64, f64)> = None;
         if let Some(c_idx) = cell_opt {
             let probe_spans: &[f64] = if self.span_confirmed {
                 &[self.confirmed_span_world]
@@ -6862,7 +7369,7 @@ impl HybridMinimapTracker {
                 self.cone_mask_heading()
             };
             for &p_span in probe_spans {
-                if let Some(cand_s) = self.match_sobel_fast(
+                if let Some((wx, wy, sc)) = self.match_sobel_fast(
                     mm_gray,
                     c_idx,
                     anchor_x,
@@ -6871,18 +7378,65 @@ impl HybridMinimapTracker {
                     sobel_search_rad,
                     pre_rot,
                     cone_h,
-                ) && sobel_res.is_none_or(|b| cand_s.2 > b.2)
+                ) && sobel_res.is_none_or(|b| sc > b.2)
                 {
-                    sobel_res = Some(cand_s);
-                    if !self.span_confirmed && cand_s.2 >= sobel_min_req {
-                        self.confirmed_span_world = p_span;
-                    }
+                    sobel_res = Some((wx, wy, sc, p_span));
                 }
             }
         }
-        if let Some((wx, wy, sc)) = sobel_res
+        let sobel_accepted = if let Some((wx, wy, sc, matched_span)) = sobel_res
             && sc >= sobel_min_req
         {
+            if !ug_strict_sobel || sc >= self.config.sobel_min_corr.max(0.58) {
+                true
+            } else if let Some(fid) = floor_id {
+                let eval_rot = if self.minimap_mode == MinimapMode::FollowView {
+                    self.map_rotation_deg
+                } else {
+                    0.0
+                };
+                match self.eval_ug_composite_zncc(
+                    mm_gray,
+                    map_id,
+                    fid,
+                    wx,
+                    wy,
+                    matched_span,
+                    eval_rot,
+                ) {
+                    Some(cand_z) if cand_z >= 0.45 => {
+                        if (wx - anchor_x).hypot(wy - anchor_y) > 8.0 {
+                            let cur_span = if self.span_confirmed {
+                                self.confirmed_span_world
+                            } else {
+                                matched_span
+                            };
+                            self.eval_ug_composite_zncc(
+                                mm_gray,
+                                map_id,
+                                fid,
+                                anchor_x,
+                                anchor_y,
+                                cur_span,
+                                eval_rot,
+                            )
+                            .is_none_or(|cz| cz < cand_z + 0.08)
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if sobel_accepted && let Some((wx, wy, sc, matched_span)) = sobel_res {
+            if !self.span_confirmed {
+                self.confirmed_span_world = matched_span;
+            }
             self.motion_fallback_frames = 0;
             self.view_heading = if self.minimap_mode == MinimapMode::FollowView {
                 Some(wrap_angle_360(-self.map_rotation_deg))
@@ -6925,6 +7479,18 @@ impl HybridMinimapTracker {
                 )
             {
                 should_bc = true;
+            }
+            if is_ug
+                && acc
+                && sc >= 0.52
+                && self.minimap_mode == MinimapMode::LockDirection
+                && self.span_confirmed
+                && self.config.enable_interframe_sobel
+                && !self.just_resumed_from_pause
+                && !self.long_pause_pending
+                && self.pending_layer_score == 0
+            {
+                self.sift_interframe_budget = 1;
             }
             self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
             return Ok(self.build_pose(
@@ -7014,6 +7580,37 @@ impl HybridMinimapTracker {
 
         self.ensure_phase_keyframe_ready();
         let curr_phase = self.prepare_phase_patch(mm_gray, Some(cone_excl));
+
+        if is_ug
+            && self.motion_fallback_frames >= self.config.max_phase_fallback_frames
+            && let Some(fid) = floor_id
+        {
+            let span_w = if self.span_confirmed {
+                self.confirmed_span_world
+            } else {
+                self.span_for_regime(self.zoom_regime)
+            };
+            let cone_mask_opt = if self.minimap_mode == MinimapMode::LockDirection {
+                self.cone_mask_heading()
+            } else {
+                None
+            };
+            if let FloorScoreOutcome::Scored(ev) = self.score_ug_floor_at_span(
+                mm_gray,
+                map_id,
+                fid,
+                anchor_x,
+                anchor_y,
+                span_w,
+                cone_mask_opt,
+            ) && ev.full_zncc >= 0.48
+                && ev.in_zncc >= 0.45
+                && ev.in_l1 <= 40.0
+                && ev.score >= 0.20
+            {
+                self.motion_fallback_frames = 0;
+            }
+        }
 
         if self.motion_fallback_frames >= self.config.max_phase_fallback_frames {
             self.clear_phase_keyframe();
@@ -9755,5 +10352,497 @@ mod tests {
             cur_z >= jump_z + 0.20,
             "expected true anchor ZNCC ({cur_z:.3}) >= 40w jump ZNCC ({jump_z:.3}) + 0.20"
         );
+    }
+
+    #[test]
+    fn ug_sobel_with_sift_misses_accepts_photometrically_verified_match_and_rejects_false_jump() {
+        let tmp = TempDirGuard::new("gh_mt_ug_sobel_zncc");
+        let surf_raster = build_textured_gray(1024, 1024, 0.04, 0.04, 0.0);
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+
+        let mm_json = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 144,
+                        "map_id": 2,
+                        "name": "Stacked Bureau",
+                        "floors": [{
+                            "id": 185,
+                            "floor_name": "B1",
+                            "floor_short": "B1",
+                            "index": 0,
+                            "overlay": {"url": "https://x/185.png", "l_x": 800.0, "l_y": 800.0, "r_x": 1248.0, "r_y": 1248.0}
+                        }]
+                    }]
+                }
+            }
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(mm_json).unwrap());
+
+        let mut base = Array2::<u8>::from_elem((448, 448), 55);
+        for y in 0..448usize {
+            for x in 0..448usize {
+                let dx = x as f64 - 224.0;
+                let dy = y as f64 - 224.0;
+                let ring = ((dx * 0.14).sin() + (dy * 0.11).cos()) * 22.0;
+                base[[y, x]] = (70.0 + ring).clamp(25.0, 230.0) as u8;
+            }
+        }
+        draw_filled_circle_u8(&mut base, 204, 200, 10, 235);
+        draw_filled_circle_u8(&mut base, 248, 234, 8, 200);
+        // Leave left half of the map transparent so pure_patch sees an artificial alpha cliff
+        // while the live minimap blends dimmed surface (`0.38x`) underneath (mirroring real caves).
+        let png_185 = make_rgba_png_from_fn(448, 448, |x, y| {
+            let v = base[[y as usize, x as usize]];
+            if x >= 210 {
+                [v, v, v, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+        let mut overlays = HashMap::new();
+        overlays.insert((2, 144, 185), png_185);
+
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.sift_min_inliers = 999; // Force SIFT miss cleanly.
+        cfg.enable_interframe_sobel = false;
+        cfg.enable_auto_layer = false;
+
+        let mut tracker = HybridMinimapTracker::new(cache, cfg)
+            .unwrap()
+            .with_multimap_db(db)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays }));
+        tracker
+            .set_map_m_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", Some(10.0))
+            .unwrap();
+        tracker.span_confirmed = true;
+        tracker.confirmed_span_world = 180.0;
+        tracker.consecutive_sift_misses = 2; // Triggers `ug_strict_sobel`.
+
+        let (patch_185, _, _) = tracker.extract_ug_composite_patch(2, 185, 1024.0, 1024.0, 90.0, 1.0);
+        let mm_raw = resize_u8(patch_185.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+        let mut mm_noisy = mm_raw.clone();
+        for (px, py) in [(66i32, 74i32), (154, 72), (146, 152), (70, 148), (112, 54), (160, 118)] {
+            draw_filled_circle_u8(&mut mm_noisy, px, py, 7, 245);
+            draw_filled_circle_u8(&mut mm_noisy, px, py, 4, 25);
+        }
+        let mm_bgr = make_circular_minimap_from_gray(mm_noisy.view());
+
+        let pose_ok = tracker
+            .step_array3(Some(mm_bgr.view()), Some(10.1), None)
+            .unwrap();
+        assert_eq!(pose_ok.state, TrackerState::Tracking);
+        assert_eq!(
+            pose_ok.match_method, "hd_sobel",
+            "expected photometric ZNCC verification to accept genuine underground Sobel match even with noisy gradients (< 0.58) and consecutive_sift_misses >= 2, got {}",
+            pose_ok.match_method
+        );
+        assert!(
+            pose_ok.confidence < 0.58,
+            "test fixture must exercise 0.34..0.58 Sobel band (got conf={:.3})",
+            pose_ok.confidence
+        );
+        assert!(pose_ok.should_broadcast_web);
+        let err = (pose_ok.world_x.unwrap() - 1024.0).hypot(pose_ok.world_y.unwrap() - 1024.0);
+        assert!(err < 4.0, "expected true anchor lock (<4w), got err={err:.2}w");
+
+        // Now present a non-matching orthogonal/checkerboard frame while consecutive_sift_misses >= 2:
+        // even if synthetic edges correlate on Sobel, composite ZNCC (< 0.45) must reject it.
+        tracker.consecutive_sift_misses = 2;
+        tracker.sift_interframe_budget = 0;
+        let mm_wrong = Array2::from_shape_fn((218, 218), |(y, x)| {
+            let rx = (x as isize - 109) as f64;
+            let ry = (y as isize - 109) as f64;
+            if rx.abs() < 42.0 && ry.abs() < 42.0 {
+                210
+            } else {
+                45
+            }
+        });
+        let mm_wrong_bgr = make_circular_minimap_from_gray(mm_wrong.view());
+        let pose_rej = tracker
+            .step_array3(Some(mm_wrong_bgr.view()), Some(10.2), None)
+            .unwrap();
+        assert_ne!(
+            pose_rej.match_method, "hd_sobel",
+            "expected mismatched underground frame to be rejected by photometric ZNCC gate"
+        );
+        assert!(!pose_rej.should_broadcast_web);
+    }
+
+    #[test]
+    fn verify_active_floor_composite_rejects_dimmed_bright_upper_cloud_overlay() {
+        let tmp = TempDirGuard::new("gh_mt_bright_cloud");
+        let surf_raster = build_textured_gray(1024, 1024, 0.19, 0.23, 0.5);
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+
+        let mm_json = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 233,
+                        "map_id": 2,
+                        "name": "Cloud Palace",
+                        "floors": [
+                            {
+                                "id": 342,
+                                "floor_name": "L1",
+                                "floor_short": "L1",
+                                "index": 0,
+                                "overlay": {"url": "https://x/342.png", "l_x": 924.0, "l_y": 924.0, "r_x": 1124.0, "r_y": 1124.0}
+                            },
+                            {
+                                "id": 338,
+                                "floor_name": "L5",
+                                "floor_short": "L5",
+                                "index": 1,
+                                "overlay": {"url": "https://x/338.png", "l_x": 924.0, "l_y": 924.0, "r_x": 1124.0, "r_y": 1124.0}
+                            }
+                        ]
+                    }]
+                }
+            }
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(mm_json).unwrap());
+
+        // Upper floor 342: bright cloud ring (~215) with transparent center (±14 px around center).
+        let png_342 = make_rgba_png_from_fn(200, 200, |x, y| {
+            let dx = x as isize - 100;
+            let dy = y as isize - 100;
+            if dx.abs() <= 14 && dy.abs() <= 14 {
+                [215, 215, 215, 0]
+            } else {
+                let v = (212 + ((x * 3 + y * 5) % 8)) as u8;
+                [v, v, v, 255]
+            }
+        });
+        // Active lower floor 338: darker rich texture (~150) covering the player center.
+        let pat_338 = build_textured_gray(200, 200, 0.31, 0.27, 0.8);
+        let png_338 = make_rgba_png_from_fn(200, 200, |x, y| {
+            let v = ((pat_338[[y as usize, x as usize]] as f64) * 0.75 + 45.0).round() as u8;
+            [v, v, v, 255]
+        });
+
+        let mut overlays = HashMap::new();
+        overlays.insert((2, 233, 342), png_342);
+        overlays.insert((2, 233, 338), png_338);
+
+        let mut tracker = HybridMinimapTracker::new(cache, MinimapTrackerConfig::production_defaults())
+            .unwrap()
+            .with_multimap_db(db)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays }));
+        tracker.span_confirmed = true;
+        tracker.confirmed_span_world = 180.0;
+
+        // Live minimap on floor 338: true 338 in center, dimmed perimeter (~130) mimicking clouds
+        // above lower floor rather than native 215 brightness of floor 342.
+        let (patch_338, _, _) =
+            tracker.extract_ug_composite_patch(2, 338, 1024.0, 1024.0, 90.0, 1.0);
+        let mut mm_338 = patch_338.unwrap();
+        for y in 0..180 {
+            for x in 0..180 {
+                let d = ((x as f64 - 90.0).powi(2) + (y as f64 - 90.0).powi(2)).sqrt();
+                if d > 22.0 && d < 75.0 {
+                    // Dimmed bright upper cloud correlation (~130 mean instead of 215).
+                    mm_338[[y, x]] =
+                        ((mm_338[[y, x]] as f64) * 0.45 + 62.0 + ((x + y) % 6) as f64).round()
+                            as u8;
+                }
+            }
+        }
+
+        tracker
+            .fsm
+            .set_anchor(2, 1024.0, 1024.0, 1.0, true, Some(338), "L5")
+            .unwrap();
+        for k in 0..5 {
+            assert!(!tracker.verify_active_floor_composite(
+                mm_338.view(),
+                2,
+                1024.0,
+                1024.0,
+                None,
+                1.2 + k as f64 * 0.2,
+                false,
+            ));
+        }
+        assert_eq!(tracker.fsm.floor_id, Some(338));
+    }
+
+    #[test]
+    fn map_m_grace_survives_long_map_open_and_paimon_fade_until_first_valid_minimap() {
+        let tmp = TempDirGuard::new("gh_mt_long_map_grace");
+        let mut tracker = HybridMinimapTracker::new(
+            make_empty_cache(&tmp.0),
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap();
+
+        tracker
+            .set_map_m_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", Some(10.0))
+            .unwrap();
+        assert!(tracker.anchored_while_map_m_open);
+
+        // Long Map M open (18s) + fade-out Paimon-hidden pause frames must NOT burn grace early.
+        let _ = tracker.pause(Some(28.0), "map_m_open", 0.0).unwrap();
+        let _ = tracker.pause(Some(31.0), "paimon_hidden", 0.0).unwrap();
+
+        // An invalid fade-in frame (flat blank -> fails gate) still keeps grace armed.
+        let blank_bgr = Array3::<u8>::from_elem((218, 218, 3), 240);
+        let _ = tracker
+            .step_array3(Some(blank_bgr.view()), Some(32.0), None)
+            .unwrap();
+        assert!(tracker.anchored_while_map_m_open);
+
+        // First valid minimap frame at t=33.0 consumes the pending flag and arms 2.5s live grace.
+        let mm_pat = build_textured_gray(218, 218, 0.23, 0.19, 0.4);
+        let mm_bgr = make_circular_minimap_from_gray(mm_pat.view());
+        let _ = tracker
+            .step_array3(Some(mm_bgr.view()), Some(33.0), None)
+            .unwrap();
+        assert!(!tracker.anchored_while_map_m_open);
+        assert!(tracker.is_within_map_m_grace(1024.0, 1024.0, 35.0));
+        assert!(!tracker.is_within_map_m_grace(1024.0, 1024.0, 36.0));
+    }
+
+    #[test]
+    fn ug_photometric_eval_works_on_odd_span_and_rejects_transparent_center() {
+        let tmp = TempDirGuard::new("gh_mt_odd_span_center");
+        let surf_raster = build_textured_gray(1024, 1024, 0.17, 0.29, 0.1);
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let mm_json = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 144,
+                        "map_id": 2,
+                        "name": "Cave",
+                        "floors": [{
+                            "id": 185,
+                            "floor_name": "B1",
+                            "floor_short": "B1",
+                            "index": 0,
+                            "overlay": {"url": "https://x/185.png", "l_x": 924.0, "l_y": 924.0, "r_x": 1124.0, "r_y": 1124.0}
+                        }]
+                    }]
+                }
+            }
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(mm_json).unwrap());
+        let pat_185 = build_textured_gray(200, 200, 0.35, 0.25, 1.1);
+        let png_185 = make_rgba_png_from_fn(200, 200, |x, y| {
+            let v = pat_185[[y as usize, x as usize]];
+            [v, v, v, 255]
+        });
+        let mut overlays = HashMap::new();
+        overlays.insert((2, 144, 185), png_185);
+        let mut tracker = HybridMinimapTracker::new(cache, MinimapTrackerConfig::production_defaults())
+            .unwrap()
+            .with_multimap_db(db)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays }));
+
+        // span_w = 182.0 => half = 91.0 (odd!) whereas tpl_sz = round_usize_even(91.0) = 92 (even).
+        let (comp_opt, _, _) =
+            tracker.extract_ug_composite_patch(2, 185, 1024.0, 1024.0, 92.0, 0.5);
+        let mm_182 = resize_u8(comp_opt.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+        let z_odd = tracker
+            .eval_ug_composite_zncc(mm_182.view(), 2, 185, 1024.0, 1024.0, 182.0, 0.0)
+            .expect("odd-half span must match tpl_sz instead of silently returning None");
+        assert!(z_odd > 0.85, "expected high ZNCC on matching patch, got {z_odd:.3}");
+
+        // Tight center_hit: transparent ±4 px center rejects, >=25% opaque center accepts.
+        let mut fa_void = Array2::<u8>::from_elem((92, 92), 255);
+        for y in 41..=51 {
+            for x in 41..=51 {
+                fa_void[[y, x]] = 0;
+            }
+        }
+        assert!(!HybridMinimapTracker::alpha_passes_center_hit(fa_void.view(), 0.5));
+
+        let mut fa_corridor = Array2::<u8>::zeros((92, 92));
+        for y in 42..=50 {
+            for x in 44..=48 {
+                fa_corridor[[y, x]] = 255;
+            }
+        }
+        assert!(HybridMinimapTracker::alpha_passes_center_hit(fa_corridor.view(), 0.5));
+    }
+
+    #[test]
+    fn ug_relocating_guard_exits_via_photometric_sobel_after_map_m_anchor_without_confirmed_span() {
+        let tmp = TempDirGuard::new("gh_mt_5d_ug_photometric");
+        let surf_raster = build_textured_gray(1024, 1024, 0.21, 0.17, 0.2);
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let mm_json = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 144,
+                        "map_id": 2,
+                        "name": "Cave",
+                        "floors": [{
+                            "id": 185,
+                            "floor_name": "B1",
+                            "floor_short": "B1",
+                            "index": 0,
+                            "overlay": {"url": "https://x/185.png", "l_x": 800.0, "l_y": 800.0, "r_x": 1248.0, "r_y": 1248.0}
+                        }]
+                    }]
+                }
+            }
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(mm_json).unwrap());
+        let pat_185 = build_textured_gray(448, 448, 0.14, 0.11, 1.3);
+        let png_185 = make_rgba_png_from_fn(448, 448, |x, y| {
+            let v = pat_185[[y as usize, x as usize]];
+            if (120..=328).contains(&x) && (120..=328).contains(&y) {
+                [v, v, v, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+        let mut overlays = HashMap::new();
+        overlays.insert((2, 144, 185), png_185);
+
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.sift_min_inliers = 999; // Force SIFT miss cleanly.
+        cfg.enable_interframe_sobel = false;
+        cfg.enable_auto_layer = false;
+
+        let mut tracker = HybridMinimapTracker::new(cache, cfg)
+            .unwrap()
+            .with_multimap_db(db)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays }));
+        tracker
+            .set_map_m_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", Some(10.0))
+            .unwrap();
+        assert!(!tracker.span_confirmed);
+        let _ = tracker.pause(Some(10.5), "map_m_open", 0.0).unwrap();
+        let _ = tracker.pause(Some(12.5), "map_m_open", 0.0).unwrap();
+        assert!(tracker.long_pause_pending);
+
+        // 1. Mismatched frame must keep tracker in `relocating_hold` without broadcasting.
+        let mm_wrong = Array2::from_shape_fn((218, 218), |(y, x)| {
+            if (x as isize - 109).abs() < 42 && (y as isize - 109).abs() < 42 {
+                215
+            } else {
+                35
+            }
+        });
+        let mm_wrong_bgr = make_circular_minimap_from_gray(mm_wrong.view());
+        let p_hold = tracker
+            .step_array3(Some(mm_wrong_bgr.view()), Some(13.0), None)
+            .unwrap();
+        assert_eq!(p_hold.match_method, "relocating_hold");
+        assert!(tracker.long_pause_pending);
+        assert!(!p_hold.should_broadcast_web);
+
+        // 2. Genuine matching underground frame (city span 180w) exits `relocating_hold` even
+        // while `span_confirmed == false`, confirming zoom span and locking within 4w.
+        let (patch_185, _, _) =
+            tracker.extract_ug_composite_patch(2, 185, 1024.0, 1024.0, 90.0, 1.0);
+        let mm_ok = resize_u8(patch_185.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+        let mm_ok_bgr = make_circular_minimap_from_gray(mm_ok.view());
+        let p_ok = tracker
+            .step_array3(Some(mm_ok_bgr.view()), Some(13.1), None)
+            .unwrap();
+        assert_eq!(p_ok.match_method, "hd_sobel");
+        assert!(!tracker.long_pause_pending);
+        assert!(tracker.span_confirmed);
+        let err = (p_ok.world_x.unwrap() - 1024.0).hypot(p_ok.world_y.unwrap() - 1024.0);
+        assert!(err < 4.0, "expected <4w error on Step 5D UG recovery, got {err:.2}w");
     }
 }

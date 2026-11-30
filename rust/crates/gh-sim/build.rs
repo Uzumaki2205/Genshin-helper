@@ -187,6 +187,13 @@ fn hash_qa_sources(manifest_dir: &Path) -> String {
         collect_dir_files(&kdir.join("src"), repo_root, &mut files, &mut dirs_seen);
     }
 
+    files.retain(|(rel, _)| {
+        !rel.starts_with("assets/icons/")
+            && !matches!(
+                rel.as_str(),
+                "rust/crates/gh-sim/src/frames.rs" | "rust/crates/gh-sim/src/web_bench.rs"
+            )
+    });
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
 

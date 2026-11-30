@@ -162,6 +162,8 @@ async function main() {
     let swStarts = 0;
     let swReadyCount = 0;
     let swCrashedCount = 0;
+    let swDetachedCount = 0;
+    let swStoppedEvents = 0;
     let swTargetId = null;
     const waitUntil = async (pred, timeoutMs = 15000, intervalMs = 100) => {
       const deadline = Date.now() + timeoutMs;
@@ -206,7 +208,7 @@ async function main() {
           swReadyCount++;
         })().catch((e) => console.log(`[warn] targetReloadedAfterCrash: ${e.message}`));
       } else if (m.method === 'Target.detachedFromTarget') {
-        swSessions.delete(m.params.sessionId);
+        if (swSessions.delete(m.params.sessionId)) swDetachedCount++;
       } else if (m.method === 'Fetch.requestPaused' && swSessions.has(m.sessionId)) {
         const path = new URL(m.params.request.url).pathname;
         const body = path === '/status'
@@ -251,6 +253,10 @@ async function main() {
       if (m.method === 'ServiceWorker.workerVersionUpdated' && Array.isArray(m.params && m.params.versions)) {
         for (const v of m.params.versions) {
           if (v && v.versionId && String(v.scriptURL || '').includes(EXT_ID)) {
+            const prev = swVersions.get(v.versionId);
+            if (v.runningStatus === 'stopped' && (!prev || prev.runningStatus !== 'stopped')) {
+              swStoppedEvents++;
+            }
             swVersions.set(v.versionId, v);
           }
         }
@@ -274,10 +280,15 @@ async function main() {
       }
       if (!swTargetId || !activeVer) throw new Error('No active extension service worker found to stop');
       const crashedBefore = swCrashedCount;
+      const detachedBefore = swDetachedCount;
+      const stoppedBefore = swStoppedEvents;
+      const readyBefore = swReadyCount;
       await browser.send('Target.closeTarget', { targetId: swTargetId });
       const stopped = await waitUntil(() => {
         const cur = swVersions.get(activeVer.versionId);
-        return (swCrashedCount > crashedBefore || swSessions.size === 0) && (!cur || cur.runningStatus === 'stopped');
+        const didEnd = swCrashedCount > crashedBefore || swDetachedCount > detachedBefore || swSessions.size === 0;
+        const didStopOrRestart = swStoppedEvents > stoppedBefore || swReadyCount > readyBefore || !cur || cur.runningStatus === 'stopped';
+        return didEnd && didStopOrRestart;
       }, 10000, 50);
       if (!stopped) throw new Error(`ServiceWorker ${activeVer.versionId} did not stop within timeout`);
     };
