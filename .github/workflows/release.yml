@@ -61,6 +61,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/verify_i18n_and_ext_v5.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/build_firefox_xpi.py --out dist/firefox-lint.zip --lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath dist/firefox-lint.zip -Force -ErrorAction SilentlyContinue
           python scripts/audit_release.py --strict-ip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/audit_release.py --dir rust --strict-ip
@@ -177,21 +180,76 @@ jobs:
           }
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke_test_installer.ps1 -InstallerPath $Setup.FullName -ConfirmCiRunner
 
-      - name: Generate GitHub build provenance attestation
+      # Opt-in Mozilla AMO Self-Distribution Signing (Unlisted .xpi).
+      # Configure both repository secrets (`AMO_JWT_ISSUER`, `AMO_JWT_SECRET` from addons.mozilla.org/developers/addon/api/key/)
+      # on tagged releases (`v*`) to sign & attach `GenshinHelper-Firefox-v*.xpi` automatically.
+      - name: Check AMO Firefox extension signing configuration
+        id: amo_gate
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          $enabled = (
+            -not [string]::IsNullOrWhiteSpace($env:AMO_JWT_ISSUER) -and
+            -not [string]::IsNullOrWhiteSpace($env:AMO_JWT_SECRET)
+          )
+          if ($enabled) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "AMO Unlisted .xpi signing enabled."
+          } else {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "AMO secrets not configured; skipping automated .xpi signing."
+          }
+
+      - name: Sign Firefox Extension (.xpi) via AMO (Unlisted)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.amo_gate.outputs.enabled == 'true'
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          $Mf = Get-Content -LiteralPath "extension/manifest.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $Ver = [string]$Mf.version
+          python scripts/build_firefox_xpi.py --stage-dir dist/firefox-stage --out "dist/firefox-stage.zip" --lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --yes web-ext sign --source-dir dist/firefox-stage --artifacts-dir dist/firefox-signed --channel unlisted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $SignedXpi = Get-ChildItem -Path "dist/firefox-signed/*.xpi" | Select-Object -First 1
+          if (-not $SignedXpi) {
+            throw "web-ext sign did not produce an .xpi artifact under dist/firefox-signed/"
+          }
+          $DestName = "GenshinHelper-Firefox-v$Ver.xpi"
+          $DestPath = Join-Path "dist/installer" $DestName
+          Copy-Item -LiteralPath $SignedXpi.FullName -Destination $DestPath -Force
+          $XpiHash = (Get-FileHash -Path $DestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$XpiHash  $DestName" | Out-File -FilePath "dist/installer/SHA256SUMS.txt" -Append -Encoding utf8
+          Write-Host "Signed Firefox .xpi staged: $DestName ($XpiHash)"
+
+      - name: Generate GitHub build provenance attestation (Setup only)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.amo_gate.outputs.enabled != 'true'
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             ${{ github.workspace }}/dist/installer/GenshinHelper-Setup-v*.exe
             ${{ github.workspace }}/dist/installer/SHA256SUMS.txt
 
-      - name: Publish GitHub Release (Setup.exe + SHA256SUMS.txt)
+      - name: Generate GitHub build provenance attestation (Setup + Firefox .xpi)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.amo_gate.outputs.enabled == 'true'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            ${{ github.workspace }}/dist/installer/GenshinHelper-Setup-v*.exe
+            ${{ github.workspace }}/dist/installer/GenshinHelper-Firefox-v*.xpi
+            ${{ github.workspace }}/dist/installer/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (Setup.exe + signed .xpi + SHA256SUMS.txt)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
             dist/installer/GenshinHelper-Setup-v*.exe
+            dist/installer/GenshinHelper-Firefox-v*.xpi
             dist/installer/SHA256SUMS.txt
 
       - name: Upload workflow artifact (manual dispatch preview)
@@ -201,5 +259,6 @@ jobs:
           name: GenshinHelper-Setup
           path: |
             dist/installer/GenshinHelper-Setup-v*.exe
+            dist/installer/GenshinHelper-Firefox-v*-amo-upload.zip
             dist/installer/SHA256SUMS.txt
           if-no-files-found: error

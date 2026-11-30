@@ -17,7 +17,7 @@
 
   const CT = window.GHCoordTransform;
   const GH_TAB_ID = `gh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const SCRIPT_VERSION = '5.8.2';
+  const SCRIPT_VERSION = '5.8.3';
   const SCRIPT_BUILD = 'multi-provider-v7';
 
   // =========================================================================
@@ -1806,27 +1806,70 @@
     }
   }
 
+  const PLAYER_FOV_GRADIENT_ID = 'ghProvFovGrad';
+  const PLAYER_FOV_WEDGE_D = 'M40 40 L16 8 A38 38 0 0 1 64 8 Z';
+  const PLAYER_FOV_RIM_D = 'M16 8 A38 38 0 0 1 64 8';
+  const PLAYER_ARROW_OUTER_D = 'M16 3 L25.5 25 L16 20 L6.5 25 Z';
+  const PLAYER_ARROW_INNER_D = 'M16 7.0 L22.2 21.8 L16 18.4 L9.8 21.8 Z';
+  const PLAYER_ARROW_STAR_D = 'M16 12.2 L17.1 14.5 L19.4 15.6 L17.1 16.7 L16 19.0 L14.9 16.7 L12.6 15.6 L14.9 14.5 Z';
+
   function buildPlayerMarkerHtml() {
     return `
       <div class="gh-player-marker-wrap">
         <div class="gh-player-pulse"></div>
         <svg class="gh-player-fov-svg" viewBox="0 0 80 80" aria-hidden="true">
           <defs>
-            <radialGradient id="ghProvFovGrad" cx="50%" cy="50%" r="50%">
+            <radialGradient id="${PLAYER_FOV_GRADIENT_ID}" cx="50%" cy="50%" r="50%">
               <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.52"/>
               <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
             </radialGradient>
           </defs>
-          <path d="M40 40 L16 8 A38 38 0 0 1 64 8 Z" fill="url(#ghProvFovGrad)"/>
-          <path d="M16 8 A38 38 0 0 1 64 8" fill="none" stroke="#D3BC8E" stroke-opacity="0.72" stroke-width="1.5"/>
+          <path d="${PLAYER_FOV_WEDGE_D}" fill="url(#${PLAYER_FOV_GRADIENT_ID})"/>
+          <path d="${PLAYER_FOV_RIM_D}" fill="none" stroke="#D3BC8E" stroke-opacity="0.72" stroke-width="1.5"/>
         </svg>
         <svg class="gh-player-arrow-svg" viewBox="0 0 32 32" aria-hidden="true">
-          <path d="M16 3 L25.5 25 L16 20 L6.5 25 Z" fill="#7EE8FF" stroke="#141822" stroke-width="2.4" stroke-linejoin="round" paint-order="stroke fill"/>
-          <path d="M16 7.0 L22.2 21.8 L16 18.4 L9.8 21.8 Z" fill="none" stroke="#F0FCFF" stroke-width="1.15" stroke-linejoin="round"/>
-          <path d="M16 12.2 L17.1 14.5 L19.4 15.6 L17.1 16.7 L16 19.0 L14.9 16.7 L12.6 15.6 L14.9 14.5 Z" fill="#D3BC8E" stroke="#141822" stroke-width="1.0" stroke-linejoin="round" paint-order="stroke fill"/>
+          <path d="${PLAYER_ARROW_OUTER_D}" fill="#7EE8FF" stroke="#141822" stroke-width="2.4" stroke-linejoin="round" paint-order="stroke fill"/>
+          <path d="${PLAYER_ARROW_INNER_D}" fill="none" stroke="#F0FCFF" stroke-width="1.15" stroke-linejoin="round"/>
+          <path d="${PLAYER_ARROW_STAR_D}" fill="#D3BC8E" stroke="#141822" stroke-width="1.0" stroke-linejoin="round" paint-order="stroke fill"/>
         </svg>
       </div>
     `;
+  }
+
+  function buildPlayerMarkerNode() {
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const svgEl = (tag, attrs) => {
+      const node = document.createElementNS(SVG_NS, tag);
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) {
+          node.setAttribute(k, v);
+        }
+      }
+      return node;
+    };
+    const wrap = document.createElement('div');
+    wrap.className = 'gh-player-marker-wrap';
+    const pulse = document.createElement('div');
+    pulse.className = 'gh-player-pulse';
+    wrap.appendChild(pulse);
+
+    const fovSvg = svgEl('svg', { class: 'gh-player-fov-svg', viewBox: '0 0 80 80', 'aria-hidden': 'true' });
+    const defs = svgEl('defs');
+    const grad = svgEl('radialGradient', { id: PLAYER_FOV_GRADIENT_ID, cx: '50%', cy: '50%', r: '50%' });
+    grad.appendChild(svgEl('stop', { offset: '0%', 'stop-color': '#38bdf8', 'stop-opacity': '0.52' }));
+    grad.appendChild(svgEl('stop', { offset: '100%', 'stop-color': '#38bdf8', 'stop-opacity': '0' }));
+    defs.appendChild(grad);
+    fovSvg.appendChild(defs);
+    fovSvg.appendChild(svgEl('path', { d: PLAYER_FOV_WEDGE_D, fill: `url(#${PLAYER_FOV_GRADIENT_ID})` }));
+    fovSvg.appendChild(svgEl('path', { d: PLAYER_FOV_RIM_D, fill: 'none', stroke: '#D3BC8E', 'stroke-opacity': '0.72', 'stroke-width': '1.5' }));
+    wrap.appendChild(fovSvg);
+
+    const arrowSvg = svgEl('svg', { class: 'gh-player-arrow-svg', viewBox: '0 0 32 32', 'aria-hidden': 'true' });
+    arrowSvg.appendChild(svgEl('path', { d: PLAYER_ARROW_OUTER_D, fill: '#7EE8FF', stroke: '#141822', 'stroke-width': '2.4', 'stroke-linejoin': 'round', 'paint-order': 'stroke fill' }));
+    arrowSvg.appendChild(svgEl('path', { d: PLAYER_ARROW_INNER_D, fill: 'none', stroke: '#F0FCFF', 'stroke-width': '1.15', 'stroke-linejoin': 'round' }));
+    arrowSvg.appendChild(svgEl('path', { d: PLAYER_ARROW_STAR_D, fill: '#D3BC8E', stroke: '#141822', 'stroke-width': '1.0', 'stroke-linejoin': 'round', 'paint-order': 'stroke fill' }));
+    wrap.appendChild(arrowSvg);
+    return wrap;
   }
 
   function updatePlayerMarker(ctx, leafletLatLng, headingDeg, cameraHeadingDeg) {
@@ -1885,7 +1928,7 @@
       playerDomEl.style.top = '0';
       playerDomEl.style.pointerEvents = 'none';
       playerDomEl.style.zIndex = '690';
-      playerDomEl.innerHTML = buildPlayerMarkerHtml();
+      playerDomEl.replaceChildren(buildPlayerMarkerNode());
       hostPane.appendChild(playerDomEl);
       playerMoveHandler = () => {
         if (!playerDomEl || !lastPlayerState || !activeCtx || !activeCtx.map) return;
@@ -3142,37 +3185,53 @@
       const badgeColor = hasWorldCoords ? '#52C4A0' : '#E0AB58';
       let noteSavedOnce = false;
 
-      overlay.innerHTML = `
-        <div style="background: rgba(26, 30, 40, 0.98); border: 1px solid rgba(211, 188, 142, 0.55); border-radius: 14px; padding: 20px 24px; max-width: 540px; width: 92%; color: #F2ECE0; box-shadow: 0 24px 60px rgba(0,0,0,0.85); display: flex; flex-direction: column; gap: 11px;">
-          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid rgba(211, 188, 142, 0.22); padding-bottom: 10px;">
-            <div>
-              <strong id="gh-note-title" style="color: #E4CF9F; font-size: 15px; font-weight: 700;"></strong>
-              <div id="gh-note-folder" style="font-family: 'JetBrains Mono', Consolas, monospace; font-size: 11.5px; color: #7EE8FF; margin-top: 2px;"></div>
-            </div>
-            <span id="gh-note-badge" style="background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor}; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px; white-space: nowrap;"></span>
-          </div>
-          <div id="gh-note-reason" style="font-size: 11.5px; color: #C2BAAB; display: none;"></div>
-          <div id="gh-note-discord-hint" style="font-size: 11.5px; line-height: 1.45; color: #A7F3D0; background: rgba(82, 196, 160, 0.1); border: 1px solid rgba(82, 196, 160, 0.32); border-radius: 9px; padding: 8px 10px;"></div>
-          <div id="gh-note-tags" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
-          <textarea id="gh-diag-note-input" rows="3" style="width: 100%; background: #151923; border: 1px solid rgba(211, 188, 142, 0.4); border-radius: 10px; padding: 10px 12px; color: #F2ECE0; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; font-family: inherit;"></textarea>
-          <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;">
-            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-              <button id="gh-note-open-folder" type="button" style="background: rgba(126, 232, 255, 0.12); border: 1px solid rgba(126, 232, 255, 0.35); color: #7EE8FF; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;"></button>
-              <button id="gh-note-copy-discord" type="button" style="background: rgba(211, 188, 142, 0.14); border: 1px solid rgba(211, 188, 142, 0.38); color: #E4CF9F; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;"></button>
-            </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <button id="gh-note-skip" type="button" style="background: #2B3244; border: 1px solid rgba(211, 188, 142, 0.25); color: #C2BAAB; border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;"></button>
-              <button id="gh-note-save-only" type="button" style="background: rgba(126, 232, 255, 0.18); border: 1px solid rgba(126, 232, 255, 0.5); color: #F2ECE0; font-weight: 600; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer;"></button>
-              <button id="gh-note-save" type="button" style="background: #D3BC8E; border: none; color: #1A1E28; font-weight: 700; border-radius: 8px; padding: 6px 14px; font-size: 12px; cursor: pointer;"></button>
-            </div>
-          </div>
-          <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px;">
-            <span id="gh-note-shortcut" style="font-size: 11px; color: #B0A89A;"></span>
-            <span id="gh-note-status" style="font-size: 11.5px; color: #52C4A0; text-align: right;"></span>
-          </div>
-          <div id="gh-note-error" style="color: #EE827D; font-size: 11.5px; min-height: 14px;"></div>
-        </div>
-      `;
+      const mkEl = (tag, styleText, props, children) => {
+        const node = document.createElement(tag);
+        if (styleText) node.style.cssText = styleText;
+        if (props) Object.assign(node, props);
+        if (children) {
+          for (const ch of children) {
+            if (ch) node.appendChild(ch);
+          }
+        }
+        return node;
+      };
+
+      const modalCard = mkEl(
+        'div',
+        'background: rgba(26, 30, 40, 0.98); border: 1px solid rgba(211, 188, 142, 0.55); border-radius: 14px; padding: 20px 24px; max-width: 540px; width: 92%; color: #F2ECE0; box-shadow: 0 24px 60px rgba(0,0,0,0.85); display: flex; flex-direction: column; gap: 11px;',
+        null,
+        [
+          mkEl('div', 'display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid rgba(211, 188, 142, 0.22); padding-bottom: 10px;', null, [
+            mkEl('div', '', null, [
+              mkEl('strong', 'color: #E4CF9F; font-size: 15px; font-weight: 700;', { id: 'gh-note-title' }),
+              mkEl('div', "font-family: 'JetBrains Mono', Consolas, monospace; font-size: 11.5px; color: #7EE8FF; margin-top: 2px;", { id: 'gh-note-folder' }),
+            ]),
+            mkEl('span', `background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor}; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px; white-space: nowrap;`, { id: 'gh-note-badge' }),
+          ]),
+          mkEl('div', 'font-size: 11.5px; color: #C2BAAB; display: none;', { id: 'gh-note-reason' }),
+          mkEl('div', 'font-size: 11.5px; line-height: 1.45; color: #A7F3D0; background: rgba(82, 196, 160, 0.1); border: 1px solid rgba(82, 196, 160, 0.32); border-radius: 9px; padding: 8px 10px;', { id: 'gh-note-discord-hint' }),
+          mkEl('div', 'display: flex; flex-wrap: wrap; gap: 6px;', { id: 'gh-note-tags' }),
+          mkEl('textarea', 'width: 100%; background: #151923; border: 1px solid rgba(211, 188, 142, 0.4); border-radius: 10px; padding: 10px 12px; color: #F2ECE0; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; font-family: inherit;', { id: 'gh-diag-note-input', rows: 3 }),
+          mkEl('div', 'display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;', null, [
+            mkEl('div', 'display: flex; gap: 6px; flex-wrap: wrap;', null, [
+              mkEl('button', 'background: rgba(126, 232, 255, 0.12); border: 1px solid rgba(126, 232, 255, 0.35); color: #7EE8FF; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-open-folder', type: 'button' }),
+              mkEl('button', 'background: rgba(211, 188, 142, 0.14); border: 1px solid rgba(211, 188, 142, 0.38); color: #E4CF9F; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-copy-discord', type: 'button' }),
+            ]),
+            mkEl('div', 'display: flex; gap: 8px; flex-wrap: wrap;', null, [
+              mkEl('button', 'background: #2B3244; border: 1px solid rgba(211, 188, 142, 0.25); color: #C2BAAB; border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;', { id: 'gh-note-skip', type: 'button' }),
+              mkEl('button', 'background: rgba(126, 232, 255, 0.18); border: 1px solid rgba(126, 232, 255, 0.5); color: #F2ECE0; font-weight: 600; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save-only', type: 'button' }),
+              mkEl('button', 'background: #D3BC8E; border: none; color: #1A1E28; font-weight: 700; border-radius: 8px; padding: 6px 14px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save', type: 'button' }),
+            ]),
+          ]),
+          mkEl('div', 'display: flex; justify-content: space-between; align-items: center; gap: 10px;', null, [
+            mkEl('span', 'font-size: 11px; color: #B0A89A;', { id: 'gh-note-shortcut' }),
+            mkEl('span', 'font-size: 11.5px; color: #52C4A0; text-align: right;', { id: 'gh-note-status' }),
+          ]),
+          mkEl('div', 'color: #EE827D; font-size: 11.5px; min-height: 14px;', { id: 'gh-note-error' }),
+        ]
+      );
+      overlay.appendChild(modalCard);
 
       (document.body || document.documentElement).appendChild(overlay);
       const reasonEl = overlay.querySelector('#gh-note-reason');

@@ -1126,11 +1126,25 @@ function Build-RealExecutors {
         [string[]]$QaOnly = @(),
         [int]$QaJobs = 0,
         [switch]$QaNoCache,
-        [switch]$AllowBaselineChange
+        [switch]$AllowBaselineChange,
+        [hashtable]$SimState = $null
     )
 
     $repoRoot = $EnvInfo.RepoRoot
     $manifestPath = Join-Path $repoRoot 'rust\Cargo.toml'
+    $stateRef = if ($null -ne $SimState) { $SimState } else { @{ Build = $null } }
+    $getSharedSimExe = {
+        param([string]$Label)
+        if ($null -ne $stateRef.Build) {
+            return $stateRef.Build
+        }
+        $built = Invoke-LockedBuildAndCopy -RepoRoot $repoRoot -Label $Label -RelativeExes @('cv-bench\gh-sim.exe') `
+            -BuildArgs @('build', '-q', '--manifest-path', $manifestPath, '--profile', 'cv-bench', '-p', 'gh-sim')
+        if ($built.ExitCode -eq 0) {
+            $stateRef.Build = $built
+        }
+        return $built
+    }.GetNewClosure()
 
     return @{
         'guards' = {
@@ -1154,15 +1168,17 @@ function Build-RealExecutors {
                 [Console]::Out.WriteLine("[guards] FAIL: $err")
             }
 
-            # App locale keys: each must be read by app code or listed as reviewed-unused, so a
-            # planned-but-unbuilt feature (like the silent Alt+F12 toast) cannot hide as a dead key.
+            # App locale keys & version sync: each locale key must be wired, and every version
+            # reference across manifests, Rust, JS, HTML, Inno, and READMEs must match cleanly.
             $localeExit = 1
+            $versionExit = 1
             if ([string]::IsNullOrWhiteSpace($EnvInfo.PythonExe)) {
-                [Console]::Out.WriteLine('[guards] FAIL: .venv\Scripts\python.exe not found; cannot check app locale keys.')
+                [Console]::Out.WriteLine('[guards] FAIL: .venv\Scripts\python.exe not found; cannot check app locale keys or version sync.')
             } else {
                 $localeExit = Invoke-NativeStream -FilePath $EnvInfo.PythonExe -ArgumentList @('-I', (Join-Path $repoRoot 'scripts\check_locale_keys.py'), '--repo', $repoRoot)
+                $versionExit = Invoke-NativeStream -FilePath $EnvInfo.PythonExe -ArgumentList @('-I', (Join-Path $repoRoot 'scripts\bump_version.py'), '--check', '--repo', $repoRoot)
             }
-            $outcome.ExitCode = if ($res.Passed -and $localeExit -eq 0) { 0 } else { 1 }
+            $outcome.ExitCode = if ($res.Passed -and $localeExit -eq 0 -and $versionExit -eq 0) { 0 } else { 1 }
         }.GetNewClosure()
 
         'audit' = {
@@ -1222,31 +1238,26 @@ function Build-RealExecutors {
                 $outcome.ExitCode = 1
                 return
             }
-            $bin = Invoke-LockedBuildAndCopy -RepoRoot $repoRoot -Label 'frames' -RelativeExes @('cv-bench\gh-sim.exe') `
-                -BuildArgs @('build', '-q', '--manifest-path', $manifestPath, '--profile', 'cv-bench', '-p', 'gh-sim')
+            $bin = & $getSharedSimExe 'frames'
             if ($bin.ExitCode -ne 0) {
                 $outcome.ExitCode = $bin.ExitCode
                 return
             }
-            try {
-                $framesArgs = New-Object System.Collections.Generic.List[string]
-                $framesArgs.Add('frames')
-                if (-not [string]::IsNullOrWhiteSpace($EnvInfo.DataDir)) {
-                    $framesArgs.Add('--data-dir')
-                    $framesArgs.Add($EnvInfo.DataDir)
-                }
-                if (-not [string]::IsNullOrWhiteSpace($EnvInfo.QaSessionsDir)) {
-                    $framesArgs.Add('--sessions')
-                    $framesArgs.Add($EnvInfo.QaSessionsDir)
-                }
-                if (-not [string]::IsNullOrWhiteSpace($EnvInfo.FfmpegExe)) {
-                    $framesArgs.Add('--ffmpeg')
-                    $framesArgs.Add($EnvInfo.FfmpegExe)
-                }
-                $outcome.ExitCode = Invoke-NativeStream -FilePath $bin.Exes[0] -ArgumentList @($framesArgs.ToArray())
-            } finally {
-                Remove-Item -LiteralPath $bin.CopyDir -Recurse -Force -ErrorAction SilentlyContinue
+            $framesArgs = New-Object System.Collections.Generic.List[string]
+            $framesArgs.Add('frames')
+            if (-not [string]::IsNullOrWhiteSpace($EnvInfo.DataDir)) {
+                $framesArgs.Add('--data-dir')
+                $framesArgs.Add($EnvInfo.DataDir)
             }
+            if (-not [string]::IsNullOrWhiteSpace($EnvInfo.QaSessionsDir)) {
+                $framesArgs.Add('--sessions')
+                $framesArgs.Add($EnvInfo.QaSessionsDir)
+            }
+            if (-not [string]::IsNullOrWhiteSpace($EnvInfo.FfmpegExe)) {
+                $framesArgs.Add('--ffmpeg')
+                $framesArgs.Add($EnvInfo.FfmpegExe)
+            }
+            $outcome.ExitCode = Invoke-NativeStream -FilePath $bin.Exes[0] -ArgumentList @($framesArgs.ToArray())
         }.GetNewClosure()
 
         'provider-fixtures' = {
@@ -1347,8 +1358,7 @@ function Build-RealExecutors {
             if ($QaNoCache) {
                 $qaArgs.Add('--no-cache')
             }
-            $bin = Invoke-LockedBuildAndCopy -RepoRoot $repoRoot -Label 'qa' -RelativeExes @('cv-bench\gh-sim.exe') `
-                -BuildArgs @('build', '-q', '--manifest-path', $manifestPath, '--profile', 'cv-bench', '-p', 'gh-sim')
+            $bin = & $getSharedSimExe 'qa'
             if ($bin.ExitCode -ne 0) {
                 $outcome.ExitCode = $bin.ExitCode
                 return
@@ -1364,7 +1374,6 @@ function Build-RealExecutors {
                 $outcome.ExitCode = Invoke-NativeStream -FilePath $bin.Exes[0] -ArgumentList @($qaArgs.ToArray())
             } finally {
                 Exit-QaRunLock -Mutex $qaLock
-                Remove-Item -LiteralPath $bin.CopyDir -Recurse -Force -ErrorAction SilentlyContinue
             }
         }.GetNewClosure()
 
@@ -1375,7 +1384,17 @@ function Build-RealExecutors {
                 $outcome.ExitCode = 1
                 return
             }
-            $outcome.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', (Join-Path $repoRoot 'scripts\web_bench.ps1'), '-Scenario', $EnvInfo.WebScenarioFile)
+            if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+                [Console]::Out.WriteLine('[web-bench] FAIL: cargo not found on PATH.')
+                $outcome.ExitCode = 1
+                return
+            }
+            $bin = & $getSharedSimExe 'web-bench'
+            if ($bin.ExitCode -ne 0) {
+                $outcome.ExitCode = $bin.ExitCode
+                return
+            }
+            $outcome.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', (Join-Path $repoRoot 'scripts\web_bench.ps1'), '-Scenario', $EnvInfo.WebScenarioFile, '-SimExe', $bin.Exes[0])
         }.GetNewClosure()
 
         'provider-live' = {
@@ -1913,6 +1932,17 @@ while (-not (Test-Path '$releaseFile') -and [DateTime]::UtcNow -lt `$deadline) {
         Remove-Item -LiteralPath $sigDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    # bump_version.py --self-test: parity, mismatch, stray-literal, and roundtrip checks
+    $selfRepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+    $selfMainCo = Resolve-MainCheckout -RepoRoot $selfRepoRoot
+    $selfPy = Resolve-FallbackPath -RepoRoot $selfRepoRoot -MainCheckout $selfMainCo -RelativePath '.venv\Scripts\python.exe' -PathType 'Leaf'
+    if ([string]::IsNullOrWhiteSpace($selfPy)) {
+        Assert-True $false 'version-sync: .venv\Scripts\python.exe missing for bump_version.py --self-test'
+    } else {
+        & $selfPy -I (Join-Path $selfRepoRoot 'scripts\bump_version.py') --self-test --repo $selfRepoRoot *> $null
+        Assert-True ($LASTEXITCODE -eq 0) "version-sync: bump_version.py --self-test passed (exit=$LASTEXITCODE)"
+    }
+
     if ($failures.Count -eq 0) {
         [Console]::Out.WriteLine("All $($script:SelfTestPassed) assertions passed.")
         [Console]::Out.WriteLine('SELFTEST PASS')
@@ -1977,6 +2007,7 @@ if ($SelfTest) {
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $script:PrevMuteAudio = $env:GH_MUTE_AUDIO
 $env:GH_MUTE_AUDIO = '1'
+$simState = @{ Build = $null }
 Push-Location -LiteralPath $RepoRoot
 try {
     $mergeBase = Get-MergeBase -RepoRoot $RepoRoot -BaseRef $Base
@@ -2020,7 +2051,8 @@ try {
         -QaOnly $qaOnlyList `
         -QaJobs $qaJobs `
         -QaNoCache:$qaNoCache `
-        -AllowBaselineChange:$AllowBaselineChange
+        -AllowBaselineChange:$AllowBaselineChange `
+        -SimState $simState
 
     $notices = if ($null -ne $recommendLine) { @($recommendLine) } else { @() }
     $lowPrio = if ($NormalPriority) { @() } else { $script:LowPriorityChecks }
@@ -2031,6 +2063,9 @@ try {
     [Console]::Error.WriteLine("[check.ps1] ERROR: $($_.Exception.Message)")
     exit 2
 } finally {
+    if ($null -ne $simState.Build -and $simState.Build.ContainsKey('CopyDir') -and -not [string]::IsNullOrWhiteSpace($simState.Build.CopyDir)) {
+        Remove-Item -LiteralPath $simState.Build.CopyDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if ($null -eq $script:PrevMuteAudio) {
         Remove-Item Env:\GH_MUTE_AUDIO -ErrorAction SilentlyContinue
     } else {

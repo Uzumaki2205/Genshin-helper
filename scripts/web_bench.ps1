@@ -3,6 +3,7 @@ param(
     [Nullable[int]]$Limit = $null,
     [string]$BrowserPath = '',
     [int]$Port = 8765,
+    [string]$SimExe = '',
     # Minimize the bench browser after the map page has loaded, so the tab is hidden and
     # throttled like a real HoYoLAB tab sitting behind the fullscreen game.
     [switch]$Minimize
@@ -90,11 +91,18 @@ if ([string]::IsNullOrWhiteSpace($BrowserPath)) {
     exit 2
 }
 
-# Pre-build gh-sim before launching Chromium so port binding starts promptly.
-& cargo build -q --profile cv-bench --manifest-path $ManifestPath -p gh-sim
-if ($LASTEXITCODE -ne 0) {
-    Write-ErrLine "Failed to build gh-sim (cargo exit code $LASTEXITCODE)."
-    exit 2
+if (-not [string]::IsNullOrWhiteSpace($SimExe)) {
+    if (-not (Test-Path -LiteralPath $SimExe -PathType Leaf)) {
+        Write-ErrLine "Specified -SimExe does not exist: $SimExe"
+        exit 2
+    }
+} else {
+    # Pre-build gh-sim before launching Chromium so port binding starts promptly.
+    & cargo build -q --profile cv-bench --manifest-path $ManifestPath -p gh-sim
+    if ($LASTEXITCODE -ne 0) {
+        Write-ErrLine "Failed to build gh-sim (cargo exit code $LASTEXITCODE)."
+        exit 2
+    }
 }
 
 $UserDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gh_web_bench_" + [Guid]::NewGuid().ToString('N'))
@@ -171,24 +179,30 @@ public delegate bool EnumProc(System.IntPtr h, System.IntPtr l);
         [Console]::Error.WriteLine("[web_bench.ps1] Browser minimized (tab hidden).")
     }
 
-    $benchArgs = @(
-        'run', '-q',
-        '--profile', 'cv-bench',
-        '--manifest-path', $ManifestPath,
-        '-p', 'gh-sim',
-        '--',
+    $simSubArgs = @(
         'web-bench',
         '--scenario', $Scenario,
         '--port', "$Port"
     )
     if ($null -ne $Limit) {
-        $benchArgs += @('--limit', "$Limit")
+        $simSubArgs += @('--limit', "$Limit")
     }
     if ($null -ne $PassThruArgs -and $PassThruArgs.Count -gt 0) {
-        $benchArgs += $PassThruArgs
+        $simSubArgs += $PassThruArgs
     }
 
-    & cargo @benchArgs
+    if (-not [string]::IsNullOrWhiteSpace($SimExe)) {
+        & $SimExe @simSubArgs
+    } else {
+        $benchArgs = @(
+            'run', '-q',
+            '--profile', 'cv-bench',
+            '--manifest-path', $ManifestPath,
+            '-p', 'gh-sim',
+            '--'
+        ) + $simSubArgs
+        & cargo @benchArgs
+    }
     $exitCode = $LASTEXITCODE
 } finally {
     # Stop ONLY processes whose command line contains our dedicated temp user-data-dir.

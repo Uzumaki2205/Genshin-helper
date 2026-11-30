@@ -49,12 +49,20 @@ nh = json.load(open('installer/native_host_manifest.json', encoding='utf-8'))
 expected_origin = f'chrome-extension://{ext_id}/'
 assert expected_origin in nh['allowed_origins'], f'{expected_origin} not in {nh}'
 
+gecko_id = str((m.get('browser_specific_settings') or {}).get('gecko', {}).get('id', '')).strip()
+assert gecko_id, 'Missing browser_specific_settings.gecko.id in extension/manifest.json'
+nh_ff = json.load(open('installer/native_host_manifest.firefox.json', encoding='utf-8'))
+assert gecko_id in nh_ff.get('allowed_extensions', []), f'{gecko_id} not in {nh_ff}'
+
 iss = open('installer/GenshinHelper.iss', encoding='utf-8').read()
 assert ext_id in iss, f'{ext_id} missing from GenshinHelper.iss'
+assert gecko_id in iss, f'{gecko_id} missing from GenshinHelper.iss'
 match = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', iss)
 assert match and match.group(1) == ver, f'Inno version {match.group(1) if match else None} != {ver}'
 print(ver)
 "@).Trim()
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $PyExe -I (Join-Path $RootDir "scripts\bump_version.py") --check --repo $RootDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "  Version & pinned Extension ID verified: v$AppVersion" -ForegroundColor Green
 
@@ -184,5 +192,11 @@ $Hash = (Get-FileHash -Path $SetupExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $Leaf = Split-Path -Leaf $SetupExe
 "$Hash  $Leaf" | Out-File -FilePath "$SetupExe.sha256" -Encoding utf8
 "$Hash  $Leaf" | Out-File -FilePath (Join-Path $RootDir "dist\installer\SHA256SUMS.txt") -Encoding utf8
+
+$FirefoxUploadZip = Join-Path $RootDir "dist\installer\GenshinHelper-Firefox-v$AppVersion-amo-upload.zip"
+& $PyExe scripts/build_firefox_xpi.py --out $FirefoxUploadZip
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host "BUILD COMPLETE: $SetupExe" -ForegroundColor Green
 Write-Host "SHA-256: $Hash" -ForegroundColor Green
+Write-Host "FIREFOX AMO ZIP: $FirefoxUploadZip" -ForegroundColor Green

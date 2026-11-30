@@ -21,7 +21,8 @@ $ErrorActionPreference = "Stop"
 
 $ElevatedTaskName = "GenshinHelper_Elevated"
 $PinnedExtOrigin = "chrome-extension://nfkijdoblmphmdljfogooajhbldkeojh/"
-$NativeHostRegistryKeys = @(
+$PinnedGeckoId = "genshin-helper@tuanminh26596.github.io"
+$ChromiumNativeHostRegistryKeys = @(
     "HKLM:\Software\Google\Chrome\NativeMessagingHosts\com.genshinhelper.host",
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.genshinhelper.host",
     "HKLM:\Software\Microsoft\Edge\NativeMessagingHosts\com.genshinhelper.host",
@@ -29,6 +30,11 @@ $NativeHostRegistryKeys = @(
     "HKLM:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.genshinhelper.host",
     "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.genshinhelper.host"
 )
+$FirefoxNativeHostRegistryKeys = @(
+    "HKLM:\Software\Mozilla\NativeMessagingHosts\com.genshinhelper.host",
+    "HKCU:\Software\Mozilla\NativeMessagingHosts\com.genshinhelper.host"
+)
+$NativeHostRegistryKeys = $ChromiumNativeHostRegistryKeys + $FirefoxNativeHostRegistryKeys
 
 if (-not $ExpectedVersion) {
     $leaf = Split-Path -Leaf $InstallerPath
@@ -51,7 +57,7 @@ if ($DryRun) {
     Write-Host "[DryRun] InstallDir      : $InstallDir"
     Write-Host "[DryRun] Planned stages:"
     Write-Host "  1. Silent install (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /AUTOUPDATE=exit)"
-    Write-Host "  2. Verify layout, Native Messaging JSON + 6 HKLM/HKCU registry keys, and $ElevatedTaskName task XML"
+    Write-Host "  2. Verify layout, Chrome+Firefox Native Messaging JSONs + 8 HKLM/HKCU registry keys, and $ElevatedTaskName task XML"
     Write-Host "  3. First-launch sandboxed smoke (GH_DESKTOP_SANDBOX=1 --no-tray --standby --no-elevate --no-mutex --port 18765 --lan-port 18766 -> /status -> POST /shutdown)"
     Write-Host "  4. In-place silent upgrade (/CLOSEAPPLICATIONS /AUTOUPDATE=exit) + layout/task/registry re-check"
     Write-Host "  5. Silent uninstall (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PURGEDATA) + cleanup verification"
@@ -76,6 +82,7 @@ function Assert-InstalledState {
         "GenshinHelper.exe",
         "GenshinHelperHost.exe",
         "com.genshinhelper.host.json",
+        "com.genshinhelper.host.firefox.json",
         "extension\manifest.json",
         "THIRD_PARTY_LICENSES.md",
         "unins000.exe"
@@ -97,6 +104,15 @@ function Assert-InstalledState {
         throw "Native messaging manifest missing pinned extension origin: $PinnedExtOrigin"
     }
 
+    $nhFfPath = Join-Path $Dir "com.genshinhelper.host.firefox.json"
+    $nhFfJson = Get-Content -LiteralPath $nhFfPath -Raw -Encoding utf8 | ConvertFrom-Json
+    if ([string]$nhFfJson.path -ne $expectedHostExe) {
+        throw "Firefox native messaging host path mismatch: '$($nhFfJson.path)' != '$expectedHostExe'"
+    }
+    if (-not ($nhFfJson.allowed_extensions -contains $PinnedGeckoId)) {
+        throw "Firefox native messaging manifest missing pinned gecko id: $PinnedGeckoId"
+    }
+
     $taskXmlOut = & schtasks.exe /query /tn $ElevatedTaskName /xml 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "Expected scheduled task '$ElevatedTaskName' missing after install: $taskXmlOut"
@@ -109,13 +125,22 @@ function Assert-InstalledState {
         throw "Scheduled task '$ElevatedTaskName' command does not reference GenshinHelper.exe."
     }
 
-    foreach ($regPath in $NativeHostRegistryKeys) {
+    foreach ($regPath in $ChromiumNativeHostRegistryKeys) {
         if (-not (Test-Path -LiteralPath $regPath)) {
             throw "Missing Native Messaging registry key: $regPath"
         }
         $val = (Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop)."(default)"
         if ([string]$val -ne $nhPath) {
             throw "Registry value mismatch at $regPath : '$val' != '$nhPath'"
+        }
+    }
+    foreach ($regPath in $FirefoxNativeHostRegistryKeys) {
+        if (-not (Test-Path -LiteralPath $regPath)) {
+            throw "Missing Firefox Native Messaging registry key: $regPath"
+        }
+        $val = (Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop)."(default)"
+        if ([string]$val -ne $nhFfPath) {
+            throw "Firefox registry value mismatch at $regPath : '$val' != '$nhFfPath'"
         }
     }
 }

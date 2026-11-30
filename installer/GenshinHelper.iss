@@ -1,10 +1,11 @@
 ﻿; Genshin Helper Off-Store Public Installer (Inno Setup 6)
 #define MyAppName "Genshin Helper"
-#define MyAppVersion "5.8.2"
+#define MyAppVersion "5.8.3"
 #define MyAppPublisher "Genshin-Helper Contributors"
 #define MyAppExeName "GenshinHelper.exe"
 #define MyHostExeName "GenshinHelperHost.exe"
 #define FixedExtensionId "nfkijdoblmphmdljfogooajhbldkeojh"
+#define FixedGeckoId "genshin-helper@tuanminh26596.github.io"
 #define NativeHostName "com.genshinhelper.host"
 #define ElevatedTaskName "GenshinHelper_Elevated"
 
@@ -46,7 +47,7 @@ vietnamese.TaskAutoStart=Tự chạy nền trong khay hệ thống khi mở Wind
 vietnamese.IconGuide=Hướng dẫn cài đặt Extension trình duyệt
 vietnamese.IconUninstall=Gỡ cài đặt {#MyAppName}
 vietnamese.RunLaunchTray=Khởi động {#MyAppName} trong khay hệ thống ngay bây giờ
-vietnamese.RunOpenGuide=Mở hướng dẫn Extension trên trình duyệt (Chrome / Edge / Brave)
+vietnamese.RunOpenGuide=Mở hướng dẫn Extension trên trình duyệt (Chrome / Edge / Brave / Firefox)
 
 english.TaskGroup=Additional options:
 english.TaskDesktopIcon=Create a Desktop shortcut
@@ -54,7 +55,7 @@ english.TaskAutoStart=Launch quietly in System Tray on Windows logon
 english.IconGuide=Browser Extension Setup Guide
 english.IconUninstall=Uninstall {#MyAppName}
 english.RunLaunchTray=Launch {#MyAppName} in System Tray now
-english.RunOpenGuide=Open Browser Extension setup guide (Chrome / Edge / Brave)
+english.RunOpenGuide=Open Browser Extension setup guide (Chrome / Edge / Brave / Firefox)
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:TaskGroup}"
@@ -65,6 +66,7 @@ Source: "..\dist\GenshinHelper\*"; DestDir: "{app}"; Flags: ignoreversion recurs
 Source: "..\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "install_extension.html"; DestDir: "{app}"; Flags: ignoreversion
 Source: "native_host_manifest.json"; DestDir: "{app}"; DestName: "{#NativeHostName}.json"; Flags: ignoreversion
+Source: "native_host_manifest.firefox.json"; DestDir: "{app}"; DestName: "{#NativeHostName}.firefox.json"; Flags: ignoreversion
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"
@@ -77,13 +79,15 @@ Name: "{group}\{cm:IconUninstall}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-; Native Messaging Host manifest pointers for Chrome, Edge, and Brave (HKLM + HKCU)
+; Native Messaging Host manifest pointers for Chrome, Edge, Brave, and Firefox (HKLM + HKCU)
 Root: HKLM; Subkey: "Software\Google\Chrome\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Mozilla\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.firefox.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\{#NativeHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#NativeHostName}.firefox.json"; Flags: uninsdeletekey
 
 [Run]
 ; Elevated Scheduled Task allows Extension Native Host to wake/start GenshinHelper silently with zero UAC prompt
@@ -475,22 +479,22 @@ begin
         if GExtUninstallSignaled then
           DoneMsg :=
             'Đã xóa sạch hoàn toàn {#MyAppName} cùng toàn bộ dữ liệu người dùng!' + #13#10 + #13#10 +
-            'Nếu hộp thoại gỡ Extension chưa hiện trên trình duyệt, bạn có thể mở chrome://extensions (hoặc Edge/Brave) và bấm Remove thẻ Genshin Helper.'
+            'Nếu hộp thoại gỡ Extension chưa hiện trên trình duyệt, bạn có thể mở chrome://extensions (hoặc Edge/Brave, hoặc Firefox about:addons) và bấm Remove thẻ Genshin Helper.'
         else
           DoneMsg :=
             'Đã xóa sạch hoàn toàn {#MyAppName} cùng toàn bộ dữ liệu người dùng!' + #13#10 + #13#10 +
-            'Bước cuối (nếu bạn có cài Extension): mở chrome://extensions (hoặc Edge/Brave) và bấm Remove thẻ Genshin Helper (hoặc bấm nút Gỡ Extension ngay trong Popup).';
+            'Bước cuối (nếu bạn có cài Extension): mở chrome://extensions (hoặc Edge/Brave, hoặc Firefox about:addons) và bấm Remove thẻ Genshin Helper (hoặc bấm nút Gỡ Extension ngay trong Popup).';
       end
       else
       begin
         if GExtUninstallSignaled then
           DoneMsg :=
             '{#MyAppName} and all user data have been completely removed!' + #13#10 + #13#10 +
-            'If the browser removal dialog did not appear, open chrome://extensions (or Edge/Brave) and click Remove on Genshin Helper.'
+            'If the browser removal dialog did not appear, open chrome://extensions (or Edge/Brave, or Firefox about:addons) and click Remove on Genshin Helper.'
         else
           DoneMsg :=
             '{#MyAppName} and all user data have been completely removed!' + #13#10 + #13#10 +
-            'Final step (if you installed the Extension): open chrome://extensions (or Edge/Brave) and click Remove on Genshin Helper (or click Remove Extension inside its Popup).';
+            'Final step (if you installed the Extension): open chrome://extensions (or Edge/Brave, or Firefox about:addons) and click Remove on Genshin Helper (or click Remove Extension inside its Popup).';
       end;
       MsgBox(DoneMsg, mbInformation, MB_OK);
     end;
@@ -506,7 +510,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppDir, HostExe, ExtDir, ManifestPath, PathJsPath, JsonText, JsText, InstallMode, InstallLang: string;
+  AppDir, HostExe, ExtDir, ManifestPath, FirefoxManifestPath, PathJsPath, JsonText, FirefoxJsonText, JsText, InstallMode, InstallLang: string;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -514,6 +518,7 @@ begin
     HostExe := AppDir + '\{#MyHostExeName}';
     ExtDir := AppDir + '\extension';
     ManifestPath := AppDir + '\{#NativeHostName}.json';
+    FirefoxManifestPath := AppDir + '\{#NativeHostName}.firefox.json';
     PathJsPath := AppDir + '\extension_path.js';
 
     JsonText :=
@@ -527,6 +532,18 @@ begin
       '  ]' + #13#10 +
       '}' + #13#10;
     SaveStringToFile(ManifestPath, JsonText, False);
+
+    FirefoxJsonText :=
+      '{' + #13#10 +
+      '  "name": "{#NativeHostName}",' + #13#10 +
+      '  "description": "Genshin Helper Native Messaging Host (Wake & Control Desktop Sync Server)",' + #13#10 +
+      '  "path": "' + EscapeJsonPath(HostExe) + '",' + #13#10 +
+      '  "type": "stdio",' + #13#10 +
+      '  "allowed_extensions": [' + #13#10 +
+      '    "{#FixedGeckoId}"' + #13#10 +
+      '  ]' + #13#10 +
+      '}' + #13#10;
+    SaveStringToFile(FirefoxManifestPath, FirefoxJsonText, False);
 
     if GExistingInstall then
       InstallMode := 'update'

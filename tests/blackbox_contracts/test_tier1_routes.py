@@ -17,6 +17,7 @@ from ._helpers import (
     bearer_headers,
     build_hoyolab_export_payload,
     build_sample_nearby_pins,
+    expected_app_version,
 )
 from .clients import HttpClient, NativeHostClient, WsClient
 from .config import get_config
@@ -132,10 +133,11 @@ class TestTier1SyncRoutes(unittest.TestCase):
         resp = self.client.get("/status")
         self.assertEqual(resp.status, 200)
         assert_cors_pna_headers(self, resp)
+        expected_ver, expected_script_ver = expected_app_version()
         data = resp.json()
         self.assertEqual(data["status"], "connected")
-        self.assertEqual(data["version"], "5.8.2")
-        self.assertEqual(data["script_version"], "v5.8.2")
+        self.assertEqual(data["version"], expected_ver)
+        self.assertEqual(data["script_version"], expected_script_ver)
         for key in SYNC_STATUS_CORE_KEYS:
             self.assertIn(key, data, f"Missing /status key: {key}")
         for key in NAV_EXTENDED_STATUS_KEYS:
@@ -147,12 +149,13 @@ class TestTier1SyncRoutes(unittest.TestCase):
         self.assertFalse(data["engine_active"])  # started with --standby
 
     def test_02_poll_since_negative_one_immediate_heartbeat(self) -> None:
+        _, expected_script_ver = expected_app_version()
         resp = self.client.get("/poll?since=-1", timeout=2.0)
         self.assertEqual(resp.status, 200)
         assert_cors_pna_headers(self, resp)
         data = resp.json()
         self.assertEqual(data["type"], "HEARTBEAT")
-        self.assertEqual(data["script_version"], "v5.8.2")
+        self.assertEqual(data["script_version"], expected_script_ver)
         self.assertIsInstance(data["_seq"], int)
         self.assertGreaterEqual(data["_seq"], 0)
 
@@ -293,12 +296,13 @@ class TestTier1SyncRoutes(unittest.TestCase):
         self.assertFalse(r_restore.json()["ok"])
 
     def test_12_report_state_and_browser_state(self) -> None:
+        _, expected_script_ver = expected_app_version()
         state_in = {
             "center": [123.5, -456.25],
             "zoom": 1.25,
             "markersCount": 19,
             "activeAreaId": 2,
-            "scriptVersion": "v5.8.2",
+            "scriptVersion": expected_script_ver,
         }
         r_post = self.client.post_json("/report_state", state_in)
         self.assertEqual(r_post.status, 200)
@@ -605,10 +609,11 @@ class TestTier1NativeHostAndShutdown(unittest.TestCase):
                 cwd=str(sb.run_dir),
                 env=sb.build_child_env(),
             ) as host:
+                expected_ver, _ = expected_app_version()
                 host.send_json({"cmd": "ping"})
                 resp = host.recv_json()
                 self.assertTrue(resp["ok"])
-                self.assertEqual(resp["host_version"], "5.8.2")
+                self.assertEqual(resp["host_version"], expected_ver)
                 self.assertFalse(resp["server_running"])
                 self.assertFalse(resp["engine_active"])
                 rc, rem_out, _ = host.close_and_wait()
@@ -625,12 +630,13 @@ class TestTier1NativeHostAndShutdown(unittest.TestCase):
                 cwd=str(sb.run_dir),
                 env=sb.build_child_env(),
             ) as host:
+                expected_ver, _ = expected_app_version()
                 host.send_json({"cmd": "ping"})
                 r_ping = host.recv_json()
                 self.assertTrue(r_ping["ok"])
                 self.assertTrue(r_ping["server_running"])
                 self.assertFalse(r_ping["engine_active"])
-                self.assertEqual(r_ping["version"], "5.8.2")
+                self.assertEqual(r_ping["version"], expected_ver)
 
                 host.send_json({"cmd": "start_server"})
                 r_wake = host.recv_json()

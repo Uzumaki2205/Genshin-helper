@@ -7,8 +7,8 @@
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.8.2';
-    const SCRIPT_BUILD = '5.8.2-r2';
+    const SCRIPT_VERSION = 'v5.8.3';
+    const SCRIPT_BUILD = '5.8.3-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -640,7 +640,7 @@
     }
 
     function setLog(msg, color) {
-        console.log('[Genshin Helper v5.8.2]', msg);
+        console.log(`[Genshin Helper ${SCRIPT_VERSION}]`, msg);
         if (document.hidden) {
             return;
         }
@@ -3089,37 +3089,53 @@
             const badgeColor = hasWorldCoords ? '#4ade80' : '#fbbf24';
             let noteSavedOnce = false;
 
-            overlay.innerHTML = `
-                <div style="background: rgba(15, 23, 42, 0.98); border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 16px; padding: 20px 24px; max-width: 540px; width: 92%; color: #fff; box-shadow: 0 24px 60px rgba(0,0,0,0.85); display: flex; flex-direction: column; gap: 11px;">
-                    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid rgba(51, 65, 85, 0.6); padding-bottom: 10px;">
-                        <div>
-                            <strong id="gh-note-title" style="color: #fbbf24; font-size: 15px; font-weight: 700;"></strong>
-                            <div id="gh-note-folder" class="gh-mono" style="font-size: 11.5px; color: #7dd3fc; margin-top: 2px;"></div>
-                        </div>
-                        <span id="gh-note-badge" style="background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor}; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px; white-space: nowrap;"></span>
-                    </div>
-                    <div id="gh-note-reason" style="font-size: 11.5px; color: #cbd5e1; display: none;"></div>
-                    <div id="gh-note-discord-hint" style="font-size: 11.5px; line-height: 1.45; color: #a7f3d0; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.32); border-radius: 9px; padding: 8px 10px;"></div>
-                    <div id="gh-note-tags" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
-                    <textarea id="gh-diag-note-input" rows="3" style="width: 100%; box-sizing: border-box; background: rgba(2, 6, 23, 0.8); border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 10px; padding: 10px 12px; color: #f8fafc; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; font-family: inherit;"></textarea>
-                    <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;">
-                        <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-                            <button id="gh-note-open-folder" type="button" style="background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.38); color: #7dd3fc; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;"></button>
-                            <button id="gh-note-copy-discord" type="button" style="background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.38); color: #fcd34d; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;"></button>
-                        </div>
-                        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                            <button id="gh-note-skip" type="button" style="background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16); color: #94a3b8; border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;"></button>
-                            <button id="gh-note-save-only" type="button" style="background: rgba(56, 189, 248, 0.18); border: 1px solid rgba(56, 189, 248, 0.55); color: #e0f2fe; font-weight: 600; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer;"></button>
-                            <button id="gh-note-save" type="button" style="background: #d97706; border: none; color: #fff; font-weight: 600; border-radius: 8px; padding: 6px 14px; font-size: 12px; cursor: pointer;"></button>
-                        </div>
-                    </div>
-                    <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px;">
-                        <span id="gh-note-shortcut" style="font-size: 11px; color: #64748b;"></span>
-                        <span id="gh-note-status" style="font-size: 11.5px; color: #4ade80; text-align: right;"></span>
-                    </div>
-                    <div id="gh-note-error" style="color: #ef4444; font-size: 11.5px; min-height: 14px;"></div>
-                </div>
-            `;
+            const mkEl = (tag, styleText, props, children) => {
+                const node = document.createElement(tag);
+                if (styleText) node.style.cssText = styleText;
+                if (props) Object.assign(node, props);
+                if (children) {
+                    for (const ch of children) {
+                        if (ch) node.appendChild(ch);
+                    }
+                }
+                return node;
+            };
+
+            const modalCard = mkEl(
+                'div',
+                'background: rgba(15, 23, 42, 0.98); border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 16px; padding: 20px 24px; max-width: 540px; width: 92%; color: #fff; box-shadow: 0 24px 60px rgba(0,0,0,0.85); display: flex; flex-direction: column; gap: 11px;',
+                null,
+                [
+                    mkEl('div', 'display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid rgba(51, 65, 85, 0.6); padding-bottom: 10px;', null, [
+                        mkEl('div', '', null, [
+                            mkEl('strong', 'color: #fbbf24; font-size: 15px; font-weight: 700;', { id: 'gh-note-title' }),
+                            mkEl('div', 'font-size: 11.5px; color: #7dd3fc; margin-top: 2px;', { id: 'gh-note-folder', className: 'gh-mono' }),
+                        ]),
+                        mkEl('span', `background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor}; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px; white-space: nowrap;`, { id: 'gh-note-badge' }),
+                    ]),
+                    mkEl('div', 'font-size: 11.5px; color: #cbd5e1; display: none;', { id: 'gh-note-reason' }),
+                    mkEl('div', 'font-size: 11.5px; line-height: 1.45; color: #a7f3d0; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.32); border-radius: 9px; padding: 8px 10px;', { id: 'gh-note-discord-hint' }),
+                    mkEl('div', 'display: flex; flex-wrap: wrap; gap: 6px;', { id: 'gh-note-tags' }),
+                    mkEl('textarea', 'width: 100%; box-sizing: border-box; background: rgba(2, 6, 23, 0.8); border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 10px; padding: 10px 12px; color: #f8fafc; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; font-family: inherit;', { id: 'gh-diag-note-input', rows: 3 }),
+                    mkEl('div', 'display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;', null, [
+                        mkEl('div', 'display: flex; gap: 6px; flex-wrap: wrap;', null, [
+                            mkEl('button', 'background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.38); color: #7dd3fc; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-open-folder', type: 'button' }),
+                            mkEl('button', 'background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.38); color: #fcd34d; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-copy-discord', type: 'button' }),
+                        ]),
+                        mkEl('div', 'display: flex; gap: 8px; flex-wrap: wrap;', null, [
+                            mkEl('button', 'background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16); color: #94a3b8; border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;', { id: 'gh-note-skip', type: 'button' }),
+                            mkEl('button', 'background: rgba(56, 189, 248, 0.18); border: 1px solid rgba(56, 189, 248, 0.55); color: #e0f2fe; font-weight: 600; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save-only', type: 'button' }),
+                            mkEl('button', 'background: #d97706; border: none; color: #fff; font-weight: 600; border-radius: 8px; padding: 6px 14px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save', type: 'button' }),
+                        ]),
+                    ]),
+                    mkEl('div', 'display: flex; justify-content: space-between; align-items: center; gap: 10px;', null, [
+                        mkEl('span', 'font-size: 11px; color: #64748b;', { id: 'gh-note-shortcut' }),
+                        mkEl('span', 'font-size: 11.5px; color: #4ade80; text-align: right;', { id: 'gh-note-status' }),
+                    ]),
+                    mkEl('div', 'color: #ef4444; font-size: 11.5px; min-height: 14px;', { id: 'gh-note-error' }),
+                ]
+            );
+            overlay.appendChild(modalCard);
 
             document.body.appendChild(overlay);
             const reasonEl = overlay.querySelector('#gh-note-reason');
@@ -3139,7 +3155,7 @@
             const errEl = overlay.querySelector('#gh-note-error');
 
             const formatModalDiscordTemplate = () => {
-                const appVer = summary.app_version || '5.8.2';
+                const appVer = summary.app_version || SCRIPT_VERSION.replace(/^v/i, '');
                 const osStr = summary.os_label || 'Windows';
                 const resStr = summary.resolution_label || 'N/A';
                 const dpiStr = summary.dpi_scale_pct ? `${summary.dpi_scale_pct}%` : 'N/A';
@@ -3207,7 +3223,7 @@
                     'page.diag.tag.panning_no_arrow',
                     'page.diag.tag.other',
                 ];
-                tagsWrap.innerHTML = '';
+                tagsWrap.replaceChildren();
                 tagKeys.forEach((tKey) => {
                     const tag = tr(tKey);
                     const btn = document.createElement('button');

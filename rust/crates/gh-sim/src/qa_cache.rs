@@ -1,22 +1,22 @@
 //! Input-keyed disk cache for passing `gh-sim qa` session & scenario results.
 //!
 //! Safety-first design:
-//! - Keys every entry on a SHA-256 of ALL real inputs (`gh-sim` binary bytes, `ffmpeg` binary,
-//!   OCR language tag, datasets, `verified_gt.json`, `qa_baseline.json`, thresholds/overrides,
-//!   commit/engine-unchanged provenance, session metadata/media/assets_cache, and scenario JSON).
+//! - Keys every entry on a SHA-256 of ALL real inputs (`GH_QA_CODE_SHA256` covering QA crate
+//!   sources & assets, `ffmpeg` binary, OCR language tag, datasets, `verified_gt.json`,
+//!   `qa_baseline.json`, thresholds/overrides, `engine_code_unchanged` provenance, session
+//!   metadata/media/assets_cache, and scenario JSON).
 //! - Any read, parse, or metadata ambiguity falls back cleanly to a cache miss (rebuilds live).
 //! - Persists only passing session results and `Pass` / `KnownFail` scenario results so failures
 //!   and fixed bugs (`Xpass`) always re-run on the next invocation.
 
-use crate::qa::{QaSessionResult, QaThresholdOverrides, QaThresholds};
+use crate::qa::{QaSessionResult, QaThresholdOverrides, QaThresholds, provenance_notes};
 use crate::replay::{
     build_replay_provenance_with_repo, read_session_provenance, resolve_replay_data_dir,
 };
 use crate::scenario::{ScenarioFile, ScenarioOutcome, ScenarioResult};
-use gh_app::BUILD_GIT_COMMIT;
 use gh_app::session_recorder::WEB_INPUTS_FILENAME;
 use gh_core::atomic_io::write_json_atomic;
-use gh_core::provenance::DATASET_FILENAMES;
+use gh_core::provenance::{DATASET_FILENAMES, compare_git_commits};
 use gh_core::sha256::{sha256_file, sha256_hex};
 use gh_win32::win_ocr::WindowsOcrService;
 use serde::{Deserialize, Serialize};
@@ -26,8 +26,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub const QA_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const QA_CACHE_SCHEMA_VERSION: u32 = 2;
 pub const QA_CACHE_DIR_NAME: &str = "gh_sim_qa_cache_v1";
+pub const QA_CODE_SHA256: &str = env!("GH_QA_CODE_SHA256");
 const VIDEO_SAMPLE_BYTES: usize = 64 * 1024;
 
 pub fn default_qa_cache_dir() -> PathBuf {
@@ -36,14 +37,13 @@ pub fn default_qa_cache_dir() -> PathBuf {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QaRunEnvFingerprint {
-    pub exe_sha256: String,
+    pub code_sha256: String,
     pub ffmpeg_sha256: Option<String>,
     pub ocr_lang: String,
     pub gt_sha256: Option<String>,
     pub baseline_sha256: Option<String>,
     pub effective_thresholds: QaThresholds,
     pub overrides: QaThresholdOverrides,
-    pub current_commit: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,10 +215,7 @@ pub fn build_run_env_fingerprint(
     baseline_path: &Path,
     effective_thresholds: &QaThresholds,
     overrides: &QaThresholdOverrides,
-    current_commit: &str,
 ) -> Option<QaRunEnvFingerprint> {
-    let exe_path = std::env::current_exe().ok()?;
-    let exe_sha256 = hash_required_file(&exe_path)?;
     let ffmpeg_sha256 = match ffmpeg_path {
         Some(p) => Some(hash_required_file(p)?),
         None => None,
@@ -229,14 +226,13 @@ pub fn build_run_env_fingerprint(
         .map(|s| s.recognizer_language_tag().to_owned())
         .unwrap_or_else(|_| "none".to_owned());
     Some(QaRunEnvFingerprint {
-        exe_sha256,
+        code_sha256: QA_CODE_SHA256.to_owned(),
         ffmpeg_sha256,
         ocr_lang,
         gt_sha256,
         baseline_sha256,
         effective_thresholds: effective_thresholds.clone(),
         overrides: overrides.clone(),
-        current_commit: current_commit.trim().to_owned(),
     })
 }
 
@@ -335,16 +331,14 @@ pub fn compute_session_engine_unchanged(
 struct SessionKeyPayload<'a> {
     schema_version: u32,
     kind: &'static str,
-    exe_sha256: &'a str,
+    code_sha256: &'a str,
     ffmpeg_sha256: Option<&'a str>,
     ocr_lang: &'a str,
     gt_sha256: Option<&'a str>,
     baseline_sha256: Option<&'a str>,
     effective_thresholds: &'a QaThresholds,
     overrides: &'a QaThresholdOverrides,
-    current_commit: &'a str,
     engine_code_unchanged: Option<bool>,
-    build_git_commit: &'a str,
     session: &'a SessionInputFingerprint,
 }
 
@@ -352,7 +346,7 @@ struct SessionKeyPayload<'a> {
 struct ScenarioKeyPayload<'a> {
     schema_version: u32,
     kind: &'static str,
-    exe_sha256: &'a str,
+    code_sha256: &'a str,
     ffmpeg_sha256: Option<&'a str>,
     ocr_lang: &'a str,
     gt_sha256: Option<&'a str>,
@@ -375,16 +369,14 @@ pub fn session_cache_key(
     let payload = SessionKeyPayload {
         schema_version: QA_CACHE_SCHEMA_VERSION,
         kind: "session",
-        exe_sha256: &env.exe_sha256,
+        code_sha256: &env.code_sha256,
         ffmpeg_sha256: env.ffmpeg_sha256.as_deref(),
         ocr_lang: &env.ocr_lang,
         gt_sha256: env.gt_sha256.as_deref(),
         baseline_sha256: env.baseline_sha256.as_deref(),
         effective_thresholds: &env.effective_thresholds,
         overrides: &env.overrides,
-        current_commit: &env.current_commit,
         engine_code_unchanged,
-        build_git_commit: BUILD_GIT_COMMIT,
         session,
     };
     let bytes = serde_json::to_vec(&payload).expect("serialize session cache key");
@@ -400,7 +392,7 @@ pub fn scenario_cache_key(
     let payload = ScenarioKeyPayload {
         schema_version: QA_CACHE_SCHEMA_VERSION,
         kind: "scenario",
-        exe_sha256: &env.exe_sha256,
+        code_sha256: &env.code_sha256,
         ffmpeg_sha256: env.ffmpeg_sha256.as_deref(),
         ocr_lang: &env.ocr_lang,
         gt_sha256: env.gt_sha256.as_deref(),
@@ -416,6 +408,63 @@ pub fn scenario_cache_key(
     };
     let bytes = serde_json::to_vec(&payload).expect("serialize scenario cache key");
     Some(sha256_hex(&bytes))
+}
+
+fn is_provenance_note(note: &str) -> bool {
+    note == "provenance unknown"
+        || note == "commit unknown"
+        || note.starts_with("datasets differ (")
+        || note.starts_with("commit differs (")
+}
+
+/// Refreshes display-only provenance commit fields on a cache hit so moving HEAD across
+/// non-engine commits updates `cur=<commit>` without triggering a full video re-run.
+pub fn refresh_cached_session_provenance(result: &mut QaSessionResult, current_commit: &str) {
+    let Some(ref mut prov) = result.provenance else {
+        return;
+    };
+    let trimmed = current_commit.trim();
+    prov.current_commit = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    };
+    prov.same_commit = prov
+        .recorded
+        .as_ref()
+        .and_then(|rec| compare_git_commits(&rec.git_commit, trimmed));
+    let fresh_prov_notes = provenance_notes(Some(prov), trimmed);
+    let carried_idx = result
+        .notes
+        .iter()
+        .position(|n| n.starts_with("nav carried-over pre-web:"));
+    let mut updated_notes = Vec::with_capacity(result.notes.len() + fresh_prov_notes.len());
+    let mut inserted = false;
+    for (idx, note) in result.notes.iter().enumerate() {
+        if is_provenance_note(note) {
+            if !inserted {
+                updated_notes.extend(fresh_prov_notes.iter().cloned());
+                inserted = true;
+            }
+            continue;
+        }
+        if !inserted && carried_idx == Some(idx) {
+            updated_notes.extend(fresh_prov_notes.iter().cloned());
+            inserted = true;
+        }
+        updated_notes.push(note.clone());
+    }
+    if !inserted {
+        updated_notes.extend(fresh_prov_notes);
+    }
+    result.notes = updated_notes;
+    if result.passed {
+        result.reason = if result.notes.is_empty() {
+            "ok".to_owned()
+        } else {
+            format!("ok ({})", result.notes.join("; "))
+        };
+    }
 }
 
 pub fn load_cached_session(cache_dir: &Path, key: &str) -> Option<QaSessionResult> {
@@ -519,14 +568,13 @@ mod tests {
 
     fn sample_env() -> QaRunEnvFingerprint {
         QaRunEnvFingerprint {
-            exe_sha256: "a".repeat(64),
+            code_sha256: "a".repeat(64),
             ffmpeg_sha256: Some("b".repeat(64)),
             ocr_lang: "en-US".to_owned(),
             gt_sha256: Some("c".repeat(64)),
             baseline_sha256: Some("d".repeat(64)),
             effective_thresholds: QaThresholds::default(),
             overrides: QaThresholdOverrides::default(),
-            current_commit: "60c41bf".to_owned(),
         }
     }
 
@@ -594,9 +642,9 @@ mod tests {
         let sess = sample_session_fp();
         let base_key = session_cache_key(&env, &sess, Some(true));
 
-        let mut env_exe = env.clone();
-        env_exe.exe_sha256 = "z".repeat(64);
-        assert_ne!(base_key, session_cache_key(&env_exe, &sess, Some(true)));
+        let mut env_code = env.clone();
+        env_code.code_sha256 = "z".repeat(64);
+        assert_ne!(base_key, session_cache_key(&env_code, &sess, Some(true)));
 
         let mut env_ff = env.clone();
         env_ff.ffmpeg_sha256 = None;
@@ -621,10 +669,6 @@ mod tests {
         let mut env_ov = env.clone();
         env_ov.overrides.max_pos_delta_w = Some(5.0);
         assert_ne!(base_key, session_cache_key(&env_ov, &sess, Some(true)));
-
-        let mut env_commit = env.clone();
-        env_commit.current_commit = "deadbeef".to_owned();
-        assert_ne!(base_key, session_cache_key(&env_commit, &sess, Some(true)));
 
         assert_ne!(base_key, session_cache_key(&env, &sess, Some(false)));
 
@@ -716,5 +760,50 @@ mod tests {
         store_cached_scenario(&tmp.0, &sc_key2, &sc_kf);
         assert_eq!(load_cached_scenario(&tmp.0, &sc_key2), Some(sc_kf));
         let _ = ScenarioSummary::from_results(&[]);
+    }
+
+    #[test]
+    fn refresh_cached_session_provenance_updates_commit_and_preserves_other_notes() {
+        use gh_core::provenance::{DatasetFingerprint, ReplayProvenance, SessionProvenance};
+
+        let mut res = sample_session_result(true);
+        res.notes = vec![
+            "body smoother".to_owned(),
+            "commit differs (rec=440090f5, cur=11111111)".to_owned(),
+            "nav carried-over pre-web: 72 frames (legacy recording without initial_state)".to_owned(),
+        ];
+        res.reason = format!("ok ({})", res.notes.join("; "));
+        res.provenance = Some(ReplayProvenance {
+            recorded: Some(SessionProvenance {
+                app_version: "5.7.0".to_owned(),
+                git_commit: "440090f5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                data_source: "data_dir".to_owned(),
+                datasets: DatasetFingerprint::default(),
+            }),
+            replay_data_source: "data_dir".to_owned(),
+            replay_datasets: DatasetFingerprint::default(),
+            datasets_match: Some(true),
+            same_commit: Some(false),
+            engine_code_unchanged: Some(false),
+            current_commit: Some("11111111bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+        });
+
+        refresh_cached_session_provenance(&mut res, "99999999cccccccccccccccccccccccccccccccc");
+        assert_eq!(
+            res.provenance.as_ref().and_then(|p| p.current_commit.as_deref()),
+            Some("99999999cccccccccccccccccccccccccccccccc")
+        );
+        assert_eq!(
+            res.notes,
+            vec![
+                "body smoother".to_owned(),
+                "commit differs (rec=440090f5, cur=99999999)".to_owned(),
+                "nav carried-over pre-web: 72 frames (legacy recording without initial_state)".to_owned(),
+            ]
+        );
+        assert_eq!(
+            res.reason,
+            "ok (body smoother; commit differs (rec=440090f5, cur=99999999); nav carried-over pre-web: 72 frames (legacy recording without initial_state))"
+        );
     }
 }

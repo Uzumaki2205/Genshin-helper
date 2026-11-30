@@ -10,6 +10,7 @@ from ._helpers import (
     assert_lan_security_headers,
     bearer_headers,
     build_large_cross_map_request,
+    expected_app_version,
 )
 from .clients import HttpClient, NativeHostClient, WsClient, WsHandshakeError
 from .config import get_config
@@ -257,10 +258,11 @@ class TestTier2NativeHostBoundaries(unittest.TestCase):
                 cwd=str(sb.run_dir),
                 env=sb.build_child_env(),
             ) as host:
+                expected_ver, _ = expected_app_version()
                 host.send_frame(b"{{{not_json")
                 err1 = host.recv_json()
                 self.assertFalse(err1["ok"])
-                self.assertEqual(err1["host_version"], "5.8.2")
+                self.assertEqual(err1["host_version"], expected_ver)
                 self.assertTrue(err1["error"])
 
                 host.send_json({"cmd": "ping"})
@@ -277,10 +279,11 @@ class TestTier2NativeHostBoundaries(unittest.TestCase):
                 cwd=str(sb.run_dir),
                 env=sb.build_child_env(),
             ) as host:
+                expected_ver, _ = expected_app_version()
                 host.send_json({"cmd": "unknown_contract_cmd"})
                 err = host.recv_json()
                 self.assertFalse(err["ok"])
-                self.assertEqual(err["host_version"], "5.8.2")
+                self.assertEqual(err["host_version"], expected_ver)
                 self.assertIn("unknown_contract_cmd", err["error"].lower())
                 rc, rem_out, _ = host.close_and_wait()
                 self.assertEqual(rc, 0)
@@ -294,10 +297,11 @@ class TestTier2NativeHostBoundaries(unittest.TestCase):
                 cwd=str(sb.run_dir),
                 env=sb.build_child_env(),
             ) as host:
+                expected_ver, _ = expected_app_version()
                 host.send_frame(b"[]")
                 err = host.recv_json()
                 self.assertFalse(err["ok"])
-                self.assertEqual(err["host_version"], "5.8.2")
+                self.assertEqual(err["host_version"], expected_ver)
                 rc, rem_out, _ = host.close_and_wait()
                 self.assertEqual(rc, 0)
                 self.assertEqual(rem_out, b"")

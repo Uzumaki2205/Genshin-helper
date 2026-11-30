@@ -47,12 +47,17 @@ $RustManifestPath = Join-Path $RootDir "rust\Cargo.toml"
 $DevHostDir = Join-Path $env:LOCALAPPDATA "GenshinHelper\dev_native_host"
 $LegacyWrapperCmd = Join-Path $DevHostDir "native_host_dev.cmd"
 $ManifestJsonPath = Join-Path $DevHostDir "$HostName.json"
+$FirefoxManifestJsonPath = Join-Path $DevHostDir "$HostName.firefox.json"
 
-$RegPaths = @(
+$ChromiumRegPaths = @(
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
     "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
     "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName"
 )
+$FirefoxRegPaths = @(
+    "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
+)
+$RegPaths = $ChromiumRegPaths + $FirefoxRegPaths
 
 function Test-IsAdmin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -197,6 +202,11 @@ if (Test-Path -LiteralPath $LegacyWrapperCmd) {
     Write-Host "  Removed stale wrapper: $LegacyWrapperCmd" -ForegroundColor DarkGray
 }
 
+$GeckoId = [string]($ExtManifest.browser_specific_settings.gecko.id)
+if (-not $GeckoId) {
+    throw "Missing 'browser_specific_settings.gecko.id' in $ExtManifestPath"
+}
+
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ManifestObj = [ordered]@{
     name = $HostName
@@ -210,9 +220,26 @@ $ManifestObj = [ordered]@{
 $ManifestJson = ($ManifestObj | ConvertTo-Json -Depth 4) + "`r`n"
 [System.IO.File]::WriteAllText($ManifestJsonPath, $ManifestJson, $Utf8NoBom)
 
-foreach ($rp in $RegPaths) {
+$FirefoxManifestObj = [ordered]@{
+    name = $HostName
+    description = "Genshin Helper Dev Native Messaging Host (Wake & Control Desktop Sync Server)"
+    path = $ResolvedHostExe
+    type = "stdio"
+    allowed_extensions = @(
+        $GeckoId
+    )
+}
+$FirefoxManifestJson = ($FirefoxManifestObj | ConvertTo-Json -Depth 4) + "`r`n"
+[System.IO.File]::WriteAllText($FirefoxManifestJsonPath, $FirefoxManifestJson, $Utf8NoBom)
+
+foreach ($rp in $ChromiumRegPaths) {
     New-Item -Path $rp -Force | Out-Null
     Set-ItemProperty -Path $rp -Name "(Default)" -Value $ManifestJsonPath
+    Write-Host "  Registered: $rp" -ForegroundColor Cyan
+}
+foreach ($rp in $FirefoxRegPaths) {
+    New-Item -Path $rp -Force | Out-Null
+    Set-ItemProperty -Path $rp -Name "(Default)" -Value $FirefoxManifestJsonPath
     Write-Host "  Registered: $rp" -ForegroundColor Cyan
 }
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Genshin Helper — Browser Extension Setup (v5.8.2)</title>
+  <title>Genshin Helper — Browser Extension Setup (v5.8.3)</title>
   <style>
     :root {
       --bg: #0b0f19;
@@ -413,7 +413,7 @@
       <div class="hero-left">
         <img class="hero-logo" src="extension/icons/icon128.png" alt="Genshin Helper" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='../extension/icons/icon128.png';}else{this.style.display='none';}">
         <div>
-          <h1 id="hero-title">Genshin Helper — Browser Extension Setup (v5.8.2)</h1>
+          <h1 id="hero-title">Genshin Helper — Browser Extension Setup (v5.8.3)</h1>
           <p id="hero-sub">One-time Off-Store setup • Supports Chrome, Microsoft Edge &amp; Brave</p>
         </div>
       </div>
@@ -431,7 +431,7 @@
     </header>
 
     <div class="mode-bar" role="tablist" aria-label="Setup mode">
-      <button id="mode-btn-update" class="mode-pill is-update" type="button" role="tab" aria-selected="false">Update Extension (v5.8.2)</button>
+      <button id="mode-btn-update" class="mode-pill is-update" type="button" role="tab" aria-selected="false">Update Extension (v5.8.3)</button>
       <button id="mode-btn-fresh" class="mode-pill is-active" type="button" role="tab" aria-selected="true">First-Time Install</button>
     </div>
 
@@ -454,7 +454,7 @@
 
     <section id="update-card" class="card update-card" hidden>
       <span id="update-badge" class="update-badge">UPDATE COMPLETE</span>
-      <h2 id="update-heading">Updated to v5.8.2 — 1 Quick Step to Reload Extension (~5s)</h2>
+      <h2 id="update-heading">Updated to v5.8.3 — 1 Quick Step to Reload Extension (~5s)</h2>
       <p id="update-lead" class="update-lead"></p>
       <div class="steps-two">
         <div class="step step-update">
@@ -495,6 +495,28 @@
       </div>
     </section>
 
+    <section id="firefox-card" class="card">
+      <h2 id="ff-heading">Firefox Setup (1-Click Signed .xpi or Temporary Load)</h2>
+      <p id="ff-lead" class="update-lead"></p>
+      <div class="url-row" style="margin-bottom: 12px;">
+        <a id="btn-ff-releases" class="btn btn-primary" href="https://github.com/tuanminh26596/Genshin-helper/releases/latest" target="_blank" rel="noopener noreferrer">Download Signed .xpi (Releases)</a>
+        <button class="btn btn-ghost copy-url" data-url="about:addons" type="button">Copy about:addons</button>
+        <button class="btn btn-ghost copy-url" data-url="about:debugging#/runtime/this-firefox" type="button">Copy about:debugging</button>
+      </div>
+      <div class="steps-two">
+        <div class="step">
+          <div class="step-num">1</div>
+          <h3 id="ff1-title">Permanent Install (.xpi)</h3>
+          <p id="ff1-body"></p>
+        </div>
+        <div class="step">
+          <div class="step-num">2</div>
+          <h3 id="ff2-title">Temporary Fallback (about:debugging)</h3>
+          <p id="ff2-body"></p>
+        </div>
+      </div>
+    </section>
+
     <section class="card">
       <h2 id="notes-heading">Important Notes</h2>
       <ul class="note-list">
@@ -531,8 +553,8 @@
     (function () {
       var STR = {
         en: {
-          title: 'Genshin Helper — Browser Extension Setup (v5.8.2)',
-          sub: 'One-time Off-Store setup • Supports Chrome, Microsoft Edge & Brave',
+          title: 'Genshin Helper — Browser Extension Setup (v5.8.3)',
+          sub: 'One-time Off-Store setup • Supports Chrome, Microsoft Edge, Brave & Firefox',
           chipTitle: 'Click to re-check Desktop Server',
           checking: 'Checking Desktop App...',
           running: 'Desktop App: Running',
@@ -547,22 +569,29 @@
           s2b: 'Turn on the Developer mode toggle in the top-right corner (Chrome/Brave) or left sidebar (Edge).',
           s3t: 'Load Unpacked Folder',
           s3b: 'Click Load unpacked, paste the copied folder path, click Select Folder, and pin the Genshin Helper icon to your toolbar.',
+          ffHead: 'Firefox Setup (1-Click Signed .xpi or Temporary Load)',
+          ffLead: 'Firefox Native Messaging host (com.genshinhelper.host) is already registered by Setup so the Power button works after installing the extension.',
+          ffReleasesBtn: 'Download Signed .xpi (Releases)',
+          ff1t: '1. Permanent Install (Signed .xpi — Firefox 140+)',
+          ff1b: 'Download GenshinHelper-Firefox-v5.8.3.xpi from GitHub Releases, then drag it onto Firefox or open about:addons → gear icon → Install Add-on From File... and pick the .xpi.',
+          ff2t: '2. Temporary Dev Fallback (about:debugging)',
+          ff2b: 'If no signed .xpi is downloaded yet, open about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... and pick manifest.json inside the Extension folder path above.',
           notesHead: 'Important Notes',
           n1: 'First launch setup: The desktop app automatically downloads public HoYoLAB map data (~15 MB) into %LOCALAPPDATA%\\GenshinHelper\\data once.',
           n2: 'Do not move or delete the loaded extension folder — its fixed ID keeps Native Messaging linked so the Power toggle works anytime.',
           n3: 'Recommended game display: Set Genshin Impact to Borderless Windowed so the 360° Mini-HUD and single-monitor toasts appear over the game.',
           n4: 'Default Shift-free left-hand hotkeys: Alt + F (mark target), Alt + T (undo), Alt + H (guide card), Alt + E (next target), Alt + F6 (cancel lock), Alt + ` (Radar), Alt + F7 (edit layout), Alt + F11 (sync & mark), Alt + F12 (bug report).',
-          modeUpdate: 'Update Extension (v5.8.2)',
+          modeUpdate: 'Update Extension (v5.8.3)',
           modeFresh: 'First-Time Install',
           quickUrlHead: 'Quick browser shortcuts — open your browser Extensions page to reload Genshin Helper:',
           updateBadge: 'UPDATE COMPLETE',
-          updateHead: 'Updated to v5.8.2 — Reload Extension in 5 Seconds',
-          updateHeadFrom: 'Updated v{prev} → v5.8.2 — Reload Extension in 5 Seconds',
+          updateHead: 'Updated to v5.8.3 — Reload Extension in 5 Seconds',
+          updateHeadFrom: 'Updated v{prev} → v5.8.3 — Reload Extension in 5 Seconds',
           updateLead: 'The new Extension files have already been updated in your existing install folder. You do NOT need to remove or Load unpacked again — all hotkeys and settings are preserved. (Upgrades from v5.6.0+ auto-reload automatically; for older versions or same-version reinstalls, click Reload once below.)',
           u1t: '1. Open Extensions Page',
           u1b: 'Click one of the copy buttons above (chrome://extensions, edge://extensions, or brave://extensions), paste into the address bar, and press Enter.',
           u2t: '2. Click Reload (↻) or Restart Browser',
-          u2b: 'Find the Genshin Helper card and click the circular Reload (↻) icon — or simply close and reopen your browser. The Extension will immediately switch to v5.8.2.',
+          u2b: 'Find the Genshin Helper card and click the circular Reload (↻) icon — or simply close and reopen your browser. The Extension will immediately switch to v5.8.3.',
           updateFootPrefix: 'Never installed the Extension on this browser before? ',
           updateFootBtn: 'Switch to First-Time Install steps',
           supportHead: '☕ Enjoying Genshin-Helper? Buy the author a coffee!',
@@ -574,8 +603,8 @@
           copiedUrl: 'Copied URL — paste into the address bar and press Enter!'
         },
         vi: {
-          title: 'Genshin Helper — Cài đặt Browser Extension (v5.8.2)',
-          sub: 'Cài 1 lần duy nhất (Off-Store) • Hỗ trợ Chrome, Microsoft Edge & Brave',
+          title: 'Genshin Helper — Cài đặt Browser Extension (v5.8.3)',
+          sub: 'Cài 1 lần duy nhất (Off-Store) • Hỗ trợ Chrome, Microsoft Edge, Brave & Firefox',
           chipTitle: 'Nhấn để kiểm tra lại Desktop Server',
           checking: 'Đang kiểm tra Desktop App...',
           running: 'Desktop App: Đang chạy',
@@ -590,22 +619,29 @@
           s2b: 'Gạt công tắc Developer mode (Chế độ nhà phát triển) ở góc trên phải (Chrome/Brave) hoặc thanh bên trái (Edge).',
           s3t: 'Chọn Load unpacked',
           s3b: 'Nhấn Load unpacked (Tải tiện ích đã giải nén), dán đường dẫn vừa copy, nhấn Select Folder rồi ghim biểu tượng Genshin Helper lên thanh công cụ.',
+          ffHead: 'Cài trên Firefox (1-click bằng .xpi đã ký hoặc nạp tạm)',
+          ffLead: 'Bộ cài Windows đã tự đăng ký Native Messaging cho Firefox (com.genshinhelper.host) nên nút Nguồn (Power) trong Popup hoạt động ngay sau khi cài.',
+          ffReleasesBtn: 'Tải file .xpi đã ký (Releases)',
+          ff1t: '1. Cài cố định (.xpi đã ký — Firefox 140+)',
+          ff1b: 'Tải file GenshinHelper-Firefox-v5.8.3.xpi từ GitHub Releases rồi kéo thả vào cửa sổ Firefox, hoặc mở about:addons → biểu tượng bánh răng → Install Add-on From File... và chọn file .xpi.',
+          ff2t: '2. Nạp tạm để dùng ngay / dev (about:debugging)',
+          ff2b: 'Nếu chưa tải bản .xpi đã ký, mở about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... và chọn manifest.json trong thư mục Extension ở trên.',
           notesHead: 'Lưu ý quan trọng khi sử dụng',
           n1: 'Lần chạy đầu tiên: Desktop App sẽ tự tải dữ liệu bản đồ công khai của HoYoLAB (~15 MB) về %LOCALAPPDATA%\\GenshinHelper\\data trong vài giây.',
           n2: 'Không xóa hay di chuyển thư mục extension — Extension giữ ID cố định để kết nối Native Messaging với nút Bật/Tắt Server trong Popup.',
           n3: 'Khuyên dùng Borderless Windowed trong Genshin Impact để Mini-HUD la bàn 360° và thông báo nổi hiển thị đè lên game.',
           n4: 'Phím tắt tay trái (không dùng Shift): Alt + F (ghim mục tiêu), Alt + T (hoàn tác), Alt + H (thẻ hướng dẫn), Alt + E (mục tiêu kế), Alt + F6 (hủy khóa), Alt + ` (Radar), Alt + F7 (sửa bố cục), Alt + F11 (sync & ghim), Alt + F12 (chụp báo lỗi).',
-          modeUpdate: 'Cập nhật Extension (v5.8.2)',
+          modeUpdate: 'Cập nhật Extension (v5.8.3)',
           modeFresh: 'Cài mới lần đầu',
           quickUrlHead: 'Lối tắt nhanh — mở trang Quản lý Tiện ích (Extensions) của trình duyệt để tải lại Genshin Helper:',
           updateBadge: 'CẬP NHẬT HOÀN TẤT',
-          updateHead: 'Đã cập nhật lên v5.8.2 — Chỉ cần bấm Tải lại (↻) trong 5 giây',
-          updateHeadFrom: 'Đã cập nhật v{prev} → v5.8.2 — Chỉ cần bấm Tải lại (↻) trong 5 giây',
+          updateHead: 'Đã cập nhật lên v5.8.3 — Chỉ cần bấm Tải lại (↻) trong 5 giây',
+          updateHeadFrom: 'Đã cập nhật v{prev} → v5.8.3 — Chỉ cần bấm Tải lại (↻) trong 5 giây',
           updateLead: 'Bộ cài đã tự động cập nhật sẵn toàn bộ file Extension mới đè vào thư mục cũ. Bạn KHÔNG cần gỡ bỏ hay Load unpacked lại — mọi phím tắt, vị trí HUD và dữ liệu bản đồ đều giữ nguyên 100%. (Bản nâng cấp từ v5.6.0+ tự tải lại Extension; riêng bản cũ hơn hoặc cài đè cùng bản, hãy bấm Tải lại 1 lần bên dưới.)',
           u1t: '1. Mở trang Extensions',
           u1b: 'Nhấn nút Copy phía trên (chrome://extensions, edge://extensions hoặc brave://extensions), dán vào thanh địa chỉ trình duyệt rồi nhấn Enter.',
           u2t: '2. Bấm Tải lại (↻) hoặc tắt mở lại trình duyệt',
-          u2b: 'Tìm thẻ Genshin Helper và bấm biểu tượng mũi tên xoay ↻ (Reload) ở góc dưới thẻ — hoặc đơn giản tắt mở lại trình duyệt. Extension sẽ lên ngay v5.8.2.',
+          u2b: 'Tìm thẻ Genshin Helper và bấm biểu tượng mũi tên xoay ↻ (Reload) ở góc dưới thẻ — hoặc đơn giản tắt mở lại trình duyệt. Extension sẽ lên ngay v5.8.3.',
           updateFootPrefix: 'Chưa từng cài Extension trên trình duyệt này trước đây? ',
           updateFootBtn: 'Chuyển sang hướng dẫn Cài mới lần đầu',
           supportHead: '☕ Công cụ giúp ích cho bạn? Mời tác giả một ly cà phê!',
@@ -667,7 +703,7 @@
         document.getElementById('mode-btn-fresh').textContent = L.modeFresh;
         document.getElementById('quick-url-heading').textContent = L.quickUrlHead;
         document.getElementById('update-badge').textContent = L.updateBadge;
-        document.getElementById('update-heading').textContent = (prevVersion && prevVersion !== '5.8.2')
+        document.getElementById('update-heading').textContent = (prevVersion && prevVersion !== '5.8.3')
           ? L.updateHeadFrom.replace('{prev}', prevVersion)
           : L.updateHead;
         document.getElementById('update-lead').textContent = L.updateLead;
@@ -687,6 +723,13 @@
         document.getElementById('s2-body').textContent = L.s2b;
         document.getElementById('s3-title').textContent = L.s3t;
         document.getElementById('s3-body').textContent = L.s3b;
+        document.getElementById('ff-heading').textContent = L.ffHead;
+        document.getElementById('ff-lead').textContent = L.ffLead;
+        document.getElementById('btn-ff-releases').textContent = L.ffReleasesBtn;
+        document.getElementById('ff1-title').textContent = L.ff1t;
+        document.getElementById('ff1-body').textContent = L.ff1b;
+        document.getElementById('ff2-title').textContent = L.ff2t;
+        document.getElementById('ff2-body').textContent = L.ff2b;
         document.getElementById('notes-heading').textContent = L.notesHead;
         document.getElementById('n1').textContent = L.n1;
         document.getElementById('n2').textContent = L.n2;
@@ -776,7 +819,7 @@
           .then(function (data) {
             dot.className = 'dot ok';
             var mode = data.engine_active === false ? 'Standby' : 'Active';
-            lbl.textContent = STR[lang].running + ' (' + mode + ' • v' + (data.version || '5.8.2') + ')';
+            lbl.textContent = STR[lang].running + ' (' + mode + ' • v' + (data.version || '5.8.3') + ')';
           })
           .catch(function () {
             dot.className = 'dot err';

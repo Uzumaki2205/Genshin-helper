@@ -93,7 +93,13 @@ def verify_extension_i18n_and_manifest() -> None:
 
     manifest = _read_json("extension/manifest.json")
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "5.8.2"
+    ext_ver = str(manifest.get("version", "")).strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", ext_ver), f"Invalid semver in manifest.json: {ext_ver!r}"
+    cargo_txt = _read_text("rust/Cargo.toml")
+    cargo_m = re.search(r'(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"', cargo_txt)
+    assert cargo_m and cargo_m.group(1) == ext_ver, (
+        f"rust/Cargo.toml version {cargo_m.group(1) if cargo_m else None!r} != manifest.json {ext_ver!r}"
+    )
     assert "nativeMessaging" in manifest.get("permissions", [])
     assert "scripting" in manifest.get("permissions", [])
     assert manifest.get("key"), "Missing pinned RSA key in extension/manifest.json"
@@ -101,12 +107,20 @@ def verify_extension_i18n_and_manifest() -> None:
     ext_id = "".join(chr(97 + (b >> 4)) + chr(97 + (b & 15)) for b in hashlib.sha256(der).digest()[:16])
     assert ext_id == EXPECTED_EXT_ID, f"Pinned extension ID changed: got {ext_id}, expected {EXPECTED_EXT_ID}"
 
-    # Firefox port: one directory, both background models, stable Gecko add-on ID.
+    # Firefox port: one directory, both background models, stable Gecko add-on ID + AMO consent key.
     gecko = manifest.get("browser_specific_settings", {}).get("gecko", {})
     assert gecko.get("id") == "genshin-helper@tuanminh26596.github.io", (
         f"Unexpected Firefox add-on ID: {gecko.get('id')!r}"
     )
     assert gecko.get("strict_min_version"), "Firefox strict_min_version is missing"
+    dcp = gecko.get("data_collection_permissions", {})
+    assert dcp.get("required") == ["none"], (
+        f"Firefox data_collection_permissions.required must be ['none'], got {dcp!r}"
+    )
+    ff_nh = _read_json("installer/native_host_manifest.firefox.json")
+    assert gecko.get("id") in ff_nh.get("allowed_extensions", []), (
+        "installer/native_host_manifest.firefox.json missing pinned gecko.id"
+    )
     assert "activeTab" in manifest.get("permissions", []), (
         "activeTab is required for Firefox captureVisibleTab diagnostics"
     )
@@ -234,12 +248,19 @@ def verify_extension_i18n_and_manifest() -> None:
     missing_imp_js = sorted(importer_js_keys - set(ext_en.keys()))
     assert not missing_imp_js, f"Undefined i18n keys referenced in importer.js: {missing_imp_js}"
 
-    # Verify zero eval() in all extension JS files
+    # Verify zero eval() and zero dynamic innerHTML/outerHTML/insertAdjacentHTML sinks (AMO lint safety)
     ext_dir = os.path.join(PROJECT_ROOT, "extension")
     for fn in os.listdir(ext_dir):
         if fn.endswith(".js"):
             txt = _read_text(f"extension/{fn}")
             assert "eval(" not in txt, f"Disallowed eval() in extension/{fn}"
+            assert ".outerHTML" not in txt, f"Disallowed outerHTML in extension/{fn}"
+            assert "insertAdjacentHTML(" not in txt, f"Disallowed insertAdjacentHTML in extension/{fn}"
+            for line_no, line in enumerate(txt.splitlines(), 1):
+                if ".innerHTML" in line and not re.search(r"\.innerHTML\s*=\s*(['\"]).*\1\s*;?\s*$", line):
+                    raise AssertionError(
+                        f"Unsafe dynamic innerHTML assignment at extension/{fn}:{line_no}: {line.strip()}"
+                    )
 
     print(
         f"  [OK] Extension manifest ({ext_id}), popup.html/popup.js/page_main.js key coverage "

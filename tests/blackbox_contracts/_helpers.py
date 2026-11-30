@@ -6,6 +6,16 @@ import unittest
 from typing import Any, Dict, List
 
 from .clients import HttpResponse
+from .config import repo_root
+
+
+def expected_app_version() -> tuple[str, str]:
+    """Reads `(version, 'v' + version)` from canonical `extension/manifest.json`."""
+    manifest_path = repo_root() / "extension" / "manifest.json"
+    ver = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("version", "")).strip()
+    if not ver:
+        raise AssertionError(f"Missing version in {manifest_path}")
+    return ver, f"v{ver}"
 
 EXPECTED_CORS_HEADERS = {
     "access-control-allow-origin": "*",

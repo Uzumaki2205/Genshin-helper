@@ -8,8 +8,8 @@
 use crate::qa_cache::{
     SessionInputFingerprint, build_run_env_fingerprint, build_session_input_fingerprint,
     compute_session_engine_unchanged, default_qa_cache_dir, load_cached_scenario,
-    load_cached_session, scenario_cache_key, session_cache_key, store_cached_scenario,
-    store_cached_session,
+    load_cached_session, refresh_cached_session_provenance, scenario_cache_key, session_cache_key,
+    store_cached_scenario, store_cached_session,
 };
 use crate::replay::{
     DEFAULT_DRIFT_THRESHOLD_W, ObservedFrame, RecordingFidelityReport, ReplayFullOutput,
@@ -2085,7 +2085,6 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
             &opts.baseline_path,
             &eff_thresholds,
             &opts.overrides,
-            &current_commit,
         )
     } else {
         None
@@ -2135,8 +2134,9 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 _ => None,
             };
             if let Some(ref key) = sess_key
-                && let Some(cached) = load_cached_session(&cache_dir, key)
+                && let Some(mut cached) = load_cached_session(&cache_dir, key)
             {
+                refresh_cached_session_provenance(&mut cached, &current_commit);
                 cache_hits += 1;
                 println!("{}", format_qa_row(&cached));
                 let _ = std::io::stdout().flush();
@@ -2267,8 +2267,9 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 _ => None,
             };
             if let Some(ref key) = sess_key
-                && let Some(cached) = load_cached_session(&cache_dir, key)
+                && let Some(mut cached) = load_cached_session(&cache_dir, key)
             {
+                refresh_cached_session_provenance(&mut cached, &current_commit);
                 cache_hits += 1;
                 coord.push_session(idx, cached, None);
                 continue;
@@ -2305,6 +2306,22 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
 
         let uncached_count = pending_sessions.len() + pending_scenarios.len();
         if uncached_count > 0 {
+            let cpus = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            effective_jobs = match opts.jobs {
+                Some(n) => n.min(uncached_count.max(1)),
+                None => {
+                    let (total_mb, avail_mb) = gh_win32::sys_info::query_system_memory_mb()
+                        .map(|(t, a)| (Some(t), Some(a)))
+                        .unwrap_or((None, None));
+                    compute_auto_jobs(cpus, avail_mb, total_mb, uncached_count)
+                }
+            };
+            // Bound per-worker ffmpeg decoder threads so N parallel QA sessions do not spawn
+            // N * logical_cpus decoder threads competing against Rayon CV workers.
+            let per_job_ffmpeg_threads = Some((cpus / effective_jobs.max(1)).clamp(1, 3));
+
             let shared_sandbox = TempSandboxDir::new("gh_sim_qa_shared")?;
             let verified_gt = Arc::new(VerifiedGtFile::load_or_default(&opts.gt_file)?);
             let engine_unchanged_cache = Arc::new(Mutex::new(HashMap::new()));
@@ -2330,7 +2347,7 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                     repo_root: repo_root.clone(),
                     dataset_fingerprint: ds_fp,
                     engine_unchanged_cache: Arc::clone(&engine_unchanged_cache),
-                    ffmpeg_threads: None,
+                    ffmpeg_threads: per_job_ffmpeg_threads,
                 });
                 ctx_by_key.insert(ds_key, Arc::clone(&ctx));
                 ctx
@@ -2381,19 +2398,6 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 });
             }
             work_items.sort_by_key(|w| (w.sort_key(), w.weight()));
-
-            effective_jobs = match opts.jobs {
-                Some(n) => n.min(work_items.len().max(1)),
-                None => {
-                    let cpus = std::thread::available_parallelism()
-                        .map(std::num::NonZeroUsize::get)
-                        .unwrap_or(1);
-                    let (total_mb, avail_mb) = gh_win32::sys_info::query_system_memory_mb()
-                        .map(|(t, a)| (Some(t), Some(a)))
-                        .unwrap_or((None, None));
-                    compute_auto_jobs(cpus, avail_mb, total_mb, work_items.len())
-                }
-            };
 
             let queue = Mutex::new(VecDeque::from(work_items));
             let coord_mutex = Mutex::new(coord);
