@@ -13,7 +13,7 @@
 //!      devices never double-fire.
 //!   3. Zero `SendInput` calls — input is strictly read-only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -28,10 +28,11 @@ use serde::{Deserialize, Serialize};
 use crate::gamepad_db::GamepadDb;
 use crate::gamepad_hid::{
     GenericHidDescriptor, decode_known_hid_report, format_vid_pid, infer_glyph_family,
-    is_xinput_raw_device_path,
+    is_xinput_raw_device_path, parse_vid_pid_from_raw_device_path, should_ignore_raw_hid_device,
 };
 
 pub type GamepadActionCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type GamepadControllerConnectedCallback = Arc<dyn Fn() + Send + Sync>;
 pub type GamepadForegroundCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 const ACTION_RETRIGGER_GUARD_MS: u64 = 120;
@@ -726,7 +727,10 @@ struct RawHidDeviceEntry {
     pid: u16,
     vid_pid: String,
     glyph: GamepadGlyphStyle,
+    device_path: Option<String>,
+    report_len: usize,
     generic_desc: Option<GenericHidDescriptor>,
+    reader_open_attempted: bool,
     reader: Option<OverlappedHidReader>,
 }
 
@@ -909,15 +913,21 @@ impl Drop for OverlappedHidReader {
     }
 }
 
+enum GamepadDispatchEvent {
+    Action(String),
+    ControllerConnected,
+}
+
 /// Thread-safe Win32 controller hotkey manager.
 pub struct GamepadManager {
     core: Arc<Mutex<GamepadEngineCore>>,
     on_action: GamepadActionCallback,
+    on_controller_connected: Mutex<Option<GamepadControllerConnectedCallback>>,
     foreground_check: Mutex<Option<GamepadForegroundCheck>>,
     running: Arc<AtomicBool>,
     epoch: Arc<Instant>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    dispatcher_tx: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+    dispatcher_tx: Mutex<Option<std::sync::mpsc::Sender<GamepadDispatchEvent>>>,
     dispatcher_thread: Mutex<Option<JoinHandle<()>>>,
     msg_hwnd: Arc<Mutex<Option<isize>>>,
 }
@@ -927,6 +937,7 @@ impl GamepadManager {
         Arc::new(Self {
             core: Arc::new(Mutex::new(GamepadEngineCore::new(config))),
             on_action,
+            on_controller_connected: Mutex::new(None),
             foreground_check: Mutex::new(None),
             running: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(Instant::now()),
@@ -935,6 +946,12 @@ impl GamepadManager {
             dispatcher_thread: Mutex::new(None),
             msg_hwnd: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn set_on_controller_connected(&self, cb: GamepadControllerConnectedCallback) {
+        if let Ok(mut guard) = self.on_controller_connected.lock() {
+            *guard = Some(cb);
+        }
     }
 
     pub fn set_foreground_check(&self, check: GamepadForegroundCheck) {
@@ -1024,17 +1041,31 @@ impl GamepadManager {
             return;
         }
 
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (tx, rx) = std::sync::mpsc::channel::<GamepadDispatchEvent>();
         let running_disp = Arc::clone(&self.running);
         let on_action_disp = Arc::clone(&self.on_action);
+        let me_disp = Arc::downgrade(self);
         match std::thread::Builder::new()
             .name("gh-gamepad-dispatch".into())
             .spawn(move || {
-                while let Ok(act) = rx.recv() {
+                while let Ok(evt) = rx.recv() {
                     if !running_disp.load(Ordering::Acquire) {
                         break;
                     }
-                    on_action_disp(&act);
+                    match evt {
+                        GamepadDispatchEvent::Action(act) => on_action_disp(&act),
+                        GamepadDispatchEvent::ControllerConnected => {
+                            if let Some(mgr) = me_disp.upgrade()
+                                && let Some(cb) = mgr
+                                    .on_controller_connected
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                            {
+                                cb();
+                            }
+                        }
+                    }
                 }
             }) {
             Ok(h) => {
@@ -1106,7 +1137,53 @@ impl GamepadManager {
             && let Some(ref tx) = *guard
         {
             for act in actions {
-                let _ = tx.send(act);
+                let _ = tx.send(GamepadDispatchEvent::Action(act));
+            }
+        }
+    }
+
+    fn notify_connected_transition(&self, prev_count: usize, new_count: usize) {
+        if prev_count == 0
+            && new_count > 0
+            && let Ok(guard) = self.dispatcher_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send(GamepadDispatchEvent::ControllerConnected);
+        }
+    }
+
+    fn register_raw_hid_entry(&self, handle_key: usize, entry: &RawHidDeviceEntry, now_ms: u64) {
+        let mut prev_count = 0usize;
+        let mut new_count = 0usize;
+        if let Ok(mut core) = self.core.lock() {
+            prev_count = core.connected_count();
+            core.register_connected_device(
+                DeviceKey::RawHid(handle_key),
+                GamepadBackend::RawInputHid,
+                &entry.vid_pid,
+                None,
+                "rawinput_idle",
+                entry.glyph,
+                now_ms,
+            );
+            new_count = core.connected_count();
+        }
+        self.notify_connected_transition(prev_count, new_count);
+    }
+
+    fn try_register_vacant_raw_hid(
+        &self,
+        raw_devices: &mut HashMap<usize, RawHidDeviceEntry>,
+        handle_key: usize,
+        raw_handle: *mut std::ffi::c_void,
+        db: &GamepadDb,
+        now_ms: u64,
+    ) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = raw_devices.entry(handle_key) {
+            let kb_ids = collect_keyboard_vid_pids();
+            if let Some(entry) = inspect_raw_hid_device(raw_handle, db, &kb_ids) {
+                self.register_raw_hid_entry(handle_key, &entry, now_ms);
+                slot.insert(entry);
             }
         }
     }
@@ -1137,11 +1214,14 @@ impl GamepadManager {
             })
         });
         if let Some(st) = decoded {
+            let mut prev_count = 0usize;
+            let mut new_count = 0usize;
             let actions = self
                 .core
                 .lock()
                 .map(|mut core| {
-                    core.update_device(
+                    prev_count = core.connected_count();
+                    let out = core.update_device(
                         DeviceKey::RawHid(handle_key),
                         GamepadBackend::RawInputHid,
                         vid_pid,
@@ -1153,9 +1233,12 @@ impl GamepadManager {
                         st.rt,
                         now_ms,
                         fg_active,
-                    )
+                    );
+                    new_count = core.connected_count();
+                    out
                 })
                 .unwrap_or_default();
+            self.notify_connected_transition(prev_count, new_count);
             self.dispatch_actions(actions);
         }
     }
@@ -1253,20 +1336,10 @@ impl GamepadManager {
                 },
             ];
             if unsafe { RegisterRawInputDevices(&rids, size_of::<RAWINPUTDEVICE>() as u32) }.is_ok() {
-                refresh_raw_device_catalog(&mut raw_devices);
+                refresh_raw_device_catalog(&mut raw_devices, &db);
                 let init_ms = self.now_ms();
-                if let Ok(mut core) = self.core.lock() {
-                    for (&handle_key, dev) in &raw_devices {
-                        core.register_connected_device(
-                            DeviceKey::RawHid(handle_key),
-                            GamepadBackend::RawInputHid,
-                            &dev.vid_pid,
-                            None,
-                            "rawinput_idle",
-                            dev.glyph,
-                            init_ms,
-                        );
-                    }
+                for (&handle_key, dev) in &raw_devices {
+                    self.register_raw_hid_entry(handle_key, dev, init_ms);
                 }
             }
         }
@@ -1275,6 +1348,11 @@ impl GamepadManager {
             let now_inst = Instant::now();
             let now_ms = self.now_ms();
             let mut wake_requested = false;
+            let mut should_stream = self
+                .core
+                .lock()
+                .map(|c| c.config().enabled || c.is_recording())
+                .unwrap_or(false);
 
             if now_inst >= next_fg_refresh {
                 cached_fg_active = self.is_foreground_active();
@@ -1295,22 +1373,13 @@ impl GamepadManager {
                             let handle_key = msg.lParam.0 as usize;
                             match msg.wParam.0 {
                                 GIDC_ARRIVAL => {
-                                    if !raw_devices.contains_key(&handle_key)
-                                        && let Some(entry) = inspect_raw_hid_device(msg.lParam.0 as *mut c_void)
-                                    {
-                                        if let Ok(mut core) = self.core.lock() {
-                                            core.register_connected_device(
-                                                DeviceKey::RawHid(handle_key),
-                                                GamepadBackend::RawInputHid,
-                                                &entry.vid_pid,
-                                                None,
-                                                "rawinput_idle",
-                                                entry.glyph,
-                                                now_ms,
-                                            );
-                                        }
-                                        raw_devices.insert(handle_key, entry);
-                                    }
+                                    self.try_register_vacant_raw_hid(
+                                        &mut raw_devices,
+                                        handle_key,
+                                        msg.lParam.0 as *mut c_void,
+                                        &db,
+                                        now_ms,
+                                    );
                                 }
                                 GIDC_REMOVAL => {
                                     raw_devices.remove(&handle_key);
@@ -1347,12 +1416,15 @@ impl GamepadManager {
                                     let header = unsafe { (*raw_ptr).header };
                                     if header.dwType == RIM_TYPEHID.0 && !header.hDevice.is_invalid() {
                                         let handle_key = header.hDevice.0 as usize;
-                                        if !raw_devices.contains_key(&handle_key)
-                                            && let Some(entry) = inspect_raw_hid_device(header.hDevice.0)
-                                        {
-                                            raw_devices.insert(handle_key, entry);
-                                        }
-                                        if let Some(dev) = raw_devices.get(&handle_key)
+                                        self.try_register_vacant_raw_hid(
+                                            &mut raw_devices,
+                                            handle_key,
+                                            header.hDevice.0,
+                                            &db,
+                                            now_ms,
+                                        );
+                                        if should_stream
+                                            && let Some(dev) = raw_devices.get(&handle_key)
                                             && dev.reader.is_none()
                                         {
                                             let hid_header = unsafe { &(*raw_ptr).data.hid };
@@ -1405,42 +1477,53 @@ impl GamepadManager {
                 cached_fg_active = self.is_foreground_active();
                 next_fg_refresh = Instant::now() + FG_REFRESH_INTERVAL;
                 fg_active = cached_fg_active;
+                should_stream = self
+                    .core
+                    .lock()
+                    .map(|c| c.config().enabled || c.is_recording())
+                    .unwrap_or(false);
             }
 
+            // Lazily open OverlappedHidReader handles only while active or recording, and close
+            // immediately when disabled (zero idle CreateFileW handles on user peripherals).
+            sync_raw_hid_readers(&mut raw_devices, should_stream);
+
             // 1b. Drain non-blocking shared overlapped HID streams (works reliably even when Win11 withholds background WM_INPUT).
-            disconnected_raw.clear();
-            for (&handle_key, dev) in &mut raw_devices {
-                let vid = dev.vid;
-                let pid = dev.pid;
-                let vid_pid = dev.vid_pid.clone();
-                let glyph = dev.glyph;
-                let generic_desc = dev.generic_desc.clone();
-                let Some(reader) = dev.reader.as_mut() else {
-                    continue;
-                };
-                let ok = reader.drain_ready(16, |report| {
-                    self.process_raw_hid_report(
-                        handle_key,
-                        vid,
-                        pid,
-                        &vid_pid,
-                        glyph,
-                        generic_desc.as_ref(),
-                        &db,
-                        report,
-                        now_ms,
-                        fg_active,
-                        &mut scratch_report,
-                    );
-                });
-                if !ok {
-                    disconnected_raw.push(handle_key);
+            if should_stream {
+                disconnected_raw.clear();
+                for (&handle_key, dev) in &mut raw_devices {
+                    let vid = dev.vid;
+                    let pid = dev.pid;
+                    let vid_pid = dev.vid_pid.clone();
+                    let glyph = dev.glyph;
+                    let generic_desc = dev.generic_desc.clone();
+                    let Some(reader) = dev.reader.as_mut() else {
+                        continue;
+                    };
+                    let ok = reader.drain_ready(16, |report| {
+                        self.process_raw_hid_report(
+                            handle_key,
+                            vid,
+                            pid,
+                            &vid_pid,
+                            glyph,
+                            generic_desc.as_ref(),
+                            &db,
+                            report,
+                            now_ms,
+                            fg_active,
+                            &mut scratch_report,
+                        );
+                    });
+                    if !ok {
+                        disconnected_raw.push(handle_key);
+                    }
                 }
-            }
-            for handle_key in disconnected_raw.drain(..) {
-                raw_devices.remove(&handle_key);
-                if let Ok(mut core) = self.core.lock() {
-                    core.remove_device(DeviceKey::RawHid(handle_key), now_ms);
+                for handle_key in disconnected_raw.drain(..) {
+                    raw_devices.remove(&handle_key);
+                    if let Ok(mut core) = self.core.lock() {
+                        core.remove_device(DeviceKey::RawHid(handle_key), now_ms);
+                    }
                 }
             }
 
@@ -1455,11 +1538,14 @@ impl GamepadManager {
                         let mask = xinput_buttons_to_mask(xstate.Gamepad.wButtons.0);
                         let lt = f32::from(xstate.Gamepad.bLeftTrigger) / 255.0;
                         let rt = f32::from(xstate.Gamepad.bRightTrigger) / 255.0;
+                        let mut prev_count = 0usize;
+                        let mut new_count = 0usize;
                         let actions = self
                             .core
                             .lock()
                             .map(|mut core| {
-                                core.update_device(
+                                prev_count = core.connected_count();
+                                let out = core.update_device(
                                     DeviceKey::XInput(slot_idx as u8),
                                     GamepadBackend::XInput,
                                     "045E:028E",
@@ -1471,9 +1557,12 @@ impl GamepadManager {
                                     rt,
                                     now_ms,
                                     fg_active,
-                                )
+                                );
+                                new_count = core.connected_count();
+                                out
                             })
                             .unwrap_or_default();
+                        self.notify_connected_transition(prev_count, new_count);
                         self.dispatch_actions(actions);
                     } else if *was_connected {
                         *was_connected = false;
@@ -1546,12 +1635,83 @@ impl GamepadManager {
     }
 }
 
-fn inspect_raw_hid_device(raw_handle: *mut std::ffi::c_void) -> Option<RawHidDeviceEntry> {
+fn query_raw_device_path(hdev: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use std::ffi::c_void;
+    use windows::Win32::UI::Input::{GetRawInputDeviceInfoW, RIDI_DEVICENAME};
+
+    let mut name_chars = 0u32;
+    unsafe {
+        GetRawInputDeviceInfoW(Some(hdev), RIDI_DEVICENAME, None, &mut name_chars);
+    }
+    if name_chars == 0 || name_chars >= 1024 {
+        return None;
+    }
+    let mut wide = vec![0u16; name_chars as usize];
+    let rc_name = unsafe {
+        GetRawInputDeviceInfoW(
+            Some(hdev),
+            RIDI_DEVICENAME,
+            Some(wide.as_mut_ptr().cast::<c_void>()),
+            &mut name_chars,
+        )
+    };
+    if rc_name == u32::MAX {
+        return None;
+    }
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let path = String::from_utf16_lossy(&wide[..len]);
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn collect_keyboard_vid_pids() -> HashSet<(u16, u16)> {
+    use windows::Win32::UI::Input::{GetRawInputDeviceList, RAWINPUTDEVICELIST, RIM_TYPEKEYBOARD};
+
+    let mut out = HashSet::new();
+    let mut count = 0u32;
+    let elem_size = size_of::<RAWINPUTDEVICELIST>() as u32;
+    if unsafe { GetRawInputDeviceList(None, &mut count, elem_size) } == u32::MAX || count == 0 {
+        return out;
+    }
+    let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
+    let got = unsafe { GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut count, elem_size) };
+    if got == u32::MAX {
+        return out;
+    }
+    for dev in list.into_iter().take(got as usize) {
+        if dev.dwType == RIM_TYPEKEYBOARD
+            && !dev.hDevice.is_invalid()
+            && let Some(path) = query_raw_device_path(dev.hDevice)
+            && let Some((vid, pid)) = parse_vid_pid_from_raw_device_path(&path)
+        {
+            out.insert((vid, pid));
+        }
+    }
+    out
+}
+
+fn sync_raw_hid_readers(raw_devices: &mut HashMap<usize, RawHidDeviceEntry>, should_stream: bool) {
+    for dev in raw_devices.values_mut() {
+        if !should_stream {
+            dev.reader = None;
+            dev.reader_open_attempted = false;
+        } else if dev.reader.is_none() && !dev.reader_open_attempted {
+            dev.reader_open_attempted = true;
+            if let Some(ref path) = dev.device_path {
+                dev.reader = OverlappedHidReader::open(path, dev.report_len);
+            }
+        }
+    }
+}
+
+fn inspect_raw_hid_device(
+    raw_handle: *mut std::ffi::c_void,
+    db: &GamepadDb,
+    keyboard_vid_pids: &HashSet<(u16, u16)>,
+) -> Option<RawHidDeviceEntry> {
     use std::ffi::c_void;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::UI::Input::{
-        GetRawInputDeviceInfoW, RID_DEVICE_INFO, RIDI_DEVICEINFO, RIDI_DEVICENAME,
-        RIDI_PREPARSEDDATA, RIM_TYPEHID,
+        GetRawInputDeviceInfoW, RID_DEVICE_INFO, RIDI_DEVICEINFO, RIDI_PREPARSEDDATA, RIM_TYPEHID,
     };
 
     if raw_handle.is_null() {
@@ -1582,31 +1742,9 @@ fn inspect_raw_hid_device(raw_handle: *mut std::ffi::c_void) -> Option<RawHidDev
 
     // Check RawInput path solely for Microsoft `IG_` XInput mirror exclusion and
     // transient shared-read Overlapped HID opening (never persisted or logged).
-    let mut device_path: Option<String> = None;
-    let mut name_chars = 0u32;
-    unsafe {
-        GetRawInputDeviceInfoW(Some(hdev), RIDI_DEVICENAME, None, &mut name_chars);
-    }
-    if name_chars > 0 && name_chars < 1024 {
-        let mut wide = vec![0u16; name_chars as usize];
-        let rc_name = unsafe {
-            GetRawInputDeviceInfoW(
-                Some(hdev),
-                RIDI_DEVICENAME,
-                Some(wide.as_mut_ptr().cast::<c_void>()),
-                &mut name_chars,
-            )
-        };
-        if rc_name != u32::MAX {
-            let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-            let path = String::from_utf16_lossy(&wide[..len]);
-            if is_xinput_raw_device_path(&path) {
-                return None;
-            }
-            if !path.is_empty() {
-                device_path = Some(path);
-            }
-        }
+    let device_path = query_raw_device_path(hdev);
+    if device_path.as_deref().is_some_and(is_xinput_raw_device_path) {
+        return None;
     }
 
     let vid = hid.dwVendorId as u16;
@@ -1635,26 +1773,41 @@ fn inspect_raw_hid_device(raw_handle: *mut std::ffi::c_void) -> Option<RawHidDev
         None
     };
 
+    if should_ignore_raw_hid_device(
+        vid,
+        pid,
+        device_path.as_deref(),
+        generic_desc.as_ref(),
+        db,
+        keyboard_vid_pids,
+    )
+    .is_some()
+    {
+        return None;
+    }
+
     let report_len = generic_desc
         .as_ref()
         .map(|d| d.input_report_len())
         .unwrap_or(64);
-    let reader = device_path
-        .as_deref()
-        .and_then(|p| OverlappedHidReader::open(p, report_len));
 
     Some(RawHidDeviceEntry {
         vid,
         pid,
         vid_pid: format_vid_pid(vid, pid),
         glyph: infer_glyph_family(vid, pid),
+        device_path,
+        report_len,
         generic_desc,
-        reader,
+        reader_open_attempted: false,
+        reader: None,
     })
 }
 
-fn refresh_raw_device_catalog(raw_devices: &mut HashMap<usize, RawHidDeviceEntry>) {
-    use windows::Win32::UI::Input::{GetRawInputDeviceList, RAWINPUTDEVICELIST, RIM_TYPEHID};
+fn refresh_raw_device_catalog(raw_devices: &mut HashMap<usize, RawHidDeviceEntry>, db: &GamepadDb) {
+    use windows::Win32::UI::Input::{
+        GetRawInputDeviceList, RAWINPUTDEVICELIST, RIM_TYPEHID, RIM_TYPEKEYBOARD,
+    };
 
     let mut count = 0u32;
     let elem_size = size_of::<RAWINPUTDEVICELIST>() as u32;
@@ -1666,11 +1819,22 @@ fn refresh_raw_device_catalog(raw_devices: &mut HashMap<usize, RawHidDeviceEntry
     if got == u32::MAX {
         return;
     }
-    for dev in list.into_iter().take(got as usize) {
+    let slice = &list[..got as usize];
+    let mut keyboard_vid_pids = HashSet::new();
+    for dev in slice {
+        if dev.dwType == RIM_TYPEKEYBOARD
+            && !dev.hDevice.is_invalid()
+            && let Some(path) = query_raw_device_path(dev.hDevice)
+            && let Some((vid, pid)) = parse_vid_pid_from_raw_device_path(&path)
+        {
+            keyboard_vid_pids.insert((vid, pid));
+        }
+    }
+    for dev in slice {
         if dev.dwType == RIM_TYPEHID && !dev.hDevice.is_invalid() {
             let key = dev.hDevice.0 as usize;
             if !raw_devices.contains_key(&key)
-                && let Some(entry) = inspect_raw_hid_device(dev.hDevice.0)
+                && let Some(entry) = inspect_raw_hid_device(dev.hDevice.0, db, &keyboard_vid_pids)
             {
                 raw_devices.insert(key, entry);
             }
@@ -2016,5 +2180,33 @@ mod tests {
         assert_ne!(mask & GamepadButton::R3.bit(), 0);
         assert_ne!(mask & GamepadButton::Lb.bit(), 0);
         assert_eq!(mask & GamepadButton::North.bit(), 0);
+    }
+
+    #[test]
+    fn sync_raw_hid_readers_stays_closed_when_idle_and_marks_attempted_when_active() {
+        let mut map = HashMap::new();
+        map.insert(
+            1usize,
+            RawHidDeviceEntry {
+                vid: 0x054C,
+                pid: 0x0CE6,
+                vid_pid: "054C:0CE6".to_string(),
+                glyph: GamepadGlyphStyle::PlayStation,
+                device_path: None,
+                report_len: 64,
+                generic_desc: None,
+                reader_open_attempted: false,
+                reader: None,
+            },
+        );
+        sync_raw_hid_readers(&mut map, false);
+        assert!(!map[&1].reader_open_attempted);
+        assert!(map[&1].reader.is_none());
+
+        sync_raw_hid_readers(&mut map, true);
+        assert!(map[&1].reader_open_attempted);
+
+        sync_raw_hid_readers(&mut map, false);
+        assert!(!map[&1].reader_open_attempted);
     }
 }

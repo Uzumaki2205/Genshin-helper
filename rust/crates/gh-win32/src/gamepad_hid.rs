@@ -5,6 +5,8 @@
 //! `0x01`, Bluetooth `0x11`), and Nintendo Switch Pro (`0x30`, `0x3F`), plus a
 //! fallback `HidP_*` + `SDL_GameControllerDB` extractor for other HID controllers.
 
+use std::collections::HashSet;
+
 use gh_core::gamepad::{GamepadButton, GamepadGlyphStyle};
 
 use crate::gamepad_db::GamepadDb;
@@ -64,6 +66,63 @@ pub fn is_sony_ds4(vid: u16, pid: u16) -> bool {
 
 pub fn is_switch_pro(vid: u16, pid: u16) -> bool {
     vid == VID_NINTENDO && pid == PID_SWITCH_PRO
+}
+
+/// Returns `true` when `(vid, pid)` matches an explicit protocol decoder or `SDL_GameControllerDB` entry.
+pub fn is_known_hid_controller(vid: u16, pid: u16, db: &GamepadDb) -> bool {
+    is_sony_dualsense(vid, pid)
+        || is_sony_ds4(vid, pid)
+        || is_switch_pro(vid, pid)
+        || db.lookup(vid, pid).is_some()
+}
+
+fn parse_last_hex4_after(upper: &str, tags: &[&str]) -> Option<u16> {
+    for tag in tags {
+        if let Some(pos) = upper.find(tag) {
+            let rest = &upper[pos + tag.len()..];
+            let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            if hex.len() >= 4 {
+                let tail = &hex[hex.len() - 4..];
+                if let Ok(val) = u16::from_str_radix(tail, 16) {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract `(vid, pid)` from a Windows RawInput `RIDI_DEVICENAME` string (USB or Bluetooth HOGP).
+pub fn parse_vid_pid_from_raw_device_path(device_path: &str) -> Option<(u16, u16)> {
+    let upper = device_path.to_ascii_uppercase();
+    let vid = parse_last_hex4_after(&upper, &["VID_", "VID&"])?;
+    let pid = parse_last_hex4_after(&upper, &["PID_", "PID&"])?;
+    Some((vid, pid))
+}
+
+/// Decide whether a RawInput HID TLC (`UsagePage=0x01, Usage=0x04|0x05`) should be rejected
+/// to avoid intercepting XInput mirrors or compound gaming-keyboard virtual HID collections.
+pub fn should_ignore_raw_hid_device(
+    vid: u16,
+    pid: u16,
+    device_path: Option<&str>,
+    desc: Option<&GenericHidDescriptor>,
+    db: &GamepadDb,
+    keyboard_vid_pids: &HashSet<(u16, u16)>,
+) -> Option<&'static str> {
+    if device_path.is_some_and(is_xinput_raw_device_path) {
+        return Some("xinput_ig_mirror");
+    }
+    if is_known_hid_controller(vid, pid, db) {
+        return None;
+    }
+    if keyboard_vid_pids.contains(&(vid, pid)) {
+        return Some("keyboard_hid_sibling");
+    }
+    match desc {
+        Some(d) if d.is_viable_generic_gamepad() => None,
+        _ => Some("insufficient_hid_gamepad_caps"),
+    }
 }
 
 /// Convert standard 4-bit HID hat value (`0..=7`, `>= 8` center) to `Dpad*` bits.
@@ -386,6 +445,7 @@ pub fn decode_known_hid_report(
 pub struct GenericHidDescriptor {
     preparsed_data: Vec<u8>,
     report_len: usize,
+    has_button_page_09: bool,
     button_page: u16,
     button_min_usage: u16,
     button_max_usage: u16,
@@ -429,6 +489,54 @@ impl GenericHidDescriptor {
         self.report_len
     }
 
+    /// True when the descriptor exposes real gamepad controls (`UsagePage == 0x09` buttons
+    /// alongside axes/hat, or >= 8 standard buttons) rather than an empty vendor HID stub.
+    pub fn is_viable_generic_gamepad(&self) -> bool {
+        if !self.has_button_page_09 || self.report_len == 0 {
+            return false;
+        }
+        let btn_count = usize::from(
+            self.button_max_usage
+                .saturating_sub(self.button_min_usage)
+                .saturating_add(1),
+        );
+        btn_count >= 4 && (!self.axis_specs.is_empty() || self.hat_spec.is_some() || btn_count >= 8)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test(
+        report_len: usize,
+        has_button_page_09: bool,
+        button_min_usage: u16,
+        button_max_usage: u16,
+        has_hat: bool,
+        axis_count: usize,
+    ) -> Self {
+        Self {
+            preparsed_data: Vec::new(),
+            report_len,
+            has_button_page_09,
+            button_page: 0x09,
+            button_min_usage,
+            button_max_usage,
+            max_usages: 16,
+            hat_spec: has_hat.then_some(HatValueSpec {
+                usage_page: 0x01,
+                usage: 0x39,
+                logical_min: 0,
+            }),
+            axis_specs: (0..axis_count)
+                .map(|i| AxisValueSpec {
+                    sdl_axis: i,
+                    usage_page: 0x01,
+                    usage: 0x30 + i as u16,
+                    logical_min: 0,
+                    logical_max: 255,
+                })
+                .collect(),
+        }
+    }
+
     /// Inspect `RIDI_PREPARSEDDATA` once on device discovery using `windows::Win32::Devices::HumanInterfaceDevice`.
     pub fn from_preparsed_bytes(preparsed_data: Vec<u8>) -> Option<Self> {
         use windows::Win32::Devices::HumanInterfaceDevice::{
@@ -470,9 +578,9 @@ impl GenericHidDescriptor {
             }
         }
 
-        let (button_page, button_min_usage, button_max_usage) = btn_caps
-            .iter()
-            .find(|c| c.UsagePage == 0x09)
+        let cap_09 = btn_caps.iter().find(|c| c.UsagePage == 0x09);
+        let has_button_page_09 = cap_09.is_some();
+        let (button_page, button_min_usage, button_max_usage) = cap_09
             .map(|c| {
                 let (umin, umax) = if c.IsRange {
                     unsafe { (c.Anonymous.Range.UsageMin, c.Anonymous.Range.UsageMax) }
@@ -517,6 +625,7 @@ impl GenericHidDescriptor {
         Some(Self {
             preparsed_data,
             report_len: usize::from(caps.InputReportByteLength),
+            has_button_page_09,
             button_page,
             button_min_usage,
             button_max_usage,
@@ -842,6 +951,63 @@ mod tests {
         assert_eq!(
             d.button_mask,
             GamepadButton::R3.bit() | GamepadButton::DpadUp.bit()
+        );
+    }
+
+    #[test]
+    fn compound_keyboard_hid_and_empty_descriptor_filters_reject_false_devices() {
+        let db = GamepadDb::with_builtin();
+        assert_eq!(
+            parse_vid_pid_from_raw_device_path(
+                r"\\?\HID#VID_1532&PID_0258&MI_01&Col01#8&2a1f3b&0&0000#{884b96c3}"
+            ),
+            Some((0x1532, 0x0258))
+        );
+        assert_eq!(
+            parse_vid_pid_from_raw_device_path(
+                r"\\?\HID#{00001812-0000-1000-8000-00805f9b34fb}_Dev_VID&02046d_PID&b35b#0"
+            ),
+            Some((0x046D, 0xB35B))
+        );
+
+        let mut kb_ids = HashSet::new();
+        kb_ids.insert((0x1532, 0x0258)); // Razer keyboard
+        kb_ids.insert((0x054C, 0x0CE6)); // Even if same VID:PID claimed keyboard, Sony controller wins
+
+        let valid_desc = GenericHidDescriptor::synthetic_for_test(64, true, 1, 12, true, 4);
+        let empty_btn_desc = GenericHidDescriptor::synthetic_for_test(64, false, 1, 32, false, 2);
+        let one_btn_desc = GenericHidDescriptor::synthetic_for_test(16, true, 1, 1, false, 1);
+
+        assert_eq!(
+            should_ignore_raw_hid_device(0x1532, 0x0258, None, Some(&valid_desc), &db, &kb_ids),
+            Some("keyboard_hid_sibling")
+        );
+        assert_eq!(
+            should_ignore_raw_hid_device(0x054C, 0x0CE6, None, None, &db, &kb_ids),
+            None
+        );
+        assert_eq!(
+            should_ignore_raw_hid_device(0x1234, 0x5678, None, None, &db, &kb_ids),
+            Some("insufficient_hid_gamepad_caps")
+        );
+        assert_eq!(
+            should_ignore_raw_hid_device(
+                0x1234,
+                0x5678,
+                None,
+                Some(&empty_btn_desc),
+                &db,
+                &kb_ids
+            ),
+            Some("insufficient_hid_gamepad_caps")
+        );
+        assert_eq!(
+            should_ignore_raw_hid_device(0x1234, 0x5678, None, Some(&one_btn_desc), &db, &kb_ids),
+            Some("insufficient_hid_gamepad_caps")
+        );
+        assert_eq!(
+            should_ignore_raw_hid_device(0x1234, 0x5678, None, Some(&valid_desc), &db, &kb_ids),
+            None
         );
     }
 }

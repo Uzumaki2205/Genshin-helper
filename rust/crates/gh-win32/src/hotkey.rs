@@ -5,7 +5,7 @@
 
 use crate::hotkey_conflicts::{MODIFIER_VKS, hotkey_to_vk_combo, lookup_mouse_alias};
 use gh_core::protocol::format_hotkey_display_name;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -21,10 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_PACKET, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-    MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
-    WM_KEYUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_ALTDOWN, MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_XBUTTONDOWN,
 };
 
@@ -33,6 +33,10 @@ const HOTKEY_DISPATCH_WORKERS: usize = 4;
 const HOOK_JOIN_TIMEOUT_MS: u64 = 1000;
 const WORKER_JOIN_TIMEOUT_MS: u64 = 1000;
 const REARM_COOLDOWN_MS: u64 = 30_000;
+/// Safety ceiling for held trigger suppression if OS/UIPI drops `WM_KEYUP` (`Issue #7`).
+const SUPPRESSED_KEY_MAX_HOLD_MS: u64 = 2_000;
+/// Brief grace window when modifiers/focus transition (e.g. `Alt+Q` switch or sloppy `Alt` lift).
+const SUPPRESSED_KEY_GRACE_MS: u64 = 350;
 
 pub type HotkeyCallback = Arc<dyn Fn() + Send + Sync>;
 pub type ShouldSuppressFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -364,8 +368,138 @@ fn is_vk_down(vk: i32) -> bool {
     unsafe { GetAsyncKeyState(vk) < 0 || GetKeyState(vk) < 0 }
 }
 
+/// Metadata captured when a trigger VK is suppressed so lost `WM_KEYUP`s auto-recover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuppressedKeyMeta {
+    pub fg_hwnd: isize,
+    pub pressed_ms: u64,
+    pub has_alt: bool,
+    pub has_ctrl: bool,
+    pub has_shift: bool,
+}
+
+/// Tracks actively suppressed trigger VKs and auto-evicts orphaned entries when
+/// `WM_KEYUP` is lost across focus/UIPI boundaries or hold TTL expires.
+#[derive(Debug, Default)]
+pub struct SuppressedKeyTracker {
+    vks: HashSet<u32>,
+    meta: HashMap<u32, SuppressedKeyMeta>,
+}
+
+impl SuppressedKeyTracker {
+    pub fn is_empty(&self) -> bool {
+        self.vks.is_empty()
+    }
+
+    pub fn contains(&self, vk: u32) -> bool {
+        self.vks.contains(&vk)
+    }
+
+    pub fn clear(&mut self) {
+        self.vks.clear();
+        self.meta.clear();
+    }
+
+    pub fn release(&mut self, vk: u32) -> bool {
+        self.meta.remove(&vk);
+        self.vks.remove(&vk)
+    }
+
+    pub fn prune_stale_on_down(
+        &mut self,
+        vk: u32,
+        now_ms: u64,
+        fg_hwnd: isize,
+        alt_pressed: bool,
+        ctrl_pressed: bool,
+        shift_pressed: bool,
+    ) -> bool {
+        let Some(&m) = self.meta.get(&vk) else {
+            return false;
+        };
+        let elapsed = now_ms.saturating_sub(m.pressed_ms);
+        let mods_changed =
+            (m.has_alt, m.has_ctrl, m.has_shift) != (alt_pressed, ctrl_pressed, shift_pressed);
+        let fg_changed = m.fg_hwnd != fg_hwnd;
+        let stale = elapsed >= SUPPRESSED_KEY_MAX_HOLD_MS
+            || (fg_changed && (mods_changed || elapsed >= SUPPRESSED_KEY_GRACE_MS))
+            || (mods_changed && elapsed >= SUPPRESSED_KEY_GRACE_MS);
+        if stale {
+            self.vks.remove(&vk);
+            self.meta.remove(&vk);
+        }
+        stale
+    }
+
+    pub fn prune_all_stale(&mut self, now_ms: u64, fg_hwnd: isize) {
+        let mut expired = Vec::new();
+        for (&vk, &m) in &self.meta {
+            let elapsed = now_ms.saturating_sub(m.pressed_ms);
+            let fg_changed = m.fg_hwnd != fg_hwnd;
+            if elapsed >= SUPPRESSED_KEY_MAX_HOLD_MS
+                || (fg_changed && elapsed >= SUPPRESSED_KEY_GRACE_MS)
+            {
+                expired.push(vk);
+            }
+        }
+        for vk in expired {
+            self.vks.remove(&vk);
+            self.meta.remove(&vk);
+        }
+    }
+}
+
+/// Evaluate one keyboard event with automatic stale-suppression recovery.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_kb_event_tracked(
+    bindings: &[BindingSnapshot],
+    tracker: &mut SuppressedKeyTracker,
+    vk: u32,
+    is_down: bool,
+    is_up: bool,
+    alt_pressed: bool,
+    ctrl_pressed: bool,
+    shift_pressed: bool,
+    now_ms: u64,
+    fg_hwnd: isize,
+    should_suppress_fn: Option<&ShouldSuppressFn>,
+) -> KbDecision {
+    if is_up {
+        tracker.meta.remove(&vk);
+    } else if is_down {
+        tracker.prune_stale_on_down(vk, now_ms, fg_hwnd, alt_pressed, ctrl_pressed, shift_pressed);
+    }
+
+    let was_present = tracker.vks.contains(&vk);
+    let decision = evaluate_kb_event(
+        bindings,
+        &mut tracker.vks,
+        vk,
+        is_down,
+        is_up,
+        alt_pressed,
+        ctrl_pressed,
+        shift_pressed,
+        should_suppress_fn,
+    );
+    if is_down && !was_present && tracker.vks.contains(&vk) {
+        tracker.meta.insert(
+            vk,
+            SuppressedKeyMeta {
+                fg_hwnd,
+                pressed_ms: now_ms,
+                has_alt: alt_pressed,
+                has_ctrl: ctrl_pressed,
+                has_shift: shift_pressed,
+            },
+        );
+    }
+    decision
+}
+
 thread_local! {
-    static HOOK_SUPPRESSED_VKS: std::cell::RefCell<HashSet<u32>> = std::cell::RefCell::new(HashSet::new());
+    static HOOK_SUPPRESSED_KEYS: std::cell::RefCell<SuppressedKeyTracker> =
+        std::cell::RefCell::new(SuppressedKeyTracker::default());
 }
 
 unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
@@ -377,64 +511,94 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: WPARAM, l_param
     };
 
     if n_code >= 0 && l_param.0 != 0 {
-        LAST_KB_EVENT_MS.store(monotonic_ms(), Ordering::Relaxed);
+        let now_ms = monotonic_ms();
+        LAST_KB_EVENT_MS.store(now_ms, Ordering::Relaxed);
         KB_EVENTS_SEEN.fetch_add(1, Ordering::Relaxed);
         // SAFETY: When `n_code >= 0` in `WH_KEYBOARD_LL`, `l_param` points to `KBDLLHOOKSTRUCT`.
         let kb = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
         let vk = kb.vkCode;
         if vk != u32::from(VK_PACKET.0) && !is_modifier_vk(vk) {
-            let was_suppressed = HOOK_SUPPRESSED_VKS.with(|c| c.borrow().contains(&vk));
+            let msg = w_param.0 as u32;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            let was_suppressed = HOOK_SUPPRESSED_KEYS.with(|c| c.borrow().contains(vk));
+
+            // Clear & swallow paired/orphaned KEYUP BEFORE `try_read()` so `KB_TRY_READ_SKIPS`
+            // lock contention can never leave `vk` permanently trapped suppressed.
+            if is_up && was_suppressed {
+                HOOK_SUPPRESSED_KEYS.with(|c| {
+                    c.borrow_mut().release(vk);
+                });
+                return LRESULT(1);
+            }
+
             if was_suppressed || vk_in_active_mask(vk) {
-                let msg = w_param.0 as u32;
-                let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-                let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                let alt_pressed =
+                    (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
+                let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
+                let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
+                let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
 
-                if let Some(state) = kb_state_slot()
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(Arc::clone))
-                {
-                    if let Ok(bindings_guard) = state.bindings.try_read() {
-                        let bindings = Arc::clone(&*bindings_guard);
-                        drop(bindings_guard);
-                        let suppress_fn = state
-                            .should_suppress
-                            .try_read()
-                            .ok()
-                            .and_then(|g| g.as_ref().map(Arc::clone));
+                let still_suppressed = if is_down && was_suppressed {
+                    !HOOK_SUPPRESSED_KEYS.with(|c| {
+                        c.borrow_mut().prune_stale_on_down(
+                            vk,
+                            now_ms,
+                            fg_hwnd,
+                            alt_pressed,
+                            ctrl_pressed,
+                            shift_pressed,
+                        )
+                    })
+                } else {
+                    was_suppressed
+                };
 
-                        let alt_pressed =
-                            (kb.flags.0 & LLKHF_ALTDOWN.0 != 0) || is_vk_down(i32::from(VK_MENU.0));
-                        let ctrl_pressed = is_vk_down(i32::from(VK_CONTROL.0));
-                        let shift_pressed = is_vk_down(i32::from(VK_SHIFT.0));
+                if still_suppressed || vk_in_active_mask(vk) {
+                    if let Some(state) = kb_state_slot()
+                        .try_read()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(Arc::clone))
+                    {
+                        if let Ok(bindings_guard) = state.bindings.try_read() {
+                            let bindings = Arc::clone(&*bindings_guard);
+                            drop(bindings_guard);
+                            let suppress_fn = state
+                                .should_suppress
+                                .try_read()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(Arc::clone));
 
-                        let decision = HOOK_SUPPRESSED_VKS.with(|cell| {
-                            let mut suppressed = cell.borrow_mut();
-                            evaluate_kb_event(
-                                &bindings,
-                                &mut suppressed,
-                                vk,
-                                is_down,
-                                is_up,
-                                alt_pressed,
-                                ctrl_pressed,
-                                shift_pressed,
-                                suppress_fn.as_ref(),
-                            )
-                        });
+                            let decision = HOOK_SUPPRESSED_KEYS.with(|cell| {
+                                let mut tracker = cell.borrow_mut();
+                                evaluate_kb_event_tracked(
+                                    &bindings,
+                                    &mut tracker,
+                                    vk,
+                                    is_down,
+                                    is_up,
+                                    alt_pressed,
+                                    ctrl_pressed,
+                                    shift_pressed,
+                                    now_ms,
+                                    fg_hwnd,
+                                    suppress_fn.as_ref(),
+                                )
+                            });
 
-                        for cb in decision.callbacks {
-                            state.dispatch_callback(cb);
-                        }
+                            for cb in decision.callbacks {
+                                state.dispatch_callback(cb);
+                            }
 
-                        if decision.action == KbHookAction::SuppressTrigger {
-                            return LRESULT(1);
+                            if decision.action == KbHookAction::SuppressTrigger {
+                                return LRESULT(1);
+                            }
+                        } else {
+                            KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
                         }
                     } else {
                         KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
                     }
-                } else {
-                    KB_TRY_READ_SKIPS.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -621,7 +785,13 @@ fn start_hook_thread(
                     let modifiers_down = is_vk_down(i32::from(VK_MENU.0))
                         || is_vk_down(i32::from(VK_CONTROL.0))
                         || is_vk_down(i32::from(VK_SHIFT.0));
-                    let any_suppressed = HOOK_SUPPRESSED_VKS.with(|c| !c.borrow().is_empty());
+                    let now_ms = monotonic_ms();
+                    let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+                    let any_suppressed = HOOK_SUPPRESSED_KEYS.with(|c| {
+                        let mut tracker = c.borrow_mut();
+                        tracker.prune_all_stale(now_ms, fg_hwnd);
+                        !tracker.is_empty()
+                    });
                     if !modifiers_down && !any_suppressed {
                         // SAFETY: Re-arm WH_KEYBOARD_LL on the same thread when no suppressed key
                         // or modifier is held (recovers silently evicted hooks post-cutscene).
@@ -636,6 +806,7 @@ fn start_hook_thread(
                             }
                             hhook = new_hhook;
                             raw = new_raw;
+                            HOOK_SUPPRESSED_KEYS.with(|c| c.borrow_mut().clear());
                             KB_REARM_COUNT.fetch_add(1, Ordering::Relaxed);
                             LAST_KB_EVENT_MS.store(monotonic_ms(), Ordering::Release);
                         }
@@ -655,7 +826,7 @@ fn start_hook_thread(
             }
             // Clear the slot only if it still holds this hook (a newer hook may already own it).
             if is_keyboard {
-                HOOK_SUPPRESSED_VKS.with(|c| c.borrow_mut().clear());
+                HOOK_SUPPRESSED_KEYS.with(|c| c.borrow_mut().clear());
                 let _ = kb_hhook_slot().compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
             } else {
                 let _ = mouse_hhook_slot().compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -1519,6 +1690,132 @@ mod tests {
             Some(&gate_on),
         );
         assert_eq!(up2.action, KbHookAction::PassToNextHook);
+    }
+
+    #[test]
+    fn lost_keyup_auto_recovers_on_focus_change_grace_or_ttl() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let bindings = vec![BindingSnapshot {
+            name: "nav_mark".to_owned(),
+            callback: Arc::new(move || {
+                hits_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            is_mouse: false,
+            mouse_btn: None,
+            has_alt: true,
+            has_ctrl: false,
+            has_shift: false,
+            vk: Some(0x46), // 'F'
+            use_ll_kb: true,
+            suppress: true,
+            enabled: true,
+        }];
+        let gate_on: ShouldSuppressFn = Arc::new(|_| true);
+        let mut tracker = SuppressedKeyTracker::default();
+        let hwnd_game: isize = 0x1001;
+        let hwnd_notepad: isize = 0x2002;
+
+        // 1. Suppress Alt+F on game window at t=1000 (WM_KEYUP subsequently lost via UIPI/UAC).
+        let d1 = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            true,
+            false,
+            true,
+            false,
+            false,
+            1000,
+            hwnd_game,
+            Some(&gate_on),
+        );
+        assert_eq!(d1.action, KbHookAction::SuppressTrigger);
+        assert!(tracker.contains(0x46));
+        assert_eq!(d1.callbacks.len(), 1);
+
+        // 2. Same window + sloppy Alt lift 60ms later -> auto-repeat still suppressed!
+        let rep = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            true,
+            false,
+            false,
+            false,
+            false,
+            1060,
+            hwnd_game,
+            Some(&gate_on),
+        );
+        assert_eq!(rep.action, KbHookAction::SuppressTrigger);
+        assert!(rep.callbacks.is_empty());
+
+        // 3. Focus switched to Notepad & user types bare 'F' (mods differ) -> immediate recovery!
+        let pass_notepad = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            true,
+            false,
+            false,
+            false,
+            false,
+            1100,
+            hwnd_notepad,
+            Some(&gate_on),
+        );
+        assert_eq!(pass_notepad.action, KbHookAction::PassToNextHook);
+        assert!(!tracker.contains(0x46));
+
+        // 4. Suppress Alt+F again at t=2000, lose KEYUP, hold past MAX_HOLD_MS (2000ms) -> auto-evicts!
+        let d2 = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            true,
+            false,
+            true,
+            false,
+            false,
+            2000,
+            hwnd_game,
+            Some(&gate_on),
+        );
+        assert_eq!(d2.action, KbHookAction::SuppressTrigger);
+        let pass_ttl = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            true,
+            false,
+            false,
+            false,
+            false,
+            4050,
+            hwnd_game,
+            Some(&gate_on),
+        );
+        assert_eq!(pass_ttl.action, KbHookAction::PassToNextHook);
+        assert!(!tracker.contains(0x46));
+
+        // 5. Rearm stale pruning clears lost suppressions after focus shift / TTL.
+        let _ = evaluate_kb_event_tracked(
+            &bindings,
+            &mut tracker,
+            0x46,
+            true,
+            false,
+            true,
+            false,
+            false,
+            5000,
+            hwnd_game,
+            Some(&gate_on),
+        );
+        assert!(!tracker.is_empty());
+        tracker.prune_all_stale(5500, hwnd_notepad);
+        assert!(tracker.is_empty());
     }
 
     #[test]

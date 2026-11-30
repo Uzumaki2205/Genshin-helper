@@ -2067,10 +2067,64 @@ impl AppState {
         })
     }
 
+    fn apply_gamepad_runtime_update(&self, next_gp: &gh_core::gamepad::GamepadConfig, safe_changed: bool) -> Value {
+        self.gamepad_mgr.update_config(next_gp.clone());
+        if safe_changed {
+            self.nav_hud.set_gamepad_mode(next_gp.hud_safe_area);
+        }
+        self.refresh_nav_hud_labels();
+        let status_json = self.gamepad_status_json();
+        self.server.broadcast(
+            json!({
+                "type": "GAMEPAD_UPDATED",
+                "gamepad": status_json,
+            }),
+            false,
+            false,
+        );
+        status_json
+    }
+
+    pub fn maybe_auto_enable_gamepad_on_controller_connect(self: &Arc<Self>) -> bool {
+        let count = self.gamepad_mgr.telemetry_snapshot().connected_controllers.len();
+        self.maybe_auto_enable_gamepad_with_count(count)
+    }
+
+    pub fn maybe_auto_enable_gamepad_with_count(
+        self: &Arc<Self>,
+        connected_count: usize,
+    ) -> bool {
+        if connected_count == 0 {
+            return false;
+        }
+        {
+            let cfg = self.config.read().expect("config lock poisoned");
+            if !cfg.gamepad.should_auto_enable_on_connect() {
+                return false;
+            }
+        }
+        let (_cfg_clone, (activated, next_gp, safe_changed), _) = self.mutate_and_save_config(|cfg| {
+            let prev_safe = cfg.gamepad.hud_safe_area;
+            if !cfg.gamepad.should_auto_enable_on_connect() {
+                return (false, cfg.gamepad.clone(), false);
+            }
+            cfg.gamepad.activate_safe_defaults();
+            let safe_changed = cfg.gamepad.hud_safe_area != prev_safe;
+            (true, cfg.gamepad.clone(), safe_changed)
+        });
+        if !activated {
+            return false;
+        }
+        tracing::info!("[Gamepad] Auto-enabled safe default bindings on first controller connect");
+        self.apply_gamepad_runtime_update(&next_gp, safe_changed);
+        true
+    }
+
     pub fn set_gamepad(self: &Arc<Self>, payload: &Value) -> CoreResult<Value> {
         let req = payload.as_object().cloned().unwrap_or_default();
         let (_cfg_clone, (next_gp, safe_changed), _) = self.mutate_and_save_config(|cfg| {
             let prev_safe = cfg.gamepad.hud_safe_area;
+            cfg.gamepad.user_configured = true;
 
             if let Some(b) = req.get("enabled").and_then(Value::as_bool) {
                 cfg.gamepad.enabled = b;
@@ -2122,20 +2176,7 @@ impl AppState {
             (cfg.gamepad.clone(), safe_changed)
         });
 
-        self.gamepad_mgr.update_config(next_gp.clone());
-        if safe_changed {
-            self.nav_hud.set_gamepad_mode(next_gp.hud_safe_area);
-        }
-        self.refresh_nav_hud_labels();
-        let status_json = self.gamepad_status_json();
-        self.server.broadcast(
-            json!({
-                "type": "GAMEPAD_UPDATED",
-                "gamepad": status_json,
-            }),
-            false,
-            false,
-        );
+        let status_json = self.apply_gamepad_runtime_update(&next_gp, safe_changed);
         Ok(json!({
             "ok": true,
             "gamepad": status_json,
@@ -5542,6 +5583,43 @@ mod tests {
         state.set_gamepad(&json!({ "enabled": false })).unwrap();
         let (kb_mark, _, _, _) = state.resolve_nav_hud_labels();
         assert_ne!(kb_mark, "R3 + □");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gamepad_auto_enables_safe_defaults_once_and_respects_user_disable() {
+        static GP_AUTO_SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let seq = GP_AUTO_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_gamepad_auto_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        assert!(!state.config.read().unwrap().gamepad.enabled);
+
+        // Zero connected controllers -> stays disabled.
+        assert!(!state.maybe_auto_enable_gamepad_with_count(0));
+        assert!(!state.config.read().unwrap().gamepad.enabled);
+
+        // First real controller connects -> activates safe default chords cleanly.
+        assert!(state.maybe_auto_enable_gamepad_with_count(1));
+        {
+            let gp = &state.config.read().unwrap().gamepad;
+            assert!(gp.enabled);
+            assert_eq!(gp.bindings.get("nav_mark").map(String::as_str), Some("r3+x"));
+        }
+
+        // User explicitly disables gamepad (and clears) -> subsequent controller connects stay off!
+        state
+            .set_gamepad(&json!({ "enabled": false, "clear": true }))
+            .unwrap();
+        assert!(!state.maybe_auto_enable_gamepad_with_count(1));
+        assert!(!state.config.read().unwrap().gamepad.enabled);
 
         let _ = std::fs::remove_dir_all(&root);
     }

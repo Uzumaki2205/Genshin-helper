@@ -328,9 +328,17 @@ pub fn safe_default_gamepad_bindings() -> BTreeMap<String, String> {
     out
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GamepadConfig {
     pub enabled: bool,
+    /// Set to `true` once the user explicitly toggles, binds, clears, or applies a preset,
+    /// preventing automatic out-of-the-box activation from overriding explicit opt-out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user_configured: bool,
     pub glyph_style: String,
     pub hud_safe_area: bool,
     pub trigger_threshold: f32,
@@ -342,6 +350,7 @@ impl Default for GamepadConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            user_configured: false,
             glyph_style: "auto".to_owned(),
             hud_safe_area: false,
             trigger_threshold: DEFAULT_GAMEPAD_TRIGGER_THRESHOLD,
@@ -369,6 +378,9 @@ impl GamepadConfig {
         let mut cfg = Self::default();
         if let Some(b) = map.get("enabled").and_then(Value::as_bool) {
             cfg.enabled = b;
+        }
+        if let Some(uc) = map.get("user_configured").and_then(Value::as_bool) {
+            cfg.user_configured = uc;
         }
         if let Some(gs) = map.get("glyph_style").and_then(Value::as_str) {
             cfg.glyph_style = gs.to_owned();
@@ -461,6 +473,19 @@ impl GamepadConfig {
         }
         self.bindings.insert(act_norm, norm);
         true
+    }
+
+    /// True when no explicit user choice was recorded and a verified real controller
+    /// may safely auto-activate `safe_default_gamepad_bindings()` out of the box.
+    pub fn should_auto_enable_on_connect(&self) -> bool {
+        !self.enabled && !self.user_configured && self.bindings.is_empty()
+    }
+
+    /// Enable controller support with the conflict-safe default chords.
+    pub fn activate_safe_defaults(&mut self) {
+        self.enabled = true;
+        self.bindings = safe_default_gamepad_bindings();
+        self.normalize();
     }
 }
 
@@ -558,5 +583,27 @@ mod tests {
         let resolved = cfg.resolved_bindings_map();
         assert_eq!(resolved.len(), GAMEPAD_ACTION_NAMES.len());
         assert_eq!(resolved["nav_undo"], "");
+    }
+
+    #[test]
+    fn auto_enable_helper_activates_fresh_config_and_respects_user_opt_out() {
+        let mut fresh = GamepadConfig::default();
+        assert!(fresh.should_auto_enable_on_connect());
+        fresh.activate_safe_defaults();
+        assert!(fresh.enabled);
+        assert!(!fresh.user_configured);
+        assert_eq!(fresh.bindings.get("nav_mark").map(String::as_str), Some("r3+x"));
+        assert!(!fresh.should_auto_enable_on_connect());
+
+        let opt_out = GamepadConfig {
+            enabled: false,
+            user_configured: true,
+            ..GamepadConfig::default()
+        };
+        assert!(!opt_out.should_auto_enable_on_connect());
+        let json = serde_json::to_value(&opt_out).expect("serialize");
+        assert_eq!(json.get("user_configured").and_then(Value::as_bool), Some(true));
+        let reparsed: GamepadConfig = serde_json::from_value(json).expect("deserialize");
+        assert!(reparsed.user_configured);
     }
 }

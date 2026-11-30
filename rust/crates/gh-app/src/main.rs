@@ -577,6 +577,10 @@ async fn main() {
     hotkey_mgr.start();
     let st_gp_fg = Arc::clone(&state);
     gamepad_mgr.set_foreground_check(Arc::new(move || st_gp_fg.is_foreground_for_gamepad()));
+    let st_gp_conn = Arc::clone(&state);
+    gamepad_mgr.set_on_controller_connected(Arc::new(move || {
+        let _ = st_gp_conn.maybe_auto_enable_gamepad_on_controller_connect();
+    }));
     gamepad_mgr.start();
     state.refresh_nav_hud_labels();
 

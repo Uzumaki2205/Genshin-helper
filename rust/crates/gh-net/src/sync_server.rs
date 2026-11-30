@@ -2247,6 +2247,7 @@ async fn handle_set_gamepad(State(inner): State<Arc<SyncInner>>, body: Bytes) ->
 
     let gp_json = {
         let mut cfg = inner.config.write().expect("config lock poisoned");
+        cfg.gamepad.user_configured = true;
         if let Some(b) = req_map.get("enabled").and_then(Value::as_bool) {
             cfg.gamepad.enabled = b;
         }
