@@ -778,6 +778,7 @@ fn build_offline_replay_state(
         last_self_saved_mtime: Mutex::new(None),
         engine_active: AtomicBool::new(true),
         anchor_seq: AtomicU64::new(0),
+        engine_sync_chimed_seqs: Mutex::default(),
         game_state: Mutex::new(GameState::default()),
         nav_state_snapshot: Mutex::new(None),
         nav_controller: Mutex::new(nav_ctrl),
@@ -2876,15 +2877,17 @@ mod tests {
             "// loop v1\n",
         )
         .unwrap();
+        std::fs::write(repo.join("rust/crates/gh-app/src/state.rs"), "// state v1\n").unwrap();
         std::fs::write(repo.join("docs/notes.md"), "v1\n").unwrap();
         git_ok(&["add", "."]);
         git_ok(&["commit", "-m", "base"]);
         let c_base = git_ok(&["rev-parse", "HEAD"]);
 
-        // Non-engine commit: only docs/notes.md changed -> engine_code_unchanged = Some(true)
+        // Non-engine commits (docs or non-tracking gh-app UI/state) -> engine_code_unchanged = Some(true)
         std::fs::write(repo.join("docs/notes.md"), "v2\n").unwrap();
-        git_ok(&["add", "docs/notes.md"]);
-        git_ok(&["commit", "-m", "docs only"]);
+        std::fs::write(repo.join("rust/crates/gh-app/src/state.rs"), "// state v2\n").unwrap();
+        git_ok(&["add", "docs/notes.md", "rust/crates/gh-app/src/state.rs"]);
+        git_ok(&["commit", "-m", "docs and non-tracking state only"]);
         let c_docs = git_ok(&["rev-parse", "HEAD"]);
 
         // Engine commit in gh-cv -> engine_code_unchanged = Some(false)

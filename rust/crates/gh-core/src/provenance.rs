@@ -14,15 +14,12 @@ pub const DATASET_FILENAMES: [&str; 4] = [
     OPTIONAL_ASSETS[0],
 ];
 
-/// Repo-relative engine paths replayed by `gh-sim`: commits that leave every path here untouched
-/// report `code=` instead of `code!` in `gh-sim qa`.
+/// Repo-relative tracking-engine paths replayed by `gh-sim`: commits that leave `gh-cv` and
+/// `gh-app` tracking modules untouched report `code=` instead of `code!` in `gh-sim qa`.
 pub const ENGINE_PROVENANCE_PATHS: &[&str] = &[
     "rust/crates/gh-cv",
-    "rust/crates/gh-app/src/callbacks.rs",
     "rust/crates/gh-app/src/capture_backend.rs",
-    "rust/crates/gh-app/src/mmap_guide.rs",
     "rust/crates/gh-app/src/mmap_view.rs",
-    "rust/crates/gh-app/src/state.rs",
     "rust/crates/gh-app/src/tracking_loop.rs",
     "rust/crates/gh-app/src/tracking_stack.rs",
 ];

@@ -244,6 +244,7 @@ pub struct LoopRuntimeState {
     hdr_clip_streak: usize,
     hdr_warned: bool,
     last_wgc_win_status: String,
+    map_m_synced_chimed: bool,
 }
 
 impl LoopRuntimeState {
@@ -278,6 +279,7 @@ impl LoopRuntimeState {
     pub fn reset_bcast_and_verify(&mut self) {
         self.pending_verify = None;
         self.last_mm_bcast_state = None;
+        self.map_m_synced_chimed = false;
     }
 
     pub fn hide_nav_hud(&mut self, state: &AppState, emit_ui: bool) {
@@ -894,6 +896,7 @@ pub fn apply_tick_output(
 
     match tick_out.mode {
         TickMode::Minimap | TickMode::MinimapFast => {
+            rt.map_m_synced_chimed = false;
             rt.last_pose_tracking = tick_out
                 .pose
                 .as_ref()
@@ -963,6 +966,10 @@ pub fn apply_tick_output(
                                 let payload = build_sync_position_only_payload(&res, &lang);
                                 if emit_ui {
                                     let seq = state.server.broadcast(payload.clone(), false, false);
+                                    if state.audio.play("info", false) {
+                                        state.record_engine_sync_chime(seq);
+                                        rt.map_m_synced_chimed = true;
+                                    }
                                     state.record_session_event_with("sync_broadcast", || {
                                         json!({
                                             "seq": seq,
@@ -1024,6 +1031,14 @@ pub fn apply_tick_output(
                                             false,
                                             false,
                                         );
+                                        if rt.map_m_synced_chimed {
+                                            // Initial AutoSync already played the chime; suppress
+                                            // duplicate chime if the web confirms this verify seq.
+                                            state.record_engine_sync_chime(seq);
+                                        } else if state.audio.play("info", false) {
+                                            state.record_engine_sync_chime(seq);
+                                            rt.map_m_synced_chimed = true;
+                                        }
                                         state.record_session_event_with("sync_broadcast", || {
                                             json!({
                                                 "seq": seq,

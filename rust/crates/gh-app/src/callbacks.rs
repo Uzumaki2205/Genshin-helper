@@ -347,7 +347,13 @@ impl ServerCallbacks for AppServerCallbacks {
             .state
             .hud_toast
             .show_toast(&title, &detail_raw, kind, duration_ms, rect);
-        let sound_played = self.state.audio.play(sound, false);
+        let already_chimed =
+            status == "synced" && sound == "info" && self.state.take_engine_sync_chime(seq);
+        let sound_played = if already_chimed {
+            true
+        } else {
+            self.state.audio.play(sound, false)
+        };
         self.record_in_game_feedback(
             &event_type,
             &status,
@@ -1395,6 +1401,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+
     #[test]
     fn nav_mark_error_feedback_flashes_action_specific_web_error_and_preserves_unmark() {
         let seq = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1484,6 +1491,7 @@ mod tests {
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
+
 
     #[test]
     fn m_map_position_sync_is_always_confirmed_in_game_even_with_a_visible_map_tab() {
@@ -1594,6 +1602,76 @@ mod tests {
     }
 
     #[test]
+    fn on_action_feedback_deduplicates_engine_sync_chime_by_seq() {
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_chime_dedup_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = AppServerCallbacks::new(Arc::clone(&state));
+        let rec = crate::session_recorder::SessionRecorder::new(
+            crate::session_recorder::SessionRecorderConfig {
+                seconds: 0.0,
+                fps: crate::session_recorder::DEFAULT_SESSION_FPS,
+                codec: crate::session_recorder::SessionCodec::Libx264Rgb,
+                ffmpeg_path: std::env::current_exe().unwrap(),
+                out_root: tmp_root.join("out"),
+                tiles_dir: tmp_root.join("tiles"),
+                ug_overlays_dir: tmp_root.join("ug"),
+                paimon_cache_path: tmp_root.join("paimon.npz"),
+                data_dir: tmp_root.join("data"),
+                data_source: "dev".to_owned(),
+                maps_db: Arc::clone(&state.maps_db),
+                max_queue: 16,
+            },
+            None,
+        )
+        .unwrap();
+
+        *state.session_recorder.lock().unwrap() = Some(Arc::clone(&rec));
+        // `make_test_state` keeps audio disabled, so `audio.play("info", false)` returns false.
+        // Recording seq 99 as already engine-chimed must bypass the duplicate `play()` call
+        // (keeping `sound_played == true` and consuming seq 99), while unrecorded seq 100 calls `play()`.
+        state.record_engine_sync_chime(99);
+        let _ = cb
+            .on_action_feedback(&json!({
+                "event_type": "SYNC_POSITION_ONLY",
+                "status": "synced",
+                "seq": 99
+            }))
+            .unwrap();
+        let _ = cb
+            .on_action_feedback(&json!({
+                "event_type": "SYNC_POSITION_ONLY",
+                "status": "synced",
+                "seq": 100
+            }))
+            .unwrap();
+
+        let evs = rec.take_pending_events_for_test();
+        assert_eq!(evs.len(), 4, "events: {evs:?}");
+        assert_eq!(evs[1]["kind"], "hud_feedback");
+        assert_eq!(evs[1]["seq"], 99);
+        assert_eq!(evs[1]["sound_played"], true);
+        assert_eq!(evs[3]["kind"], "hud_feedback");
+        assert_eq!(evs[3]["seq"], 100);
+        assert_eq!(evs[3]["sound_played"], false);
+        assert!(!state.take_engine_sync_chime(99));
+
+        rec.finish();
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
     fn web_input_callbacks_record_sanitized_deduplicated_payloads_when_active() {
         let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_root = std::env::temp_dir().join(format!(
@@ -1690,6 +1768,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+
     #[test]
     fn on_nav_command_unlock_clears_cycle_lock_and_restores_proximity_takeover() {
         let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1755,6 +1834,7 @@ mod tests {
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
+
 
     #[test]
     fn on_calibrate_provider_filters_waypoint_labels_and_handles_insufficient_anchors() {
@@ -1875,6 +1955,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+
     #[tokio::test]
     async fn on_active_provider_change_clears_lock_and_broadcasts_only_when_locked() {
         let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1960,6 +2041,7 @@ mod tests {
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
+
 
     /// End-to-end over the real sync server: the user follows a locked HoYoLAB pin, closes the
     /// HoYoLAB tab and opens AppSample while the app keeps running. The old target and lock must
@@ -2118,6 +2200,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+
     /// End-to-end over the real sync server: an AppSample pin whose popup shows community
     /// comments gets the summary and the top-voted screenshot as its guide, a non-screenshot is
     /// skipped, and the "next guide suggestion" hotkey swaps the target's image and text.
@@ -2272,6 +2355,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+
     #[tokio::test]
     async fn kongying_pin_strips_cjk_description_and_allows_oss_image_guide() {
         let tmp_root = std::env::temp_dir().join(format!(
@@ -2351,6 +2435,7 @@ mod tests {
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
+
 
     #[tokio::test]
     async fn active_target_status_and_broadcast_cover_auto_lock_route_and_dedup() {
@@ -2528,6 +2613,7 @@ mod tests {
         state.capturer.close();
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
+
 
     #[allow(dead_code)]
     fn _ensure_diag_import(_: &DiagnosticManager) {}

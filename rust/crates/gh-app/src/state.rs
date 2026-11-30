@@ -60,7 +60,7 @@ use gh_win32::switcher::WindowSwitcher;
 use gh_win32::tray::{SystemTrayApp, TrayState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -442,6 +442,7 @@ pub struct AppState {
     pub last_self_saved_mtime: Mutex<Option<(SystemTime, u64)>>,
     pub engine_active: AtomicBool,
     pub anchor_seq: AtomicU64,
+    pub engine_sync_chimed_seqs: Mutex<VecDeque<u64>>,
     pub game_state: Mutex<GameState>,
     pub nav_state_snapshot: Mutex<Option<Value>>,
     pub nav_controller: Mutex<NavigationController>,
@@ -530,6 +531,38 @@ impl AppState {
                 payload,
             );
         }
+    }
+
+    pub fn record_engine_sync_chime(&self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        let mut guard = self
+            .engine_sync_chimed_seqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains(&seq) {
+            return;
+        }
+        if guard.len() >= 8 {
+            guard.pop_front();
+        }
+        guard.push_back(seq);
+    }
+
+    pub fn take_engine_sync_chime(&self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        let mut guard = self
+            .engine_sync_chimed_seqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|&s| s == seq) {
+            guard.remove(pos);
+            return true;
+        }
+        false
     }
 
     pub fn snapshot_nav_state(&self) -> NavFrameSnapshot {
@@ -3726,6 +3759,7 @@ fn make_test_state_full(
         last_self_saved_mtime: Mutex::new(None),
         engine_active: AtomicBool::new(true),
         anchor_seq: AtomicU64::new(0),
+        engine_sync_chimed_seqs: Mutex::default(),
         game_state,
         nav_state_snapshot,
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),

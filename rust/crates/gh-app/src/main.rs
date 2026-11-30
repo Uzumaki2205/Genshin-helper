@@ -482,6 +482,7 @@ async fn main() {
         last_self_saved_mtime: Mutex::new(None),
         engine_active: AtomicBool::new(!args.standby),
         anchor_seq: AtomicU64::new(0),
+        engine_sync_chimed_seqs: std::sync::Mutex::default(),
         game_state: Mutex::new(GameState::default()),
         nav_state_snapshot: Mutex::new(None),
         nav_controller: Mutex::new(NavigationController::new().with_space_debounce_frames(4)),
