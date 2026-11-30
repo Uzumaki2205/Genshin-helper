@@ -63,6 +63,8 @@
   "hud.flash.route_reset": "Đã đặt lại tuyến về đầu chặng 1",
   "hud.flash.web_failed": "Web chưa ghim được — hãy ghim tay trên HoYoLAB",
   "hud.flash.web_unmark_failed": "Web chưa bỏ ghim được — hãy bỏ tay trên HoYoLAB",
+  "hud.flash.manual_location_set": "Đã đặt vị trí thủ công ({floor})",
+  "hud.flash.manual_floor_unlocked": "Đã mở khóa tự động chuyển tầng",
   "hud.route.wrong_map_title": "Tuyến ở bản đồ khác: {map}",
   "hud.route.wrong_map_hint": "Nhấn M → chuyển bản đồ góc dưới phải",
   "hud.route.ready_title": "Tuyến đang chạy ({sec})",

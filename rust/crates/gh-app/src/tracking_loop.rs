@@ -688,12 +688,14 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
 
             let now = resolve_tick_ts(state, p.now_s);
             let mut prev_ts_for_ring = 0.0_f64;
+            let mut manual_lock_auto_cleared = false;
             let pose_opt = {
                 let mut tr_guard = state.tracker.lock().unwrap_or_else(|e| e.into_inner());
                 tr_guard.as_mut().and_then(|(tr, last_ts)| {
                     prev_ts_for_ring = *last_ts;
                     let ts = if now < *last_ts { *last_ts } else { now };
                     *last_ts = ts;
+                    let was_locked = tr.manual_floor_locked();
                     let pose = tr
                         .step_from_hud(
                             hud_bgra.as_ref().map(|f| f.as_view()),
@@ -704,6 +706,9 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                             None,
                         )
                         .ok()?;
+                    if was_locked && !tr.manual_floor_locked() {
+                        manual_lock_auto_cleared = true;
+                    }
                     let eff_gp = tr.active_gamepad_hud();
                     if let Some(ref rec) = rec_opt
                         && rec.active()
@@ -727,6 +732,14 @@ pub fn run_tick_worker(state: &AppState, p: TickParams) -> TickOutput {
                     Some((pose, ts, eff_gp))
                 })
             };
+
+            if manual_lock_auto_cleared {
+                state.server.broadcast(
+                    json!({ "type": "MANUAL_FLOOR_LOCK_UPDATED", "locked": false }),
+                    false,
+                    false,
+                );
+            }
 
             if let Some((pose, ts, eff_gp)) = pose_opt {
                 // Keep a 4 Hz (or immediate non-tracking) RAM ring of minimap crops for Alt+F12.

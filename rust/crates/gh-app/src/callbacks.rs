@@ -642,6 +642,57 @@ impl ServerCallbacks for AppServerCallbacks {
             }));
         }
 
+        if act_str == "set_manual_location" {
+            let lat = req
+                .get("lat")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument("set_manual_location requires finite lat".to_owned())
+                })?;
+            let lng = req
+                .get("lng")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument("set_manual_location requires finite lng".to_owned())
+                })?;
+            let map_id = req
+                .get("map_id")
+                .and_then(|v| json_i64(Some(v)))
+                .unwrap_or(2) as i32;
+            let is_ug = json_truthy(req.get("is_underground"), false);
+            let group_id = req
+                .get("group_id")
+                .and_then(|v| json_i64(Some(v)))
+                .map(|v| v as i32);
+            let floor_id = req
+                .get("floor_id")
+                .and_then(|v| json_i64(Some(v)))
+                .map(|v| v as i32);
+            let floor_name = req.get("floor_name").and_then(Value::as_str);
+            let lock_floor = json_truthy(req.get("lock_floor"), false);
+            return self.state.apply_manual_anchor(
+                map_id,
+                lng,
+                lat,
+                is_ug,
+                group_id,
+                floor_id,
+                floor_name,
+                lock_floor,
+            );
+        }
+
+        if act_str == "unlock_manual_floor" {
+            let cleared = self.state.clear_manual_floor_lock();
+            return Ok(json!({
+                "ok": true,
+                "action": "unlock_manual_floor",
+                "cleared": cleared,
+            }));
+        }
+
         if matches!(act_str.as_str(), "select" | "select_target") {
             let pid = pin_id.as_deref().unwrap_or("");
             let (target_val, summary) = {
@@ -2614,6 +2665,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+    #[tokio::test]
+    async fn on_nav_command_set_manual_location_and_unlock() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_manual_loc_{}_{}",
+            std::process::id(),
+            CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let tile_cache = gh_cv::tile_cache::LruTerrainTileCache::from_config(
+            gh_cv::tile_cache::TileCacheConfig {
+                max_tiles: 8,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp_root.join("tiles")),
+                terrain_data: Default::default(),
+                tile_provider: None,
+                async_fetch: false,
+            },
+        )
+        .unwrap();
+        let tracker = gh_cv::minimap_tracker::HybridMinimapTracker::new(
+            tile_cache,
+            gh_cv::minimap_tracker::MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap();
+        *state.tracker.lock().unwrap() = Some((tracker, 0.0));
+
+        let cb = Arc::new(AppServerCallbacks::new_offline_replay(Arc::clone(&state)));
+        state
+            .server
+            .set_callbacks(Some(cb.clone() as Arc<dyn ServerCallbacks>));
+        let port = state.server.start().await.expect("start sync server");
+
+        let poll_until_type = |start_seq: u64, expected_type: &'static str| async move {
+            let mut cur = start_seq;
+            for _ in 0..8 {
+                let (code, ev) = tokio::task::spawn_blocking(move || {
+                    http_request(port, "GET", &format!("/poll?since={cur}"), None)
+                })
+                .await
+                .unwrap();
+                assert_eq!(code, 200);
+                if ev["type"] == expected_type {
+                    return ev;
+                }
+                cur = ev["_seq"].as_u64().unwrap_or(cur + 1);
+            }
+            panic!("did not observe {expected_type} after seq {start_seq}");
+        };
+
+        // Missing or non-finite coords must return InvalidArgument.
+        assert!(
+            cb.on_nav_command(&json!({"action": "set_manual_location", "lat": 100.0}))
+                .is_err()
+        );
+        assert!(
+            cb.on_nav_command(&json!({"action": "set_manual_location", "lat": "bad", "lng": 10.0}))
+                .is_err()
+        );
+
+        let seq_before = state.server.latest_seq();
+        let res = cb
+            .on_nav_command(&json!({
+                "action": "set_manual_location",
+                "map_id": 2,
+                "lat": 5173.6,
+                "lng": -9441.3,
+                "is_underground": true,
+                "floor_id": 184,
+                "floor_name": "L1",
+                "lock_floor": true,
+                "tab_id": "tab_m",
+                "provider_id": "hoyolab"
+            }))
+            .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["manual_floor_locked"], json!(true));
+        assert_eq!(res["floor_id"], json!(184));
+        assert_eq!(res["floor_name"], json!("L1"));
+        assert!(state.tracker.lock().unwrap().as_ref().unwrap().0.manual_floor_locked());
+
+        let sync_ev = poll_until_type(seq_before, "SYNC_POSITION_ONLY").await;
+        assert_eq!(sync_ev["source"], json!("manual"));
+        assert_eq!(sync_ev["manual_floor_locked"], json!(true));
+        assert_eq!(sync_ev["floor_id"], json!(184));
+
+        let seq_unlock = state.server.latest_seq();
+        let res_u = cb
+            .on_nav_command(&json!({ "action": "unlock_manual_floor" }))
+            .unwrap();
+        assert_eq!(res_u["ok"], json!(true));
+        assert_eq!(res_u["cleared"], json!(true));
+        assert!(!state.tracker.lock().unwrap().as_ref().unwrap().0.manual_floor_locked());
+
+        let unlock_ev = poll_until_type(seq_unlock, "MANUAL_FLOOR_LOCK_UPDATED").await;
+        assert_eq!(unlock_ev["locked"], json!(false));
+
+        state.server.set_callbacks(None);
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
 
     #[allow(dead_code)]
     fn _ensure_diag_import(_: &DiagnosticManager) {}

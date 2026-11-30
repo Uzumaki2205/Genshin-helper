@@ -28,7 +28,9 @@ use crate::ops::sobel::sobel_magnitude_u8_f32;
 use crate::ops::warp::{get_rotation_matrix_2d, invert_affine_transform, warp_affine_u8};
 use crate::ops::{BorderMode, CvError, CvResult, Interpolation, KeyPoint, TemplateMatchMode};
 use crate::tile_cache::{
-    LruTerrainTileCache, OverlayBounds, extract_underground_patch_gray, overlay_bytes_to_gray,
+    ALPHA_TRANSPARENT_CUTOFF, LruTerrainTileCache, OverlayBounds,
+    extract_underground_patch_gray, extract_underground_patch_gray_and_alpha,
+    overlay_bytes_to_gray_and_alpha,
 };
 use gh_core::frame::{FrameView, PixelFormat, RectI32};
 use gh_core::multimap::{FloorOverlayRecord, MultimapDb};
@@ -1721,7 +1723,24 @@ struct UgOverlayKey {
 
 struct CachedUgOverlay {
     gray: Array2<u8>,
+    alpha: Array2<u8>,
     bounds: OverlayBounds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UgOverlayLoad {
+    Ready(usize),
+    Pending,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ManualFloorLock {
+    map_id: i32,
+    is_underground: bool,
+    floor_id: Option<i32>,
+    floor_name: String,
+    anchor_xy: (f64, f64),
 }
 
 pub struct HybridMinimapTracker {
@@ -1764,6 +1783,14 @@ pub struct HybridMinimapTracker {
     layer_probe_tick: usize,
     pending_layer_key: Option<(bool, Option<i32>, String)>,
     pending_layer_score: usize,
+    direct_floor_probe_tick: usize,
+    direct_floor_cand: Option<(bool, Option<i32>, String)>,
+    direct_floor_streak: usize,
+    anchored_while_map_m_open: bool,
+    map_m_floor_grace_until_ts: Option<f64>,
+    map_m_anchor_xy: Option<(f64, f64)>,
+    manual_floor_lock: Option<ManualFloorLock>,
+    last_ug_cell_pending: bool,
 
     pause_start_ts: Option<f64>,
     long_pause_pending: bool,
@@ -1822,6 +1849,7 @@ pub struct HybridMinimapTracker {
     max_cells: usize,
     ug_overlay_cache: VecDeque<(UgOverlayKey, CachedUgOverlay)>,
     max_ug_overlays: usize,
+    ug_overlay_load_seq: u64,
     orb: OrbExtractor,
 
     matcher_calls: u64,
@@ -1883,6 +1911,14 @@ impl HybridMinimapTracker {
             layer_probe_tick: 0,
             pending_layer_key: None,
             pending_layer_score: 0,
+            direct_floor_probe_tick: 0,
+            direct_floor_cand: None,
+            direct_floor_streak: 0,
+            anchored_while_map_m_open: false,
+            map_m_floor_grace_until_ts: None,
+            map_m_anchor_xy: None,
+            manual_floor_lock: None,
+            last_ug_cell_pending: false,
             pause_start_ts: None,
             long_pause_pending: false,
             just_resumed_from_pause: false,
@@ -1937,6 +1973,7 @@ impl HybridMinimapTracker {
             max_cells: 18,
             ug_overlay_cache: VecDeque::with_capacity(12),
             max_ug_overlays: 12,
+            ug_overlay_load_seq: 0,
             orb: OrbExtractor::new(OrbParams {
                 nfeatures: 800,
                 scale_factor: 1.15,
@@ -2781,7 +2818,7 @@ impl HybridMinimapTracker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn set_map_m_anchor(
+    fn apply_external_anchor_core(
         &mut self,
         map_id: i32,
         world_x: f64,
@@ -2790,7 +2827,7 @@ impl HybridMinimapTracker {
         floor_id: Option<i32>,
         floor_name: &str,
         timestamp: Option<f64>,
-    ) -> CvResult<MinimapPose> {
+    ) -> CvResult<f64> {
         let ts = self.resolve_timestamp(timestamp);
         self.last_timestamp = ts;
         self.fsm.set_anchor(
@@ -2813,6 +2850,9 @@ impl HybridMinimapTracker {
         self.floor_switch_candidate_id = None;
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
+        self.direct_floor_cand = None;
+        self.direct_floor_streak = 0;
+        self.last_ug_cell_pending = false;
         self.pause_start_ts = None;
         self.long_pause_pending = false;
         self.just_resumed_from_pause = false;
@@ -2829,7 +2869,83 @@ impl HybridMinimapTracker {
         self.cone_static_streak = 0;
         self.pending_body_heading = None;
         self.gate.reset_keyframe();
+        Ok(ts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_map_m_anchor(
+        &mut self,
+        map_id: i32,
+        world_x: f64,
+        world_y: f64,
+        is_underground: bool,
+        floor_id: Option<i32>,
+        floor_name: &str,
+        timestamp: Option<f64>,
+    ) -> CvResult<MinimapPose> {
+        let ts = self.apply_external_anchor_core(
+            map_id,
+            world_x,
+            world_y,
+            is_underground,
+            floor_id,
+            floor_name,
+            timestamp,
+        )?;
+        self.anchored_while_map_m_open = true;
+        self.map_m_floor_grace_until_ts = Some(ts + 2.5);
+        self.map_m_anchor_xy = Some((world_x, world_y));
+        self.manual_floor_lock = None;
         Ok(self.build_pose(ts, false, "map_m_anchor", None, true, 1.0, 0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_manual_anchor(
+        &mut self,
+        map_id: i32,
+        world_x: f64,
+        world_y: f64,
+        is_underground: bool,
+        floor_id: Option<i32>,
+        floor_name: &str,
+        lock_floor: bool,
+        timestamp: Option<f64>,
+    ) -> CvResult<MinimapPose> {
+        let ts = self.apply_external_anchor_core(
+            map_id,
+            world_x,
+            world_y,
+            is_underground,
+            floor_id,
+            floor_name,
+            timestamp,
+        )?;
+        self.anchored_while_map_m_open = false;
+        self.map_m_floor_grace_until_ts = Some(ts + 2.5);
+        self.map_m_anchor_xy = Some((world_x, world_y));
+        self.manual_floor_lock = if lock_floor {
+            Some(ManualFloorLock {
+                map_id,
+                is_underground,
+                floor_id,
+                floor_name: self.fsm.floor_name.clone(),
+                anchor_xy: (world_x, world_y),
+            })
+        } else {
+            None
+        };
+        Ok(self.build_pose(ts, false, "manual_anchor", None, true, 1.0, 0))
+    }
+
+    pub fn clear_manual_floor_lock(&mut self) -> bool {
+        let had = self.manual_floor_lock.take().is_some();
+        self.direct_floor_cand = None;
+        self.direct_floor_streak = 0;
+        had
+    }
+
+    pub fn manual_floor_locked(&self) -> bool {
+        self.manual_floor_lock.is_some()
     }
 
     pub fn pause(
@@ -2854,6 +2970,10 @@ impl HybridMinimapTracker {
         }
         self.just_resumed_from_pause = true;
         self.resume_frames_left = 8;
+        if reason == "map_m_open" && self.anchored_while_map_m_open {
+            // Keep the 2.5s post-M-Map floor grace anchored to when M-Map closes, not opens.
+            self.map_m_floor_grace_until_ts = Some(ts + 2.5);
+        }
         self.sift_interframe_budget = 0;
         self.stationary_settled = true;
         self.cone_sector_ref = None;
@@ -3780,45 +3900,27 @@ impl HybridMinimapTracker {
         (max_val as f64).clamp(0.0, 1.0)
     }
 
-    fn extract_ug_patch_from_provider(
+    fn load_ug_overlay_cached(
         &mut self,
         map_id: i32,
         floor_id: i32,
-        cx_cell: f64,
-        cy_cell: f64,
-        half_ext: f64,
-        ppu: f64,
-    ) -> (Option<Array2<u8>>, crate::tile_cache::PatchMeta) {
-        let default_meta = crate::tile_cache::PatchMeta {
-            origin_wx: cx_cell,
-            origin_wy: cy_cell,
-            px_per_unit: ppu,
-        };
+        group_id: Option<i32>,
+    ) -> UgOverlayLoad {
         let (Some(db), Some(ug)) = (self.multimap_db.as_ref(), self.ug_provider.as_ref()) else {
-            return (None, default_meta);
+            return UgOverlayLoad::Missing;
         };
-        let Some(rec) = db.get_floor_overlay(map_id, floor_id, None) else {
-            return (None, default_meta);
+        let Some(rec) = db.get_floor_overlay(map_id, floor_id, group_id) else {
+            return UgOverlayLoad::Missing;
         };
         let okey = UgOverlayKey {
             map_id,
             group_id: rec.group_id,
             floor_id: rec.floor_id,
         };
-
         if let Some(pos) = self.ug_overlay_cache.iter().position(|(k, _)| *k == okey) {
             let entry = self.ug_overlay_cache.remove(pos).unwrap();
-            let res = extract_underground_patch_gray(
-                entry.1.gray.view(),
-                &entry.1.bounds,
-                cx_cell,
-                cy_cell,
-                half_ext,
-                ppu,
-                None,
-            );
             self.ug_overlay_cache.push_back(entry);
-            return res;
+            return UgOverlayLoad::Ready(self.ug_overlay_cache.len() - 1);
         }
 
         let floor_key = format!("{}:{}", rec.group_id, rec.floor_id);
@@ -3826,27 +3928,182 @@ impl HybridMinimapTracker {
             .get_overlay_bytes(map_id, &floor_key, true)
             .or_else(|| ug.get_overlay_bytes(map_id, &rec.floor_id.to_string(), true));
         let Some(png_bytes) = bytes else {
-            return (None, default_meta);
+            return UgOverlayLoad::Pending;
         };
-        let Ok(gray) = overlay_bytes_to_gray(&png_bytes) else {
-            return (None, default_meta);
+        let Ok((gray, alpha)) = overlay_bytes_to_gray_and_alpha(&png_bytes) else {
+            return UgOverlayLoad::Missing;
         };
         let bounds = OverlayBounds::from_floor_overlay_meta(&rec.overlay);
-        let res = extract_underground_patch_gray(
-            gray.view(),
-            &bounds,
-            cx_cell,
-            cy_cell,
-            half_ext,
-            ppu,
-            None,
-        );
-        self.ug_overlay_cache
-            .push_back((okey, CachedUgOverlay { gray, bounds }));
+        self.ug_overlay_cache.push_back((
+            okey,
+            CachedUgOverlay {
+                gray,
+                alpha,
+                bounds,
+            },
+        ));
+        self.ug_overlay_load_seq = self.ug_overlay_load_seq.wrapping_add(1);
         while self.ug_overlay_cache.len() > self.max_ug_overlays {
             self.ug_overlay_cache.pop_front();
         }
-        res
+        UgOverlayLoad::Ready(self.ug_overlay_cache.len() - 1)
+    }
+
+    fn lower_sibling_floor_ids(&self, map_id: i32, floor_id: i32) -> Vec<(i32, i32)> {
+        let Some(db) = self.multimap_db.as_ref() else {
+            return Vec::new();
+        };
+        let Some(meta) = db.map(map_id) else {
+            return Vec::new();
+        };
+        for grp in &meta.point_groups {
+            if let Some(idx) = grp.floors.iter().position(|fl| fl.id == floor_id) {
+                return grp.floors[idx + 1..]
+                    .iter()
+                    .rev()
+                    .map(|fl| (grp.id, fl.id))
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Renders the HoYoLAB floor at `(cx_cell, cy_cell)` composited over dimmed lower
+    /// same-group floors (`~0.65x`) and dimmed surface (`~0.38x`), matching the in-game minimap.
+    fn extract_ug_composite_patch(
+        &mut self,
+        map_id: i32,
+        floor_id: i32,
+        cx_cell: f64,
+        cy_cell: f64,
+        half_ext: f64,
+        ppu: f64,
+    ) -> (Option<Array2<u8>>, crate::tile_cache::PatchMeta, bool) {
+        let default_meta = crate::tile_cache::PatchMeta {
+            origin_wx: cx_cell,
+            origin_wy: cy_cell,
+            px_per_unit: ppu,
+        };
+        let top_idx = match self.load_ug_overlay_cached(map_id, floor_id, None) {
+            UgOverlayLoad::Ready(idx) => idx,
+            UgOverlayLoad::Pending => return (None, default_meta, true),
+            UgOverlayLoad::Missing => return (None, default_meta, false),
+        };
+        let (top_opt, meta) = {
+            let ov = &self.ug_overlay_cache[top_idx].1;
+            extract_underground_patch_gray_and_alpha(
+                ov.gray.view(),
+                ov.alpha.view(),
+                &ov.bounds,
+                cx_cell,
+                cy_cell,
+                half_ext,
+                ppu,
+                None,
+            )
+        };
+        let Some((top_g, top_a)) = top_opt else {
+            return (None, meta, false);
+        };
+        let (ph, pw) = top_g.dim();
+        let mut comp = vec![0.0_f32; ph * pw];
+        if let (Some(surf), _) = self
+            .tile_cache
+            .extract_local_patch(map_id, cx_cell, cy_cell, half_ext, ppu)
+            && surf.dim() == (ph, pw)
+        {
+            for (dst, &sv) in comp.iter_mut().zip(surf.iter()) {
+                *dst = (sv as f32) * 0.38;
+            }
+        }
+
+        let lower_siblings = self.lower_sibling_floor_ids(map_id, floor_id);
+        for (sib_gid, sib_fid) in lower_siblings {
+            let UgOverlayLoad::Ready(s_idx) =
+                self.load_ug_overlay_cached(map_id, sib_fid, Some(sib_gid))
+            else {
+                continue;
+            };
+            let (sib_opt, _) = {
+                let ov = &self.ug_overlay_cache[s_idx].1;
+                extract_underground_patch_gray_and_alpha(
+                    ov.gray.view(),
+                    ov.alpha.view(),
+                    &ov.bounds,
+                    cx_cell,
+                    cy_cell,
+                    half_ext,
+                    ppu,
+                    None,
+                )
+            };
+            if let Some((sg, sa)) = sib_opt
+                && sg.dim() == (ph, pw)
+            {
+                for y in 0..ph {
+                    let row = y * pw;
+                    for x in 0..pw {
+                        let a_u8 = sa[[y, x]];
+                        if a_u8 >= ALPHA_TRANSPARENT_CUTOFF {
+                            let af = (a_u8 as f32) / 255.0;
+                            let idx = row + x;
+                            comp[idx] = af * ((sg[[y, x]] as f32) * 0.65) + (1.0 - af) * comp[idx];
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Array2::<u8>::zeros((ph, pw));
+        for y in 0..ph {
+            let row = y * pw;
+            for x in 0..pw {
+                let a_u8 = top_a[[y, x]];
+                let val = if a_u8 >= ALPHA_TRANSPARENT_CUTOFF {
+                    let af = (a_u8 as f32) / 255.0;
+                    af * (top_g[[y, x]] as f32) + (1.0 - af) * comp[row + x]
+                } else {
+                    comp[row + x]
+                };
+                out[[y, x]] = val.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+        (Some(out), meta, false)
+    }
+
+    /// Extracts the pure (non-composited) floor overlay so SIFT/Sobel geometry focuses strictly on
+    /// cave tunnels without CLAHE amplifying dimmed surface pixels across transparent margins.
+    fn extract_ug_pure_patch(
+        &mut self,
+        map_id: i32,
+        floor_id: i32,
+        cx_cell: f64,
+        cy_cell: f64,
+        half_ext: f64,
+        ppu: f64,
+    ) -> (Option<Array2<u8>>, crate::tile_cache::PatchMeta, bool) {
+        let default_meta = crate::tile_cache::PatchMeta {
+            origin_wx: cx_cell,
+            origin_wy: cy_cell,
+            px_per_unit: ppu,
+        };
+        match self.load_ug_overlay_cached(map_id, floor_id, None) {
+            UgOverlayLoad::Ready(idx) => {
+                let ov = &self.ug_overlay_cache[idx].1;
+                let (p, m) = extract_underground_patch_gray(
+                    ov.gray.view(),
+                    &ov.bounds,
+                    cx_cell,
+                    cy_cell,
+                    half_ext,
+                    ppu,
+                    None,
+                );
+                (p, m, false)
+            }
+            UgOverlayLoad::Pending => (None, default_meta, true),
+            UgOverlayLoad::Missing => (None, default_meta, false),
+        }
     }
 
     fn get_or_build_ref_cell(
@@ -3858,6 +4115,7 @@ impl HybridMinimapTracker {
         floor_id: Option<i32>,
         zoom_tier: i32,
     ) -> Option<usize> {
+        self.last_ug_cell_pending = false;
         let z_eff = if !is_underground && zoom_tier == 0 {
             0
         } else {
@@ -3879,7 +4137,10 @@ impl HybridMinimapTracker {
             cx: cx_cell as i64,
             cy: cy_cell as i64,
         };
-        let dl_seq = self.tile_cache.provider_load_seq();
+        let dl_seq = self
+            .tile_cache
+            .provider_load_seq()
+            .wrapping_add(self.ug_overlay_load_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
 
         if let Some(pos) = self.cell_cache.iter().position(|(k, _)| *k == ckey) {
             if self.cell_cache[pos].1.dl_seq == dl_seq {
@@ -3892,7 +4153,10 @@ impl HybridMinimapTracker {
 
         let (patch_opt, meta) = if is_underground {
             let fid = floor_id?;
-            self.extract_ug_patch_from_provider(map_id, fid, cx_cell, cy_cell, half_ext, ppu)
+            let (p, m, pending) =
+                self.extract_ug_pure_patch(map_id, fid, cx_cell, cy_cell, half_ext, ppu);
+            self.last_ug_cell_pending = pending;
+            (p, m)
         } else {
             self.tile_cache
                 .extract_local_patch(map_id, cx_cell, cy_cell, half_ext, ppu)
@@ -4287,6 +4551,560 @@ impl HybridMinimapTracker {
         }
     }
 
+    fn masked_zncc_and_l1_u8(
+        a: ArrayView2<'_, u8>,
+        b: ArrayView2<'_, u8>,
+        mask: &[bool],
+    ) -> Option<(f64, f64, usize)> {
+        let (h, w) = a.dim();
+        if b.dim() != (h, w) || mask.len() != h * w {
+            return None;
+        }
+        let mut cnt = 0usize;
+        let mut sum_a = 0.0_f64;
+        let mut sum_b = 0.0_f64;
+        let mut sum_l1 = 0.0_f64;
+        for (idx, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
+            if mask[idx] {
+                let fa = va as f64;
+                let fb = vb as f64;
+                sum_a += fa;
+                sum_b += fb;
+                sum_l1 += (fa - fb).abs();
+                cnt += 1;
+            }
+        }
+        if cnt < 25 {
+            return None;
+        }
+        let n = cnt as f64;
+        let ma = sum_a / n;
+        let mb = sum_b / n;
+        let mut num = 0.0_f64;
+        let mut da2 = 0.0_f64;
+        let mut db2 = 0.0_f64;
+        for (idx, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
+            if mask[idx] {
+                let xa = va as f64 - ma;
+                let xb = vb as f64 - mb;
+                num += xa * xb;
+                da2 += xa * xa;
+                db2 += xb * xb;
+            }
+        }
+        let denom = (da2 * db2).sqrt();
+        let zncc = if denom > 1e-6 {
+            (num / denom).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        Some((zncc, sum_l1 / n, cnt))
+    }
+
+    fn is_within_map_m_grace(&self, wx: f64, wy: f64, ts: f64) -> bool {
+        self.map_m_floor_grace_until_ts.is_some_and(|u| ts <= u)
+            && self
+                .map_m_anchor_xy
+                .is_some_and(|(ax, ay)| (wx - ax).hypot(wy - ay) < 25.0)
+    }
+
+    fn maybe_auto_unlock_manual_floor(&mut self, map_id: i32, wx: f64, wy: f64) -> bool {
+        let Some(ref lk) = self.manual_floor_lock else {
+            return false;
+        };
+        if lk.map_id != map_id {
+            self.manual_floor_lock = None;
+            return false;
+        }
+        if lk.is_underground
+            && let Some(fid) = lk.floor_id
+            && let Some(db) = self.multimap_db.as_ref()
+            && let Some(rec) = db.get_floor_overlay(map_id, fid, None)
+        {
+            let pad = 200.0;
+            let inside = (rec.lx - pad) <= wx
+                && wx <= (rec.rx + pad)
+                && (rec.ly - pad) <= wy
+                && wy <= (rec.ry + pad);
+            if !inside {
+                self.manual_floor_lock = None;
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_ug_composite_zncc(
+        &mut self,
+        mm_gray: ArrayView2<'_, u8>,
+        map_id: i32,
+        floor_id: i32,
+        wx: f64,
+        wy: f64,
+        span_w: f64,
+        theta_map_deg: f64,
+    ) -> Option<f64> {
+        if !span_w.is_finite() || span_w < 60.0 || mm_gray.is_empty() {
+            return None;
+        }
+        let ppu = 0.5_f64;
+        let tpl_sz = round_usize_even(span_w * ppu).clamp(48, 220);
+        let half_ext = 0.5 * span_w;
+        let mm_rot_owned;
+        let mm_work = if theta_map_deg.abs() > 0.5 {
+            let (mh, mw) = mm_gray.dim();
+            let m_rot = get_rotation_matrix_2d(
+                ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
+                -theta_map_deg,
+                1.0,
+            );
+            mm_rot_owned = warp_affine_u8(
+                mm_gray,
+                &m_rot,
+                mw,
+                mh,
+                Interpolation::Linear,
+                false,
+                BorderMode::Replicate,
+            )
+            .ok()?;
+            mm_rot_owned.view()
+        } else {
+            mm_gray
+        };
+        let mm_t = resize_u8(mm_work, tpl_sz, tpl_sz, Interpolation::Area).ok()?;
+        let (Some(comp), _, false) =
+            self.extract_ug_composite_patch(map_id, floor_id, wx, wy, half_ext, ppu)
+        else {
+            return None;
+        };
+        if comp.dim() != (tpl_sz, tpl_sz) {
+            return None;
+        }
+        let c = (tpl_sz.saturating_sub(1)) as f64 * 0.5;
+        let r_max = tpl_sz as f64 * 0.5;
+        let mut ann = vec![false; tpl_sz * tpl_sz];
+        for y in 0..tpl_sz {
+            let dy = y as f64 - c;
+            for x in 0..tpl_sz {
+                let dx = x as f64 - c;
+                let rr = dx.hypot(dy) / r_max;
+                if (0.16..=0.88).contains(&rr) {
+                    ann[y * tpl_sz + x] = true;
+                }
+            }
+        }
+        Self::masked_zncc_and_l1_u8(mm_t.view(), comp.view(), &ann).map(|(z, _, _)| z)
+    }
+
+    /// Directly scores surface (`G`) and all overlapping underground composite hypotheses
+    /// against the live minimap frame. Returns `true` if `self.fsm` switched floor.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_active_floor_composite(
+        &mut self,
+        mm_gray: ArrayView2<'_, u8>,
+        map_id: i32,
+        wx: f64,
+        wy: f64,
+        cone_excl: Option<f64>,
+        ts: f64,
+        immediate_relocate: bool,
+    ) -> bool {
+        if !self.config.enable_auto_layer
+            || self.ug_provider.is_none()
+            || self.multimap_db.is_none()
+            || mm_gray.is_empty()
+        {
+            return false;
+        }
+        if self.maybe_auto_unlock_manual_floor(map_id, wx, wy) {
+            self.direct_floor_cand = None;
+            self.direct_floor_streak = 0;
+            return false;
+        }
+
+        let overlapping = {
+            let db = self.multimap_db.as_ref().unwrap();
+            db.find_overlapping_floors(map_id, wx, wy, 30.0)
+        };
+        if overlapping.is_empty() {
+            if self.fsm.is_underground {
+                let far_outside_cur = self.fsm.floor_id.is_none_or(|fid| {
+                    let db = self.multimap_db.as_ref().unwrap();
+                    db.get_floor_overlay(map_id, fid, None).is_none_or(|rec| {
+                        wx < rec.lx - 60.0
+                            || wx > rec.rx + 60.0
+                            || wy < rec.ly - 60.0
+                            || wy > rec.ry + 60.0
+                    })
+                });
+                if far_outside_cur {
+                    let key = (false, None, "G".to_owned());
+                    if self.direct_floor_cand.as_ref() == Some(&key) {
+                        self.direct_floor_streak += 1;
+                    } else {
+                        self.direct_floor_cand = Some(key);
+                        self.direct_floor_streak = 1;
+                    }
+                    if self.direct_floor_streak >= 2 || immediate_relocate {
+                        self.fsm.set_floor(false, None, "G");
+                        self.direct_floor_cand = None;
+                        self.direct_floor_streak = 0;
+                        self.pending_layer_key = None;
+                        self.pending_layer_score = 0;
+                        self.sift_interframe_budget = 0;
+                        self.stationary_settled = false;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            self.direct_floor_cand = None;
+            self.direct_floor_streak = 0;
+            return false;
+        }
+
+        // Proactively trigger non-blocking preload for every overlapping floor at (wx, wy).
+        let mut cur_ug_pending = false;
+        for rec in &overlapping {
+            let st = self.load_ug_overlay_cached(map_id, rec.floor_id, Some(rec.group_id));
+            if self.fsm.is_underground
+                && self.fsm.floor_id == Some(rec.floor_id)
+                && matches!(st, UgOverlayLoad::Pending)
+            {
+                cur_ug_pending = true;
+            }
+        }
+        if cur_ug_pending {
+            self.direct_floor_cand = None;
+            self.direct_floor_streak = 0;
+            return false;
+        }
+
+        let mm_rot_owned;
+        let mm_work = if self.minimap_mode == MinimapMode::FollowView
+            && self.map_rotation_deg.abs() > 0.5
+        {
+            let (mh, mw) = mm_gray.dim();
+            let m_rot = get_rotation_matrix_2d(
+                ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
+                -self.map_rotation_deg,
+                1.0,
+            );
+            mm_rot_owned = warp_affine_u8(
+                mm_gray,
+                &m_rot,
+                mw,
+                mh,
+                Interpolation::Linear,
+                false,
+                BorderMode::Replicate,
+            )
+            .unwrap_or_else(|_| mm_gray.to_owned());
+            mm_rot_owned.view()
+        } else {
+            mm_gray
+        };
+
+        let probe_spans: &[f64] = if self.span_confirmed {
+            &[self.confirmed_span_world]
+        } else {
+            &[self.config.city_span_world, self.config.open_world_span_world]
+        };
+
+        #[derive(Clone)]
+        struct FloorEval {
+            is_ug: bool,
+            floor_id: Option<i32>,
+            floor_name: String,
+            score: f64,
+            full_zncc: f64,
+            in_zncc: f64,
+            surf_in_zncc: f64,
+            eligible_from_surface: bool,
+        }
+
+        let mut best_span_quality = f64::NEG_INFINITY;
+        let mut best_span_evals: Vec<FloorEval> = Vec::new();
+        let mut best_span_surf_zncc = 0.0_f64;
+
+        let ppu = 0.5_f64;
+        for &span_w in probe_spans {
+            let tpl_sz = round_usize_even(span_w * ppu).clamp(48, 220);
+            let half_ext = 0.5 * span_w;
+            let Ok(mm_t) = resize_u8(mm_work, tpl_sz, tpl_sz, Interpolation::Area) else {
+                continue;
+            };
+
+            let c = (tpl_sz.saturating_sub(1)) as f64 * 0.5;
+            let r_max = tpl_sz as f64 * 0.5;
+            let mut base_ann = vec![false; tpl_sz * tpl_sz];
+            for y in 0..tpl_sz {
+                let dy = y as f64 - c;
+                for x in 0..tpl_sz {
+                    let dx = x as f64 - c;
+                    let rr = dx.hypot(dy) / r_max;
+                    if (0.16..=0.88).contains(&rr) {
+                        base_ann[y * tpl_sz + x] = true;
+                    }
+                }
+            }
+            let cone_mask_u8 = if self.minimap_mode == MinimapMode::LockDirection {
+                cone_excl.map(|ang| self.get_cone_masked_annulus(tpl_sz, Some(ang), 38.0))
+            } else {
+                None
+            };
+            let cone_ann: Vec<bool> = match cone_mask_u8 {
+                Some(ref cm) => base_ann
+                    .iter()
+                    .zip(cm.iter())
+                    .map(|(&b, &m)| b && m > 0)
+                    .collect(),
+                None => base_ann.clone(),
+            };
+
+            let (surf, surf_full_zncc, surf_score) = if let (Some(surf), _) = self
+                .tile_cache
+                .extract_local_patch(map_id, wx, wy, half_ext, ppu)
+                && surf.dim() == (tpl_sz, tpl_sz)
+                && let Some((sf_z, sf_l1, _)) =
+                    Self::masked_zncc_and_l1_u8(mm_t.view(), surf.view(), &cone_ann)
+            {
+                (surf, sf_z, sf_z - 0.15 * (sf_l1 / 100.0))
+            } else {
+                (Array2::<u8>::zeros((tpl_sz, tpl_sz)), 0.0, -1.0)
+            };
+
+            let mut evals = Vec::with_capacity(overlapping.len() + 1);
+            evals.push(FloorEval {
+                is_ug: false,
+                floor_id: None,
+                floor_name: "G".to_owned(),
+                score: surf_score,
+                full_zncc: surf_full_zncc,
+                in_zncc: surf_full_zncc,
+                surf_in_zncc: surf_full_zncc,
+                eligible_from_surface: true,
+            });
+            let mut span_peak_zncc = surf_full_zncc;
+
+            let center_i = (tpl_sz / 2) as isize;
+            let c_rad = 14isize;
+            let cy0 = (center_i - c_rad).max(0) as usize;
+            let cy1 = (center_i + c_rad + 1).min(tpl_sz as isize) as usize;
+            let cx0 = (center_i - c_rad).max(0) as usize;
+            let cx1 = (center_i + c_rad + 1).min(tpl_sz as isize) as usize;
+
+            for rec in &overlapping {
+                let UgOverlayLoad::Ready(ov_idx) =
+                    self.load_ug_overlay_cached(map_id, rec.floor_id, Some(rec.group_id))
+                else {
+                    continue;
+                };
+                let warped = {
+                    let ov = &self.ug_overlay_cache[ov_idx].1;
+                    extract_underground_patch_gray_and_alpha(
+                        ov.gray.view(),
+                        ov.alpha.view(),
+                        &ov.bounds,
+                        wx,
+                        wy,
+                        half_ext,
+                        ppu,
+                        None,
+                    )
+                    .0
+                };
+                let Some((fg, fa)) = warped else {
+                    continue;
+                };
+                if fg.dim() != (tpl_sz, tpl_sz) || fa.dim() != (tpl_sz, tpl_sz) {
+                    continue;
+                }
+
+                // Player center hit: floor must exist near the player arrow (<= ~28w).
+                let mut center_hit = false;
+                'hit: for y in cy0..cy1 {
+                    for x in cx0..cx1 {
+                        if fa[[y, x]] >= 128 {
+                            center_hit = true;
+                            break 'hit;
+                        }
+                    }
+                }
+                if !center_hit {
+                    continue;
+                }
+
+                let mut base_in = vec![false; tpl_sz * tpl_sz];
+                let mut cone_in = vec![false; tpl_sz * tpl_sz];
+                let mut base_cnt = 0usize;
+                let mut cone_cnt = 0usize;
+                for (idx, &a_val) in fa.iter().enumerate() {
+                    if a_val >= 128 {
+                        if base_ann[idx] {
+                            base_in[idx] = true;
+                            base_cnt += 1;
+                        }
+                        if cone_ann[idx] {
+                            cone_in[idx] = true;
+                            cone_cnt += 1;
+                        }
+                    }
+                }
+                if base_cnt < 40 {
+                    continue;
+                }
+                let use_cone_for_in = cone_cnt >= 40 && cone_cnt * 2 >= base_cnt;
+                let mask_in = if use_cone_for_in { &cone_in } else { &base_in };
+                let mask_full = if use_cone_for_in { &cone_ann } else { &base_ann };
+
+                let (Some(comp_f), _, _) =
+                    self.extract_ug_composite_patch(map_id, rec.floor_id, wx, wy, half_ext, ppu)
+                else {
+                    continue;
+                };
+                if comp_f.dim() != (tpl_sz, tpl_sz) {
+                    continue;
+                }
+
+                let Some((full_zncc, full_l1, _)) =
+                    Self::masked_zncc_and_l1_u8(mm_t.view(), comp_f.view(), mask_full)
+                else {
+                    continue;
+                };
+                let Some((in_zncc, _, _)) =
+                    Self::masked_zncc_and_l1_u8(mm_t.view(), fg.view(), mask_in)
+                else {
+                    continue;
+                };
+                let surf_in_zncc =
+                    Self::masked_zncc_and_l1_u8(mm_t.view(), surf.view(), mask_in)
+                        .map_or(0.0, |(z, _, _)| z);
+
+                let eligible_from_surface = full_zncc >= 0.35
+                    && (in_zncc >= 0.25 || full_zncc >= 0.55)
+                    && (in_zncc - surf_in_zncc) >= 0.15;
+                let score_f = 0.60 * full_zncc + 0.40 * in_zncc - 0.15 * (full_l1 / 100.0);
+                span_peak_zncc = span_peak_zncc.max(full_zncc);
+
+                let fname = if rec.floor_short.is_empty() {
+                    rec.floor_name.clone()
+                } else {
+                    rec.floor_short.clone()
+                };
+                evals.push(FloorEval {
+                    is_ug: true,
+                    floor_id: Some(rec.floor_id),
+                    floor_name: fname,
+                    score: score_f,
+                    full_zncc,
+                    in_zncc,
+                    surf_in_zncc,
+                    eligible_from_surface,
+                });
+            }
+
+            if span_peak_zncc > best_span_quality {
+                best_span_quality = span_peak_zncc;
+                best_span_evals = evals;
+                best_span_surf_zncc = surf_full_zncc;
+            }
+        }
+
+        if best_span_evals.is_empty() {
+            return false;
+        }
+
+        let cur_eval = best_span_evals.iter().find(|e| {
+            e.is_ug == self.fsm.is_underground && (!e.is_ug || e.floor_id == self.fsm.floor_id)
+        });
+        let cur_score = cur_eval.map_or(-1.0, |e| e.score);
+        let cur_missing_center = self.fsm.is_underground && cur_eval.is_none();
+
+        let mut best_hyp: Option<&FloorEval> = None;
+        for ev in &best_span_evals {
+            if !self.fsm.is_underground && ev.is_ug && !ev.eligible_from_surface {
+                continue;
+            }
+            if best_hyp.is_none_or(|b| ev.score > b.score) {
+                best_hyp = Some(ev);
+            }
+        }
+        let Some(winner) = best_hyp else {
+            self.direct_floor_cand = None;
+            self.direct_floor_streak = 0;
+            return false;
+        };
+
+        let same_as_cur = winner.is_ug == self.fsm.is_underground
+            && (!winner.is_ug || winner.floor_id == self.fsm.floor_id);
+        if same_as_cur {
+            self.direct_floor_cand = None;
+            self.direct_floor_streak = 0;
+            return false;
+        }
+
+        if !winner.is_ug && !(best_span_surf_zncc >= 0.35 || cur_missing_center) {
+            self.direct_floor_cand = None;
+            self.direct_floor_streak = 0;
+            return false;
+        }
+        if winner.is_ug && self.fsm.is_underground {
+            // Switching between two underground floors must show real improvement over current.
+            let _ = (winner.surf_in_zncc, winner.in_zncc);
+            if winner.full_zncc < 0.30 && !cur_missing_center {
+                self.direct_floor_cand = None;
+                self.direct_floor_streak = 0;
+                return false;
+            }
+        }
+
+        let in_grace = self.is_within_map_m_grace(wx, wy, ts);
+        let req_margin = if in_grace { 0.35 } else { 0.14 };
+        let req_wins = if immediate_relocate && !in_grace {
+            1
+        } else if in_grace {
+            3
+        } else {
+            2
+        };
+        if !cur_missing_center && (winner.score - cur_score) < req_margin {
+            self.direct_floor_cand = None;
+            self.direct_floor_streak = 0;
+            return false;
+        }
+        if immediate_relocate
+            && !in_grace
+            && ((winner.score - cur_score) < 0.28 || winner.full_zncc < 0.55)
+        {
+            return false;
+        }
+
+        let wkey = (winner.is_ug, winner.floor_id, winner.floor_name.clone());
+        if self.direct_floor_cand.as_ref() == Some(&wkey) {
+            self.direct_floor_streak += 1;
+        } else {
+            self.direct_floor_cand = Some(wkey);
+            self.direct_floor_streak = 1;
+        }
+
+        if self.direct_floor_streak < req_wins {
+            return false;
+        }
+
+        self.fsm
+            .set_floor(winner.is_ug, winner.floor_id, &winner.floor_name);
+        self.direct_floor_cand = None;
+        self.direct_floor_streak = 0;
+        self.pending_layer_key = None;
+        self.pending_layer_score = 0;
+        self.sift_interframe_budget = 0;
+        self.stationary_settled = false;
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn probe_candidate_layers(
         &mut self,
@@ -4306,6 +5124,13 @@ impl HybridMinimapTracker {
         ts: f64,
         p_score: f64,
     ) -> Option<MinimapPose> {
+        if self.maybe_auto_unlock_manual_floor(map_id, anchor_x, anchor_y)
+            || self.last_ug_cell_pending
+        {
+            self.pending_layer_key = None;
+            self.pending_layer_score = 0;
+            return None;
+        }
         let (Some(db), Some(_)) = (self.multimap_db.as_ref(), self.ug_provider.as_ref()) else {
             return None;
         };
@@ -4316,24 +5141,31 @@ impl HybridMinimapTracker {
             return None;
         }
 
-        let sort_key = |rec: &FloorOverlayRecord| -> (i32, f64) {
+        let sort_key = |rec: &FloorOverlayRecord, cur_gid: Option<i32>| -> (i32, i32, f64) {
+            let same_group = if cur_gid.is_some_and(|gid| rec.group_id == gid) {
+                0
+            } else {
+                1
+            };
             let inside = rec.lx <= anchor_x
                 && anchor_x <= rec.rx
                 && rec.ly <= anchor_y
                 && anchor_y <= rec.ry;
             let area = (rec.rx - rec.lx) * (rec.ry - rec.ly);
-            (if inside { 0 } else { 1 }, area)
+            (same_group, if inside { 0 } else { 1 }, area)
         };
 
         let mut candidates: Vec<(bool, Option<i32>, String)> = Vec::new();
         if !cur_is_ug {
             let mut sorted = overlapping;
             sorted.sort_by(|a, b| {
-                let ka = sort_key(a);
-                let kb = sort_key(b);
-                ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1))
+                let ka = sort_key(a, None);
+                let kb = sort_key(b, None);
+                ka.0.cmp(&kb.0)
+                    .then_with(|| ka.1.cmp(&kb.1))
+                    .then_with(|| ka.2.total_cmp(&kb.2))
             });
-            for rec in sorted.into_iter().take(3) {
+            for rec in sorted.into_iter().take(6) {
                 let fname = if rec.floor_short.is_empty() {
                     rec.floor_name.clone()
                 } else {
@@ -4349,17 +5181,16 @@ impl HybridMinimapTracker {
                 .map(|r| r.group_id);
             let mut siblings: Vec<FloorOverlayRecord> = overlapping
                 .into_iter()
-                .filter(|r| {
-                    Some(r.floor_id) != cur_floor_id
-                        && cur_gid.is_none_or(|gid| r.group_id == gid)
-                })
+                .filter(|r| Some(r.floor_id) != cur_floor_id)
                 .collect();
             siblings.sort_by(|a, b| {
-                let ka = sort_key(a);
-                let kb = sort_key(b);
-                ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1))
+                let ka = sort_key(a, cur_gid);
+                let kb = sort_key(b, cur_gid);
+                ka.0.cmp(&kb.0)
+                    .then_with(|| ka.1.cmp(&kb.1))
+                    .then_with(|| ka.2.total_cmp(&kb.2))
             });
-            for rec in siblings.into_iter().take(2) {
+            for rec in siblings.into_iter().take(5) {
                 let fname = if rec.floor_short.is_empty() {
                     rec.floor_name.clone()
                 } else {
@@ -4437,6 +5268,55 @@ impl HybridMinimapTracker {
             return None;
         };
 
+        // Photometric veto: if both current & candidate overlays are available and current floor
+        // clearly beats the SIFT candidate on composite ZNCC (e.g. dimmed lower floor bleeding through),
+        // reject the SIFT switch.
+        if cur_is_ug && c_ug && let Some(cur_fid) = cur_floor_id && let Some(cand_fid) = c_fid {
+            let tpl_sz = round_usize_even(span_w * 0.5).clamp(48, 220);
+            let half_ext = 0.5 * span_w;
+            let mm_rot_owned;
+            let mm_veto_view = if theta_map.abs() > 0.5 {
+                let (mh, mw) = mm_gray.dim();
+                let m_rot = get_rotation_matrix_2d(
+                    ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
+                    -theta_map,
+                    1.0,
+                );
+                mm_rot_owned = warp_affine_u8(
+                    mm_gray,
+                    &m_rot,
+                    mw,
+                    mh,
+                    Interpolation::Linear,
+                    false,
+                    BorderMode::Replicate,
+                )
+                .unwrap_or_else(|_| mm_gray.to_owned());
+                mm_rot_owned.view()
+            } else {
+                mm_gray
+            };
+            if let Ok(mm_t) = resize_u8(mm_veto_view, tpl_sz, tpl_sz, Interpolation::Area)
+                && let (Some(cur_comp), _, false) =
+                    self.extract_ug_composite_patch(map_id, cur_fid, wx, wy, half_ext, 0.5)
+                && let (Some(cand_comp), _, false) =
+                    self.extract_ug_composite_patch(map_id, cand_fid, wx, wy, half_ext, 0.5)
+                && cur_comp.dim() == (tpl_sz, tpl_sz)
+                && cand_comp.dim() == (tpl_sz, tpl_sz)
+            {
+                let mask_full = vec![true; tpl_sz * tpl_sz];
+                if let (Some((cur_z, _, _)), Some((cand_z, _, _))) = (
+                    Self::masked_zncc_and_l1_u8(mm_t.view(), cur_comp.view(), &mask_full),
+                    Self::masked_zncc_and_l1_u8(mm_t.view(), cand_comp.view(), &mask_full),
+                ) && cur_z >= cand_z + 0.15
+                {
+                    self.pending_layer_key = None;
+                    self.pending_layer_score = 0;
+                    return None;
+                }
+            }
+        }
+
         let lkey = (c_ug, c_fid, c_fname.clone());
         if self.pending_layer_key.as_ref() == Some(&lkey) {
             self.pending_layer_score += 2;
@@ -4445,13 +5325,16 @@ impl HybridMinimapTracker {
             self.pending_layer_score = 2;
         }
 
-        let immediate_resume_switch = was_resumed && cur_ninl == 0 && ninl >= 13;
+        let in_grace = self.is_within_map_m_grace(anchor_x, anchor_y, ts);
+        let immediate_resume_switch = !(cur_is_ug && in_grace) && was_resumed && cur_ninl == 0 && ninl >= 13;
         if !(self.pending_layer_score >= 3 || immediate_resume_switch) {
             return None;
         }
 
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
+        self.direct_floor_cand = None;
+        self.direct_floor_streak = 0;
         self.motion_fallback_frames = 0;
         self.consecutive_sift_misses = 0;
         self.sift_interframe_budget = 0;
@@ -4774,7 +5657,15 @@ impl HybridMinimapTracker {
         self.stationary_settled = true;
         self.update_zoom_from_span(gspan);
         self.apply_rotation_mode(g_theta_map, gninl);
+        if self
+            .manual_floor_lock
+            .as_ref()
+            .is_some_and(|lk| (lk.anchor_xy.0 - gwx).hypot(lk.anchor_xy.1 - gwy) > 250.0)
+        {
+            self.manual_floor_lock = None;
+        }
         let _ = self.fsm.set_anchor(2, gwx, gwy, ts, false, None, "G");
+        self.verify_active_floor_composite(mm_gray, 2, gwx, gwy, Some(cone_excl), ts, true);
         self.seed_phase_keyframe_lazy(mm_gray, cone_excl, Some((gwx, gwy)));
         self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
         Some(self.build_pose(
@@ -5172,6 +6063,7 @@ impl HybridMinimapTracker {
         underground_overlay: Option<UndergroundOverlayInput<'_>>,
     ) -> CvResult<MinimapPose> {
         self.last_match_ms = 0.0;
+        self.anchored_while_map_m_open = false;
         if let Some(ps) = self.pause_start_ts {
             if (ts - ps) >= 1.2 {
                 self.long_pause_pending = true;
@@ -5243,6 +6135,7 @@ impl HybridMinimapTracker {
         }
 
         let mm_gray = mm_gray_opt.expect("valid gate implies non-empty minimap");
+        self.anchored_while_map_m_open = false;
 
         // 2. Extract 360 headings
         self.update_headings_from_color(
@@ -5272,6 +6165,7 @@ impl HybridMinimapTracker {
             && self.fsm.state == TrackerState::Tracking
             && self.fsm.x.is_some()
         {
+            let just_settled = !self.stationary_settled;
             // One-shot settle on moving -> stationary transition: runs a single coarse-to-fine
             // Sobel match on the crisp static frame so residual moving lag is never frozen.
             if self.config.enable_stationary_settle
@@ -5332,13 +6226,43 @@ impl HybridMinimapTracker {
                 }
             }
             self.stationary_skips += 1;
+            let mut floor_switched = false;
+            if (just_settled
+                || self.direct_floor_streak > 0
+                || self.stationary_skips.is_multiple_of(15))
+                && let (Some(map_id), Some(cur_x), Some(cur_y)) =
+                    (self.fsm.map_id, self.fsm.x, self.fsm.y)
+            {
+                let cone_opt = if self.minimap_mode == MinimapMode::LockDirection {
+                    self.cone_mask_heading()
+                } else {
+                    None
+                };
+                floor_switched = self.verify_active_floor_composite(
+                    mm_gray,
+                    map_id,
+                    cur_x,
+                    cur_y,
+                    cone_opt,
+                    ts,
+                    false,
+                );
+            }
             self.fsm.touch_stationary(ts)?;
             return Ok(self.build_pose(
                 ts,
-                true,
-                "stationary_skip",
-                None,
-                false,
+                !floor_switched,
+                if floor_switched {
+                    "layer_switch_composite"
+                } else {
+                    "stationary_skip"
+                },
+                if floor_switched {
+                    Some(format!("layer_switch_{}", self.fsm.floor_name))
+                } else {
+                    None
+                },
+                floor_switched,
                 p_score,
                 0,
             ));
@@ -5537,12 +6461,29 @@ impl HybridMinimapTracker {
                         match_method: "hd_sobel_fast".to_owned(),
                         reason: None,
                     };
-                    let (acc, _, reason) = self.fsm.update(&meas, ts)?;
+                    let (mut acc, _, reason) = self.fsm.update(&meas, ts)?;
                     if acc {
                         self.stationary_settled = false;
                         self.seed_phase_keyframe_lazy(mm_gray, cone_excl, Some((wx, wy)));
                     } else {
                         self.clear_phase_keyframe();
+                    }
+                    let probe_due = self.direct_floor_probe_tick.is_multiple_of(6);
+                    self.direct_floor_probe_tick += 1;
+                    if (probe_due
+                        || self.direct_floor_streak > 0
+                        || self.just_resumed_from_pause)
+                        && self.verify_active_floor_composite(
+                            mm_gray,
+                            map_id,
+                            wx,
+                            wy,
+                            Some(cone_excl),
+                            ts,
+                            false,
+                        )
+                    {
+                        acc = true;
                     }
                     self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
                     return Ok(self.build_pose(
@@ -5584,7 +6525,36 @@ impl HybridMinimapTracker {
         {
             let c_dist = (cand.0 - anchor_x).hypot(cand.1 - anchor_y);
             if c_dist <= 85.0 || (self.just_resumed_from_pause && cand.2 >= 7) || cand.2 >= 9 {
-                sift_res = Some(cand);
+                let mut vetoed = false;
+                if is_ug
+                    && !self.just_resumed_from_pause
+                    && c_dist > 20.0
+                    && let Some(fid) = floor_id
+                {
+                    let cur_span = if self.span_confirmed {
+                        self.confirmed_span_world
+                    } else {
+                        cand.3
+                    };
+                    let cur_rot = if self.minimap_mode == MinimapMode::FollowView {
+                        self.map_rotation_deg
+                    } else {
+                        0.0
+                    };
+                    if let Some(cur_z) = self.eval_ug_composite_zncc(
+                        mm_gray, map_id, fid, anchor_x, anchor_y, cur_span, cur_rot,
+                    ) {
+                        let cand_z = self.eval_ug_composite_zncc(
+                            mm_gray, map_id, fid, cand.0, cand.1, cand.3, cand.4,
+                        );
+                        if cand_z.map_or(cur_z >= 0.30, |nz| cur_z >= nz + 0.10) {
+                            vetoed = true;
+                        }
+                    }
+                }
+                if !vetoed {
+                    sift_res = Some(cand);
+                }
             }
         }
 
@@ -5608,6 +6578,7 @@ impl HybridMinimapTracker {
         self.last_zoom_tier = z_tier;
 
         // 5B. Automatic Surface <-> Underground floor switch probe
+        let mut cell_cache_dirty = false;
         let cur_ninl = sift_res.map_or(0, |r| r.2);
         self.last_sift_inliers = cur_ninl;
         if sift_res.is_some() && cur_ninl >= 10 {
@@ -5620,7 +6591,9 @@ impl HybridMinimapTracker {
                     || self.consecutive_sift_misses >= 1
                     || self.pending_layer_score > 0))
                 || (self.layer_probe_tick.is_multiple_of(12) && cur_ninl < 10))
-            && let Some(layer_pose) = self.probe_candidate_layers(
+        {
+            cell_cache_dirty = true;
+            if let Some(layer_pose) = self.probe_candidate_layers(
                 &kp_m,
                 &des_m,
                 mm_sz,
@@ -5636,16 +6609,17 @@ impl HybridMinimapTracker {
                 self.just_resumed_from_pause,
                 ts,
                 p_score,
-            )
-        {
-            self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
-            return Ok(layer_pose);
+            ) {
+                self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(layer_pose);
+            }
         }
 
         // 5C. Tier-2 Post-Loading Neighbor Probing (+-380w)
         let mut tier2_reacquire = false;
         if sift_res.is_none() && self.long_pause_pending && self.relocate_tier2_left > 0 {
             self.relocate_tier2_left -= 1;
+            cell_cache_dirty = true;
             if let Some(cand_t2) = self.probe_tier2_neighbors(
                 &kp_m, &des_m, mm_sz, map_id, anchor_x, anchor_y, is_ug, floor_id,
             ) {
@@ -5719,7 +6693,24 @@ impl HybridMinimapTracker {
             } else {
                 self.clear_phase_keyframe();
             }
-            let should_bc = acc && ninl >= self.config.broadcast_min_sift_inliers;
+            let mut should_bc = acc && ninl >= self.config.broadcast_min_sift_inliers;
+            let probe_due = self.direct_floor_probe_tick.is_multiple_of(6);
+            self.direct_floor_probe_tick += 1;
+            if (probe_due
+                || self.direct_floor_streak > 0
+                || was_resumed)
+                && self.verify_active_floor_composite(
+                    mm_gray,
+                    map_id,
+                    wx,
+                    wy,
+                    Some(cone_excl),
+                    ts,
+                    false,
+                )
+            {
+                should_bc = true;
+            }
             if acc
                 && ninl >= 10
                 && self.minimap_mode == MinimapMode::LockDirection
@@ -5749,6 +6740,14 @@ impl HybridMinimapTracker {
             if self.resume_frames_left == 0 {
                 self.just_resumed_from_pause = false;
             }
+        }
+
+        // Re-resolve active cell index after 5B/5C: probe_candidate_layers and
+        // probe_tier2_neighbors mutate self.cell_cache (LRU reorder/eviction),
+        // leaving any earlier VecDeque index pointing at a probed candidate floor.
+        if cell_cache_dirty && cell_opt.is_some() {
+            cell_opt =
+                self.get_or_build_ref_cell(map_id, anchor_x, anchor_y, is_ug, floor_id, z_tier);
         }
 
         // 5D. Safe Relocating Guard + Tier-3 Full-Teyvat Global Auto-Relocate
@@ -5838,6 +6837,16 @@ impl HybridMinimapTracker {
         }
 
         // 6. Secondary Fallback: Fast Zero-Mean Sobel
+        // Underground pure-overlay Sobel maps carry strong artificial alpha-boundary cliffs;
+        // after 2+ consecutive SIFT misses, only accept high-confidence local Sobel locks
+        // (matching 5D `strict_sobel` 0.58) so sparse caves don't walk off-target on weak edges.
+        let ug_strict_sobel = is_ug && self.consecutive_sift_misses >= 2;
+        let sobel_search_rad = if ug_strict_sobel { 18.0 } else { 42.0 };
+        let sobel_min_req = if ug_strict_sobel {
+            self.config.sobel_min_corr.max(0.58)
+        } else {
+            self.config.sobel_min_corr
+        };
         let mut sobel_res: Option<(f64, f64, f64)> = None;
         if let Some(c_idx) = cell_opt {
             let probe_spans: &[f64] = if self.span_confirmed {
@@ -5854,18 +6863,25 @@ impl HybridMinimapTracker {
             };
             for &p_span in probe_spans {
                 if let Some(cand_s) = self.match_sobel_fast(
-                    mm_gray, c_idx, anchor_x, anchor_y, p_span, 42.0, pre_rot, cone_h,
+                    mm_gray,
+                    c_idx,
+                    anchor_x,
+                    anchor_y,
+                    p_span,
+                    sobel_search_rad,
+                    pre_rot,
+                    cone_h,
                 ) && sobel_res.is_none_or(|b| cand_s.2 > b.2)
                 {
                     sobel_res = Some(cand_s);
-                    if !self.span_confirmed && cand_s.2 >= self.config.sobel_min_corr {
+                    if !self.span_confirmed && cand_s.2 >= sobel_min_req {
                         self.confirmed_span_world = p_span;
                     }
                 }
             }
         }
         if let Some((wx, wy, sc)) = sobel_res
-            && sc >= self.config.sobel_min_corr
+            && sc >= sobel_min_req
         {
             self.motion_fallback_frames = 0;
             self.view_heading = if self.minimap_mode == MinimapMode::FollowView {
@@ -5892,7 +6908,24 @@ impl HybridMinimapTracker {
             } else {
                 self.clear_phase_keyframe();
             }
-            let should_bc = acc && sc >= self.config.broadcast_min_sobel_corr;
+            let mut should_bc = acc && sc >= self.config.broadcast_min_sobel_corr;
+            let probe_due = self.direct_floor_probe_tick.is_multiple_of(6);
+            self.direct_floor_probe_tick += 1;
+            if (probe_due
+                || self.direct_floor_streak > 0
+                || self.just_resumed_from_pause)
+                && self.verify_active_floor_composite(
+                    mm_gray,
+                    map_id,
+                    wx,
+                    wy,
+                    Some(cone_excl),
+                    ts,
+                    false,
+                )
+            {
+                should_bc = true;
+            }
             self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
             return Ok(self.build_pose(
                 ts,
@@ -5999,6 +7032,7 @@ impl HybridMinimapTracker {
                     0,
                 ));
             }
+            self.manual_floor_lock = None;
             self.fsm.force_lost(ts)?;
             return Ok(self.build_pose(
                 ts,
@@ -8141,5 +9175,585 @@ mod tests {
                 .unwrap();
         }
         assert!(!tr_dt.active_gamepad_hud());
+    }
+
+    fn encode_rgba_png(img: &image::ImageBuffer<image::Rgba<u8>, Vec<u8>>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    struct MockUgFloorProvider {
+        overlays: HashMap<(i32, i32, i32), Vec<u8>>,
+    }
+
+    impl UndergroundOverlaySource for MockUgFloorProvider {
+        fn get_overlay_bytes(&self, map_id: i32, floor_spec: &str, _async_fetch: bool) -> Option<Vec<u8>> {
+            if let Some((g_s, f_s)) = floor_spec.split_once(':')
+                && let (Ok(gid), Ok(fid)) = (g_s.parse::<i32>(), f_s.parse::<i32>())
+                && let Some(bytes) = self.overlays.get(&(map_id, gid, fid))
+            {
+                return Some(bytes.clone());
+            }
+            if let Ok(fid) = floor_spec.parse::<i32>() {
+                for (&(m, _, f), bytes) in &self.overlays {
+                    if m == map_id && f == fid {
+                        return Some(bytes.clone());
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    fn build_textured_gray(h: usize, w: usize, freq_a: f64, freq_b: f64, phase: f64) -> Array2<u8> {
+        let mut arr = Array2::<u8>::zeros((h, w));
+        for y in 0..h {
+            let yf = y as f64;
+            for x in 0..w {
+                let xf = x as f64;
+                let v = 128.0
+                    + 55.0 * (xf * freq_a + phase).sin() * (yf * freq_b - phase).cos()
+                    + 35.0 * ((xf - yf) * (freq_a * 1.7)).cos();
+                arr[[y, x]] = v.clamp(25.0, 240.0) as u8;
+            }
+        }
+        arr
+    }
+
+    fn make_rgba_png_from_fn(
+        w: u32,
+        h: u32,
+        mut px_fn: impl FnMut(u32, u32) -> [u8; 4],
+    ) -> Vec<u8> {
+        let mut img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put_pixel(x, y, image::Rgba(px_fn(x, y)));
+            }
+        }
+        encode_rgba_png(&img)
+    }
+
+    #[test]
+    fn extract_ug_composite_patch_blends_active_lower_sibling_and_surface() {
+        let tmp = TempDirGuard::new("gh_mt_comp_blend");
+        let surface = Array2::<u8>::from_elem((1024, 1024), 100);
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: surface,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+
+        let mm_json = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 144,
+                        "map_id": 2,
+                        "name": "Natlan Cave",
+                        "floors": [
+                            {
+                                "id": 185,
+                                "floor_name": "B1",
+                                "floor_short": "B1",
+                                "index": 0,
+                                "overlay": {"url": "https://x/185.png", "l_x": 984.0, "l_y": 984.0, "r_x": 1064.0, "r_y": 1064.0}
+                            },
+                            {
+                                "id": 186,
+                                "floor_name": "B2",
+                                "floor_short": "B2",
+                                "index": 1,
+                                "overlay": {"url": "https://x/186.png", "l_x": 924.0, "l_y": 924.0, "r_x": 1124.0, "r_y": 1124.0}
+                            }
+                        ]
+                    }]
+                }
+            }
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(mm_json).unwrap());
+
+        let png_185 = make_rgba_png_from_fn(80, 80, |x, y| {
+            if (20..60).contains(&x) && (20..60).contains(&y) {
+                [220, 220, 220, 255]
+            } else {
+                [220, 220, 220, 0]
+            }
+        });
+        let png_186 = make_rgba_png_from_fn(200, 200, |_, _| [200, 200, 200, 255]);
+        let mut overlays = HashMap::new();
+        overlays.insert((2, 144, 185), png_185);
+        overlays.insert((2, 144, 186), png_186);
+
+        let mut tracker = HybridMinimapTracker::new(cache, MinimapTrackerConfig::production_defaults())
+            .unwrap()
+            .with_multimap_db(db)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays }));
+
+        let seq0 = tracker.ug_overlay_load_seq;
+        let (comp_opt, _, pending) = tracker.extract_ug_composite_patch(2, 185, 1024.0, 1024.0, 150.0, 1.0);
+        assert!(!pending);
+        assert!(tracker.ug_overlay_load_seq >= seq0 + 2);
+        let comp = comp_opt.expect("composite patch should build");
+        let (ch, cw) = comp.dim();
+        assert_eq!((ch, cw), (300, 300));
+        // Center (1024,1024) -> active floor 185 at 1.0x (~220)
+        assert!(comp[[150, 150]] >= 215, "active={}", comp[[150, 150]]);
+        // Exposed lower sibling 186 ring (~70 px from center, still inside [924..1124]) -> 0.65 * 200 = 130
+        assert!(
+            (comp[[150, 80]] as i32 - 130).abs() <= 4,
+            "sibling={}",
+            comp[[150, 80]]
+        );
+        // Outside 186 -> dimmed surface 0.38 * 100 = 38
+        assert!(
+            (comp[[10, 10]] as i32 - 38).abs() <= 4,
+            "surface={}",
+            comp[[10, 10]]
+        );
+    }
+
+    #[test]
+    fn verify_active_floor_composite_stacked_small_cave_and_surface_negative() {
+        let tmp = TempDirGuard::new("gh_mt_verify_floor");
+        let surf_raster = build_textured_gray(1024, 1024, 0.21, 0.17, 0.2);
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+
+        let mm_json = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 144,
+                        "map_id": 2,
+                        "name": "Stacked Cave",
+                        "floors": [
+                            {
+                                "id": 185,
+                                "floor_name": "B1",
+                                "floor_short": "B1",
+                                "index": 0,
+                                "overlay": {"url": "https://x/185.png", "l_x": 964.0, "l_y": 964.0, "r_x": 1084.0, "r_y": 1084.0}
+                            },
+                            {
+                                "id": 186,
+                                "floor_name": "B2",
+                                "floor_short": "B2",
+                                "index": 1,
+                                "overlay": {"url": "https://x/186.png", "l_x": 884.0, "l_y": 884.0, "r_x": 1164.0, "r_y": 1164.0}
+                            }
+                        ]
+                    }]
+                }
+            }
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(mm_json).unwrap());
+
+        let pat_185 = build_textured_gray(120, 120, 0.37, 0.29, 1.3);
+        let pat_186 = build_textured_gray(280, 280, 0.11, 0.43, 2.7);
+        // Upper small island (opaque on [25..95]x[25..95] => 70x70 = 15% of 180x180 City minimap).
+        let png_185 = make_rgba_png_from_fn(120, 120, |x, y| {
+            let v = pat_185[[y as usize, x as usize]];
+            let a = if (25..95).contains(&x) && (25..95).contains(&y) { 255 } else { 0 };
+            [v, v, v, a]
+        });
+        let png_186 = make_rgba_png_from_fn(280, 280, |x, y| {
+            let v = pat_186[[y as usize, x as usize]];
+            [v, v, v, 255]
+        });
+        let mut overlays = HashMap::new();
+        overlays.insert((2, 144, 185), png_185.clone());
+        overlays.insert((2, 144, 186), png_186);
+
+        let mut tracker = HybridMinimapTracker::new(cache.clone(), MinimapTrackerConfig::production_defaults())
+            .unwrap()
+            .with_multimap_db(db)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays }));
+        tracker.span_confirmed = true;
+        tracker.confirmed_span_world = 180.0;
+
+        // Case A: Small upper B1 (185) over B2 (186) -> must switch from wrong B2 to B1.
+        let (mm_185_opt, _, _) = tracker.extract_ug_composite_patch(2, 185, 1024.0, 1024.0, 90.0, 1.0);
+        let mm_185 = mm_185_opt.unwrap();
+        tracker.fsm.set_anchor(2, 1024.0, 1024.0, 1.0, true, Some(186), "B2").unwrap();
+        assert!(!tracker.verify_active_floor_composite(mm_185.view(), 2, 1024.0, 1024.0, None, 1.2, false));
+        assert!(tracker.verify_active_floor_composite(mm_185.view(), 2, 1024.0, 1024.0, None, 1.4, false));
+        assert_eq!(tracker.fsm.floor_id, Some(185));
+
+        // Case C (Negative): Surface above cave -> must stay on G, never false-trigger cave.
+        let (surf_mm_opt, _) = cache.extract_local_patch(2, 1024.0, 1024.0, 90.0, 1.0);
+        let surf_mm = surf_mm_opt.unwrap();
+        tracker.fsm.set_anchor(2, 1024.0, 1024.0, 2.0, false, None, "G").unwrap();
+        for k in 0..4 {
+            assert!(!tracker.verify_active_floor_composite(
+                surf_mm.view(),
+                2,
+                1024.0,
+                1024.0,
+                None,
+                2.2 + k as f64 * 0.2,
+                false
+            ));
+        }
+        assert!(!tracker.fsm.is_underground);
+
+        // Case B: Small floating cave (184 L1) surrounded by 0.38x surface -> switches G -> L1.
+        let mm_single = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 143,
+                        "map_id": 2,
+                        "name": "Floating",
+                        "floors": [{
+                            "id": 184,
+                            "floor_name": "L1",
+                            "floor_short": "L1",
+                            "index": 0,
+                            "overlay": {"url": "https://x/184.png", "l_x": 964.0, "l_y": 964.0, "r_x": 1084.0, "r_y": 1084.0}
+                        }]
+                    }]
+                }
+            }
+        }"#;
+        let db_single = Arc::new(MultimapDb::from_json_str(mm_single).unwrap());
+        let mut ov_single = HashMap::new();
+        ov_single.insert((2, 143, 184), png_185);
+        let mut tr_single = HybridMinimapTracker::new(cache, MinimapTrackerConfig::production_defaults())
+            .unwrap()
+            .with_multimap_db(db_single)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays: ov_single }));
+        tr_single.span_confirmed = true;
+        tr_single.confirmed_span_world = 180.0;
+        let (mm_184, _, _) = tr_single.extract_ug_composite_patch(2, 184, 1024.0, 1024.0, 90.0, 1.0);
+        let mm_184 = mm_184.unwrap();
+        tr_single.fsm.set_anchor(2, 1024.0, 1024.0, 1.0, false, None, "G").unwrap();
+        assert!(!tr_single.verify_active_floor_composite(mm_184.view(), 2, 1024.0, 1024.0, None, 1.2, false));
+        assert!(tr_single.verify_active_floor_composite(mm_184.view(), 2, 1024.0, 1024.0, None, 1.4, false));
+        assert!(tr_single.fsm.is_underground);
+        assert_eq!(tr_single.fsm.floor_id, Some(184));
+    }
+
+    #[test]
+    fn pause_map_m_open_preserves_anchor_and_grace_window() {
+        let tmp = TempDirGuard::new("gh_mt_map_m_grace");
+        let mut tracker = HybridMinimapTracker::new(
+            make_empty_cache(&tmp.0),
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap();
+
+        tracker
+            .set_map_m_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", Some(10.0))
+            .unwrap();
+        assert!(tracker.anchored_while_map_m_open);
+        assert!(tracker.is_within_map_m_grace(1024.0, 1024.0, 11.5));
+        assert!(tracker.is_within_map_m_grace(1040.0, 1024.0, 12.0));
+        assert!(!tracker.is_within_map_m_grace(1024.0, 1024.0, 13.0));
+        assert!(!tracker.is_within_map_m_grace(1060.0, 1024.0, 11.5));
+
+        // pause("map_m_open") preserves teleport/fade recovery arming AND refreshes the floor grace
+        // window to 2.5s past M-Map close.
+        let p_m1 = tracker.pause(Some(11.0), "map_m_open", 0.0).unwrap();
+        assert!(tracker.pause_start_ts.is_some());
+        assert!(tracker.just_resumed_from_pause);
+        assert_eq!(p_m1.floor_id, Some(185));
+
+        let _ = tracker.pause(Some(12.5), "map_m_open", 0.0).unwrap();
+        assert!(tracker.long_pause_pending);
+        assert!(tracker.is_within_map_m_grace(1024.0, 1024.0, 14.5));
+        assert!(!tracker.is_within_map_m_grace(1024.0, 1024.0, 15.5));
+    }
+
+    #[test]
+    fn manual_anchor_and_floor_lock_lifecycle() {
+        let tmp = TempDirGuard::new("gh_mt_manual_lock");
+        let surf_raster = build_textured_gray(1024, 1024, 0.21, 0.17, 0.2);
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let mm_json = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 144,
+                        "map_id": 2,
+                        "name": "Lock Cave",
+                        "floors": [{
+                            "id": 185,
+                            "floor_name": "B1",
+                            "floor_short": "B1",
+                            "index": 0,
+                            "overlay": {"url": "https://x/185.png", "l_x": 980.0, "l_y": 980.0, "r_x": 1060.0, "r_y": 1060.0}
+                        }]
+                    }]
+                }
+            }
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(mm_json).unwrap());
+        let png_185 = make_rgba_png_from_fn(80, 80, |x, y| {
+            let v = (((x * 13 + y * 29) % 180) + 40) as u8;
+            [v, v, v, 255]
+        });
+        let mut overlays = HashMap::new();
+        overlays.insert((2, 144, 185), png_185);
+
+        let mut tracker = HybridMinimapTracker::new(cache.clone(), MinimapTrackerConfig::production_defaults())
+            .unwrap()
+            .with_multimap_db(db)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays }));
+        tracker.span_confirmed = true;
+        tracker.confirmed_span_world = 180.0;
+
+        // 1. Set manual anchor with floor lock -> stays locked even on pure surface minimap nearby.
+        tracker
+            .set_manual_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", true, Some(20.0))
+            .unwrap();
+        assert!(tracker.manual_floor_locked());
+        assert_eq!(tracker.fsm.floor_id, Some(185));
+
+        let surf_mm = cache.extract_local_patch(2, 1024.0, 1024.0, 90.0, 1.0).0.unwrap();
+        for k in 0..4 {
+            assert!(!tracker.verify_active_floor_composite(
+                surf_mm.view(),
+                2,
+                1024.0,
+                1024.0,
+                None,
+                20.2 + k as f64 * 0.2,
+                false
+            ));
+        }
+        assert!(tracker.manual_floor_locked());
+        assert_eq!(tracker.fsm.floor_id, Some(185));
+
+        // 2. Moving >200w outside the locked floor's bounds auto-unlocks.
+        assert!(!tracker.verify_active_floor_composite(
+            surf_mm.view(),
+            2,
+            1350.0,
+            1024.0,
+            None,
+            21.2,
+            false
+        ));
+        assert!(!tracker.manual_floor_locked());
+
+        // 3. Explicit clear_manual_floor_lock & set_map_m_anchor both clear the lock.
+        tracker
+            .set_manual_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", true, Some(22.0))
+            .unwrap();
+        assert!(tracker.clear_manual_floor_lock());
+        assert!(!tracker.manual_floor_locked());
+
+        tracker
+            .set_manual_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", true, Some(23.0))
+            .unwrap();
+        assert!(tracker.manual_floor_locked());
+        tracker
+            .set_map_m_anchor(2, 1024.0, 1024.0, false, None, "G", Some(24.0))
+            .unwrap();
+        assert!(!tracker.manual_floor_locked());
+    }
+
+    #[test]
+    fn step_core_sobel_fallback_uses_active_floor_after_layer_probe() {
+        let tmp = TempDirGuard::new("gh_mt_stale_cell_sobel");
+        let surf_raster = build_textured_gray(1024, 1024, 0.05, 0.05, 0.0);
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+
+        let mm_json = r#"{
+            "version": "4.0.0",
+            "maps": {
+                "2": {
+                    "id": 2,
+                    "name": "Teyvat",
+                    "point_groups": [{
+                        "id": 144,
+                        "map_id": 2,
+                        "name": "Stacked Bureau",
+                        "floors": [
+                            {
+                                "id": 185,
+                                "floor_name": "B1",
+                                "floor_short": "B1",
+                                "index": 0,
+                                "overlay": {"url": "https://x/185.png", "l_x": 800.0, "l_y": 800.0, "r_x": 1248.0, "r_y": 1248.0}
+                            },
+                            {
+                                "id": 186,
+                                "floor_name": "B2",
+                                "floor_short": "B2",
+                                "index": 1,
+                                "overlay": {"url": "https://x/186.png", "l_x": 800.0, "l_y": 800.0, "r_x": 1248.0, "r_y": 1248.0}
+                            }
+                        ]
+                    }]
+                }
+            }
+        }"#;
+        let db = Arc::new(MultimapDb::from_json_str(mm_json).unwrap());
+
+        let mut base = Array2::<u8>::from_elem((448, 448), 55);
+        for y in 0..448usize {
+            for x in 0..448usize {
+                let dx = x as f64 - 224.0;
+                let dy = y as f64 - 224.0;
+                let ring = ((dx * 0.14).sin() + (dy * 0.11).cos()) * 20.0;
+                base[[y, x]] = (65.0 + ring).clamp(25.0, 230.0) as u8;
+            }
+        }
+        // Distinct non-periodic tunnel features around center (224, 224) so Sobel has a unique peak.
+        for y in 185..245usize {
+            for x in 190..260usize {
+                if ((200..=214).contains(&x) && (195..=238).contains(&y))
+                    || ((214..=250).contains(&x) && (212..=226).contains(&y))
+                {
+                    base[[y, x]] = 225;
+                }
+            }
+        }
+        draw_filled_circle_u8(&mut base, 206, 202, 9, 235);
+        draw_filled_circle_u8(&mut base, 246, 234, 7, 195);
+
+        let png_185 = make_rgba_png_from_fn(448, 448, |x, y| {
+            let v = base[[y as usize, x as usize]];
+            [v, v, v, 255]
+        });
+        let png_186 = make_rgba_png_from_fn(448, 448, |x, y| {
+            let sx = (x as usize + 14).min(447);
+            let v = base[[y as usize, sx]];
+            [v, v, v, 255]
+        });
+        let mut overlays = HashMap::new();
+        overlays.insert((2, 144, 185), png_185);
+        overlays.insert((2, 144, 186), png_186);
+
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.sift_min_inliers = 999; // Force SIFT miss on both 185 & 186 so 5B runs and falls back to 6 (hd_sobel).
+        cfg.enable_interframe_sobel = false;
+
+        let mut tracker = HybridMinimapTracker::new(cache, cfg)
+            .unwrap()
+            .with_multimap_db(db)
+            .with_ug_provider(Arc::new(MockUgFloorProvider { overlays }));
+        tracker
+            .set_map_m_anchor(2, 1024.0, 1024.0, true, Some(185), "B1", Some(10.0))
+            .unwrap();
+        tracker.span_confirmed = true;
+        tracker.confirmed_span_world = 180.0;
+        tracker.consecutive_sift_misses = 1;
+
+        let (patch_185, _, _) = tracker.extract_ug_pure_patch(2, 185, 1024.0, 1024.0, 90.0, 1.0);
+        let mm_sq = resize_u8(patch_185.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+        let mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+
+        let pose = tracker
+            .step_array3(Some(mm_bgr.view()), Some(10.1), None)
+            .unwrap();
+        assert_eq!(pose.state, TrackerState::Tracking);
+        assert_eq!(pose.match_method, "hd_sobel");
+        assert_eq!(pose.floor_id, Some(185));
+        let err = (pose.world_x.unwrap() - 1024.0).hypot(pose.world_y.unwrap() - 1024.0);
+        assert!(err < 3.0, "expected active floor 185 near (1024, 1024), got ({:?}, {:?}), err={err:.2}w", pose.world_x, pose.world_y);
+
+        // Photometric veto helper must score the true anchor far above a 40w-shifted false jump.
+        let cur_z = tracker
+            .eval_ug_composite_zncc(mm_sq.view(), 2, 185, 1024.0, 1024.0, 180.0, 0.0)
+            .unwrap();
+        let jump_z = tracker
+            .eval_ug_composite_zncc(mm_sq.view(), 2, 185, 1024.0, 1064.0, 180.0, 0.0)
+            .unwrap();
+        assert!(
+            cur_z >= jump_z + 0.20,
+            "expected true anchor ZNCC ({cur_z:.3}) >= 40w jump ZNCC ({jump_z:.3}) + 0.20"
+        );
     }
 }

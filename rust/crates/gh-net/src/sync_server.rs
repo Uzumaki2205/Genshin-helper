@@ -3513,8 +3513,12 @@ async fn handle_nav_command(
         action_str.as_str(),
         "lock_target" | "lock_target_pin" | "unlock_target" | "clear_target_lock"
     );
+    let is_manual_loc_action = matches!(
+        action_str.as_str(),
+        "set_manual_location" | "unlock_manual_floor"
+    );
     let parsed_action = NavAction::parse_server_action(&action_str);
-    if !is_lock_action && parsed_action.is_none() {
+    if !is_lock_action && !is_manual_loc_action && parsed_action.is_none() {
         return json_response(
             StatusCode::BAD_REQUEST,
             &json!({
@@ -3598,6 +3602,25 @@ async fn handle_nav_command(
             push_standalone_lan_snapshot(&inner, true);
         }
         payload
+    } else if is_manual_loc_action {
+        if action_str == "set_manual_location" {
+            let lat_ok = req.get("lat").and_then(Value::as_f64).is_some_and(f64::is_finite);
+            let lng_ok = req.get("lng").and_then(Value::as_f64).is_some_and(f64::is_finite);
+            if !lat_ok || !lng_ok {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({
+                        "ok": false,
+                        "action": action_str,
+                        "error": "set_manual_location requires finite lat and lng",
+                    }),
+                );
+            }
+        }
+        json!({
+            "ok": true,
+            "action": action_str,
+        })
     } else {
         let action = parsed_action.expect("validated above");
         let pin_id = req

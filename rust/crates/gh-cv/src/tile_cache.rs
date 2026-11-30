@@ -336,10 +336,61 @@ pub fn frame_view_to_gray_alpha_zeroed(view: FrameView<'_>) -> CvResult<Array2<u
     Ok(out)
 }
 
+/// Decodes a `DecodedImage` into `(gray, alpha)` where `Gray`/`Bgr` yield `alpha = 255`
+/// and `Bgra` zeroes `gray` wherever `alpha < ALPHA_TRANSPARENT_CUTOFF`.
+pub fn decoded_image_to_gray_and_alpha(img: &DecodedImage) -> CvResult<(Array2<u8>, Array2<u8>)> {
+    match img {
+        DecodedImage::Gray(arr) => {
+            if arr.is_empty() {
+                return Err(CvError::EmptyInput("empty gray image".into()));
+            }
+            let gray = if arr.is_standard_layout() {
+                arr.clone()
+            } else {
+                arr.as_standard_layout().into_owned()
+            };
+            let alpha = Array2::<u8>::from_elem(gray.dim(), 255);
+            Ok((gray, alpha))
+        }
+        DecodedImage::Bgr(arr) => {
+            if arr.is_empty() {
+                return Err(CvError::EmptyInput("empty bgr image".into()));
+            }
+            let gray = bgr_to_gray(arr.view())?;
+            let alpha = Array2::<u8>::from_elem(gray.dim(), 255);
+            Ok((gray, alpha))
+        }
+        DecodedImage::Bgra(arr) => {
+            let (h, w, c) = arr.dim();
+            if h == 0 || w == 0 || c < 4 {
+                return Err(CvError::EmptyInput("invalid bgra image".into()));
+            }
+            let mut gray = Array2::<u8>::zeros((h, w));
+            let mut alpha = Array2::<u8>::zeros((h, w));
+            for y in 0..h {
+                for x in 0..w {
+                    let a = arr[[y, x, 3]];
+                    alpha[[y, x]] = a;
+                    if a >= ALPHA_TRANSPARENT_CUTOFF {
+                        gray[[y, x]] = bgr_px_to_gray(arr[[y, x, 0]], arr[[y, x, 1]], arr[[y, x, 2]]);
+                    }
+                }
+            }
+            Ok((gray, alpha))
+        }
+    }
+}
+
 /// Decodes encoded overlay PNG/WebP bytes preserving alpha so transparent `< 16` pixels are zeroed.
 pub fn overlay_bytes_to_gray(bytes: &[u8]) -> CvResult<Array2<u8>> {
     let decoded = decode_image_bytes(bytes, ImageReadMode::Unchanged)?;
     decoded_image_to_gray_alpha_zeroed(&decoded)
+}
+
+/// Decodes encoded overlay PNG/WebP bytes into `(gray, alpha)`.
+pub fn overlay_bytes_to_gray_and_alpha(bytes: &[u8]) -> CvResult<(Array2<u8>, Array2<u8>)> {
+    let decoded = decode_image_bytes(bytes, ImageReadMode::Unchanged)?;
+    decoded_image_to_gray_and_alpha(&decoded)
 }
 
 #[inline]
@@ -413,15 +464,25 @@ pub fn compose_underground_local_to_surface(
     Ok((local_to_surface, applied_reflect))
 }
 
-pub fn extract_underground_patch_gray(
-    floor_overlay_gray: ArrayView2<'_, u8>,
+struct UndergroundWarpParams {
+    m: [f64; 6],
+    out_size: usize,
+    interp: Interpolation,
+    meta_out: PatchMeta,
+}
+
+pub type GrayAlphaPatch = (Array2<u8>, Array2<u8>);
+
+fn compute_underground_warp_params(
+    img_dim: (usize, usize),
     bounds: &OverlayBounds,
     world_x: f64,
     world_y: f64,
     half_extent_world: f64,
     target_px_per_unit: f64,
     reflect_y: Option<bool>,
-) -> (Option<Array2<u8>>, PatchMeta) {
+) -> Result<UndergroundWarpParams, PatchMeta> {
+    let (img_h, img_w) = img_dim;
     let default_meta = PatchMeta {
         origin_wx: world_x,
         origin_wy: world_y,
@@ -434,7 +495,7 @@ pub fn extract_underground_patch_gray(
         || !half_extent_world.is_finite()
         || !target_px_per_unit.is_finite()
     {
-        return (None, default_meta);
+        return Err(default_meta);
     }
 
     let raw_out_f = 2.0 * half_extent_world * target_px_per_unit;
@@ -458,13 +519,11 @@ pub fn extract_underground_patch_gray(
         || !origin_wx.is_finite()
         || !origin_wy.is_finite()
     {
-        return (None, meta_out);
+        return Err(meta_out);
     }
     let out_size = out_size_f as usize;
-
-    let (img_h, img_w) = floor_overlay_gray.dim();
     if img_h == 0 || img_w == 0 {
-        return (None, meta_out);
+        return Err(meta_out);
     }
 
     let Ok((local_to_surface, _)) = compose_underground_local_to_surface(
@@ -475,7 +534,7 @@ pub fn extract_underground_patch_gray(
         eff_half,
         reflect_y,
     ) else {
-        return (None, meta_out);
+        return Err(meta_out);
     };
 
     let wf = img_w as f64;
@@ -494,7 +553,7 @@ pub fn extract_underground_patch_gray(
         let sx = local_to_surface[0][0] * u + local_to_surface[0][1] * v + local_to_surface[0][2];
         let sy = local_to_surface[1][0] * u + local_to_surface[1][1] * v + local_to_surface[1][2];
         if !sx.is_finite() || !sy.is_finite() {
-            return (None, meta_out);
+            return Err(meta_out);
         }
         ov_min_x = ov_min_x.min(sx);
         ov_max_x = ov_max_x.max(sx);
@@ -513,13 +572,13 @@ pub fn extract_underground_patch_gray(
         || q_max_y <= ov_min_y
         || q_min_y >= ov_max_y
     {
-        return (None, meta_out);
+        return Err(meta_out);
     }
 
     let l00 = local_to_surface[0][0];
     let l11 = local_to_surface[1][1];
     if !l00.is_finite() || !l11.is_finite() || l00.abs() < 1e-12 || l11.abs() < 1e-12 {
-        return (None, meta_out);
+        return Err(meta_out);
     }
     let surface_to_local: Mat3 = [
         [1.0 / l00, 0.0, -local_to_surface[0][2] / l00],
@@ -528,7 +587,7 @@ pub fn extract_underground_patch_gray(
     ];
     let inv_s = 1.0 / target_px_per_unit;
     if !inv_s.is_finite() {
-        return (None, meta_out);
+        return Err(meta_out);
     }
     let patch_to_surface: Mat3 = [
         [inv_s, 0.0, origin_wx + 0.5 * inv_s],
@@ -545,7 +604,7 @@ pub fn extract_underground_patch_gray(
         patch_to_local[1][2],
     ];
     if !affine_corners_safe(&m, out_size) {
-        return (None, meta_out);
+        return Err(meta_out);
     }
     let src_scale = patch_to_local[0][0].abs().max(patch_to_local[1][1].abs());
     let interp = if src_scale > SCALE_AREA_THRESHOLD {
@@ -553,17 +612,99 @@ pub fn extract_underground_patch_gray(
     } else {
         Interpolation::Linear
     };
-    let patch = warp_affine_u8(
-        floor_overlay_gray,
-        &m,
-        out_size,
+    Ok(UndergroundWarpParams {
+        m,
         out_size,
         interp,
+        meta_out,
+    })
+}
+
+pub fn extract_underground_patch_gray(
+    floor_overlay_gray: ArrayView2<'_, u8>,
+    bounds: &OverlayBounds,
+    world_x: f64,
+    world_y: f64,
+    half_extent_world: f64,
+    target_px_per_unit: f64,
+    reflect_y: Option<bool>,
+) -> (Option<Array2<u8>>, PatchMeta) {
+    let params = match compute_underground_warp_params(
+        floor_overlay_gray.dim(),
+        bounds,
+        world_x,
+        world_y,
+        half_extent_world,
+        target_px_per_unit,
+        reflect_y,
+    ) {
+        Ok(p) => p,
+        Err(meta) => return (None, meta),
+    };
+    let patch = warp_affine_u8(
+        floor_overlay_gray,
+        &params.m,
+        params.out_size,
+        params.out_size,
+        params.interp,
         true,
         BorderMode::Constant(0.0),
     )
     .ok();
-    (patch, meta_out)
+    (patch, params.meta_out)
+}
+
+/// Extracts aligned `(gray, alpha)` patches from an underground overlay preserving alpha edges.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_underground_patch_gray_and_alpha(
+    floor_gray: ArrayView2<'_, u8>,
+    floor_alpha: ArrayView2<'_, u8>,
+    bounds: &OverlayBounds,
+    world_x: f64,
+    world_y: f64,
+    half_extent_world: f64,
+    target_px_per_unit: f64,
+    reflect_y: Option<bool>,
+) -> (Option<GrayAlphaPatch>, PatchMeta) {
+    let (img_h, img_w) = floor_gray.dim();
+    let params = match compute_underground_warp_params(
+        (img_h, img_w),
+        bounds,
+        world_x,
+        world_y,
+        half_extent_world,
+        target_px_per_unit,
+        reflect_y,
+    ) {
+        Ok(p) => p,
+        Err(meta) => return (None, meta),
+    };
+    if floor_alpha.dim() != (img_h, img_w) {
+        return (None, params.meta_out);
+    }
+    let Ok(g_patch) = warp_affine_u8(
+        floor_gray,
+        &params.m,
+        params.out_size,
+        params.out_size,
+        params.interp,
+        true,
+        BorderMode::Constant(0.0),
+    ) else {
+        return (None, params.meta_out);
+    };
+    let Ok(a_patch) = warp_affine_u8(
+        floor_alpha,
+        &params.m,
+        params.out_size,
+        params.out_size,
+        Interpolation::Linear,
+        true,
+        BorderMode::Constant(0.0),
+    ) else {
+        return (None, params.meta_out);
+    };
+    (Some((g_patch, a_patch)), params.meta_out)
 }
 
 pub fn extract_underground_patch(
@@ -1991,5 +2132,68 @@ mod tests {
         let got = cache.get_tile(2, -1, 4, 5).unwrap();
         assert_eq!(got[[12, 12]], 222);
         assert!(cache.provider_load_seq() >= 1);
+    }
+
+    #[test]
+    fn overlay_bytes_to_gray_and_alpha_preserves_alpha_and_luma() {
+        let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(8, 8);
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let px = if (2..6).contains(&x) && (2..6).contains(&y) {
+                    Rgba([200, 100, 50, 255])
+                } else {
+                    Rgba([200, 100, 50, 0])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let (gray, alpha) = overlay_bytes_to_gray_and_alpha(&png_bytes).unwrap();
+        assert_eq!(gray.dim(), (8, 8));
+        assert_eq!(alpha.dim(), (8, 8));
+        assert_eq!(alpha[[0, 0]], 0);
+        assert_eq!(alpha[[3, 3]], 255);
+        // ITU-R BT.601 luma from R=200, G=100, B=50: ~0.299*200 + 0.587*100 + 0.114*50 = 124
+        assert!((gray[[3, 3]] as i32 - 124).abs() <= 2, "gray={}", gray[[3, 3]]);
+        assert_eq!(gray[[0, 0]], 0);
+    }
+
+    #[test]
+    fn extract_underground_patch_gray_and_alpha_warps_both_channels() {
+        let mut gray = Array2::<u8>::from_elem((64, 64), 40);
+        let mut alpha = Array2::<u8>::zeros((64, 64));
+        for y in 16..48 {
+            for x in 16..48 {
+                gray[[y, x]] = 210;
+                alpha[[y, x]] = 255;
+            }
+        }
+        let bounds = OverlayBounds {
+            lx: -32.0,
+            rx: 32.0,
+            ly: -32.0,
+            ry: 32.0,
+            reflect_y_hint: None,
+        };
+        let (warped, meta) = extract_underground_patch_gray_and_alpha(
+            gray.view(),
+            alpha.view(),
+            &bounds,
+            0.0,
+            0.0,
+            32.0,
+            1.0,
+            None,
+        );
+        let (wg, wa) = warped.expect("patch should overlap bounds");
+        assert_eq!(wg.dim(), (64, 64));
+        assert_eq!(wa.dim(), (64, 64));
+        assert_eq!(meta.px_per_unit, 1.0);
+        assert!(wg[[32, 32]] >= 200);
+        assert_eq!(wa[[32, 32]], 255);
+        assert_eq!(wa[[2, 2]], 0);
     }
 }

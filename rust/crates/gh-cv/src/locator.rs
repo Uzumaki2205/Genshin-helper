@@ -265,6 +265,11 @@ const AREA_KEYWORDS: &[(i32, &[&str])] = &[
             "sai canh",
             "dinh sai canh",
             "xuyen sao",
+            "kresnik",
+            "byaroza",
+            "frostmoon",
+            "permafrost",
+            "icebound",
         ],
     ),
 ];
@@ -2275,7 +2280,7 @@ impl MapLocator {
             } else if surface_idx == 0 {
                 format!("B{active_idx}")
             } else {
-                format!("B{}", active_idx + 1)
+                format!("L{}", active_idx + 1)
             };
             let slot_types = cl
                 .iter()
@@ -3934,121 +3939,130 @@ impl MapLocator {
         let target_short = layer_info.floor_name.trim().to_ascii_uppercase();
 
         let mut best_choice: Option<(f64, &PointGroupEntry, &gh_core::multimap::FloorEntry)> = None;
-        for g in cand_groups {
-            if g.floors.is_empty() {
-                continue;
-            }
-            let expected_total = g.floors.len() + 1;
-            let diff_total = expected_total.abs_diff(total_floors);
-            let mut group_score = if diff_total == 0 {
-                350.0
-            } else {
-                -120.0 * diff_total as f64
-            };
-            if inlier_group_ids.contains(&g.id) {
-                group_score += 200.0;
-            }
-
-            for (f_idx, fl) in g.floors.iter().enumerate() {
-                let Some(ov) = &fl.overlay else {
+        for pad_px in [4isize, 12isize] {
+            for g in &cand_groups {
+                if g.floors.is_empty() {
                     continue;
-                };
-                let (min_lng, max_lng, min_lat, max_lat) = ov.bounds();
-                let mask_key = format!("{map_id}_{}_{}", g.id, fl.id);
-                let alpha = self.shared.cave_masks.get(&mask_key);
-
-                let span_x = ov.r_x - ov.l_x;
-                let span_y = ov.r_y - ov.l_y;
-                let player_in_floor = if let Some(al) = alpha
-                    && span_x != 0.0
-                    && span_y != 0.0
-                {
-                    let (mh, mw) = al.dim();
-                    let u_p = ((world_x - ov.l_x) / span_x * mw as f64).round_ties_even() as isize;
-                    let v_p = ((world_y - ov.l_y) / span_y * mh as f64).round_ties_even() as isize;
-                    if u_p >= 0 && u_p < mw as isize && v_p >= 0 && v_p < mh as isize {
-                        let py0 = (v_p - 4).max(0) as usize;
-                        let py1 = (v_p + 5).min(mh as isize) as usize;
-                        let px0 = (u_p - 4).max(0) as usize;
-                        let px1 = (u_p + 5).min(mw as isize) as usize;
-                        al.any_nonzero_in_rect(py0, py1, px0, px1)
-                    } else {
-                        false
-                    }
+                }
+                let expected_total = g.floors.len() + 1;
+                let diff_total = expected_total.abs_diff(total_floors);
+                let mut group_score = if diff_total == 0 {
+                    350.0
                 } else {
-                    (min_lng..=max_lng).contains(&world_x) && (min_lat..=max_lat).contains(&world_y)
+                    -120.0 * diff_total as f64
                 };
-
-                if !player_in_floor {
-                    continue;
+                if inlier_group_ids.contains(&g.id) {
+                    group_score += 200.0;
                 }
 
-                let mut score = group_score + 220.0;
-                if f_idx == target_f_idx {
-                    score += 260.0;
-                }
-                if inlier_floor_ids.contains(&fl.id) {
-                    score += 80.0;
-                }
-                let fs = fl.floor_name_short.trim().to_ascii_uppercase();
-                if !fs.is_empty() && !target_short.is_empty() && fs == target_short {
-                    score += 120.0;
-                }
+                for (f_idx, fl) in g.floors.iter().enumerate() {
+                    let Some(ov) = &fl.overlay else {
+                        continue;
+                    };
+                    let (min_lng, max_lng, min_lat, max_lat) = ov.bounds();
+                    let mask_key = format!("{map_id}_{}_{}", g.id, fl.id);
+                    let alpha = self.shared.cave_masks.get(&mask_key);
 
-                if let Some(al) = alpha
-                    && span_x != 0.0
-                    && span_y != 0.0
-                {
-                    let (mh, mw) = al.dim();
-                    let x0 = ((0.05 * w as f64) as isize)
-                        .max(((min_lng - tx) / scale).round_ties_even() as isize)
-                        .clamp(0, w as isize) as usize;
-                    let x1 = ((0.93 * w as f64) as isize)
-                        .min(((max_lng - tx) / scale).round_ties_even() as isize)
-                        .clamp(0, w as isize) as usize;
-                    let y0 = ((0.06 * h as f64) as isize)
-                        .max(((min_lat - ty) / scale).round_ties_even() as isize)
-                        .clamp(0, h as isize) as usize;
-                    let y1 = ((0.92 * h as f64) as isize)
-                        .min(((max_lat - ty) / scale).round_ties_even() as isize)
-                        .clamp(0, h as isize) as usize;
+                    let span_x = ov.r_x - ov.l_x;
+                    let span_y = ov.r_y - ov.l_y;
+                    let player_in_floor = if let Some(al) = alpha
+                        && span_x != 0.0
+                        && span_y != 0.0
+                    {
+                        let (mh, mw) = al.dim();
+                        let u_p = ((world_x - ov.l_x) / span_x * mw as f64).round_ties_even() as isize;
+                        let v_p = ((world_y - ov.l_y) / span_y * mh as f64).round_ties_even() as isize;
+                        if u_p >= -pad_px
+                            && u_p < mw as isize + pad_px
+                            && v_p >= -pad_px
+                            && v_p < mh as isize + pad_px
+                        {
+                            let py0 = (v_p - pad_px).max(0) as usize;
+                            let py1 = (v_p + pad_px + 1).min(mh as isize) as usize;
+                            let px0 = (u_p - pad_px).max(0) as usize;
+                            let px1 = (u_p + pad_px + 1).min(mw as isize) as usize;
+                            py1 > py0 && px1 > px0 && al.any_nonzero_in_rect(py0, py1, px0, px1)
+                        } else {
+                            false
+                        }
+                    } else {
+                        (min_lng..=max_lng).contains(&world_x) && (min_lat..=max_lat).contains(&world_y)
+                    };
 
-                    if y1.saturating_sub(y0) >= 8 && x1.saturating_sub(x0) >= 8 {
-                        let xs: Vec<usize> = (x0..x1)
-                            .map(|x| {
-                                (((x as f64 * scale + tx - ov.l_x) / span_x * mw as f64) as isize)
-                                    .clamp(0, mw as isize - 1) as usize
-                            })
-                            .collect();
-                        let mut in_sum = 0.0f64;
-                        let mut in_cnt = 0usize;
-                        let mut out_sum = 0.0f64;
-                        let mut out_cnt = 0usize;
-                        for y in y0..y1 {
-                            let my = (((y as f64 * scale + ty - ov.l_y) / span_y * mh as f64)
-                                as isize)
-                                .clamp(0, mh as isize - 1) as usize;
-                            for (dx, &mx) in xs.iter().enumerate() {
-                                let pv = frame_v_u8[[y, x0 + dx]] as f64;
-                                if al.is_nonzero(my, mx) {
-                                    in_sum += pv;
-                                    in_cnt += 1;
-                                } else {
-                                    out_sum += pv;
-                                    out_cnt += 1;
+                    if !player_in_floor {
+                        continue;
+                    }
+
+                    let mut score = group_score + 220.0;
+                    if f_idx == target_f_idx {
+                        score += 260.0;
+                    }
+                    if inlier_floor_ids.contains(&fl.id) {
+                        score += 80.0;
+                    }
+                    let fs = fl.floor_name_short.trim().to_ascii_uppercase();
+                    if !fs.is_empty() && !target_short.is_empty() && fs == target_short {
+                        score += 120.0;
+                    }
+
+                    if let Some(al) = alpha
+                        && span_x != 0.0
+                        && span_y != 0.0
+                    {
+                        let (mh, mw) = al.dim();
+                        let x0 = ((0.05 * w as f64) as isize)
+                            .max(((min_lng - tx) / scale).round_ties_even() as isize)
+                            .clamp(0, w as isize) as usize;
+                        let x1 = ((0.93 * w as f64) as isize)
+                            .min(((max_lng - tx) / scale).round_ties_even() as isize)
+                            .clamp(0, w as isize) as usize;
+                        let y0 = ((0.06 * h as f64) as isize)
+                            .max(((min_lat - ty) / scale).round_ties_even() as isize)
+                            .clamp(0, h as isize) as usize;
+                        let y1 = ((0.92 * h as f64) as isize)
+                            .min(((max_lat - ty) / scale).round_ties_even() as isize)
+                            .clamp(0, h as isize) as usize;
+
+                        if y1.saturating_sub(y0) >= 8 && x1.saturating_sub(x0) >= 8 {
+                            let xs: Vec<usize> = (x0..x1)
+                                .map(|x| {
+                                    (((x as f64 * scale + tx - ov.l_x) / span_x * mw as f64) as isize)
+                                        .clamp(0, mw as isize - 1) as usize
+                                })
+                                .collect();
+                            let mut in_sum = 0.0f64;
+                            let mut in_cnt = 0usize;
+                            let mut out_sum = 0.0f64;
+                            let mut out_cnt = 0usize;
+                            for y in y0..y1 {
+                                let my = (((y as f64 * scale + ty - ov.l_y) / span_y * mh as f64)
+                                    as isize)
+                                    .clamp(0, mh as isize - 1) as usize;
+                                for (dx, &mx) in xs.iter().enumerate() {
+                                    let pv = frame_v_u8[[y, x0 + dx]] as f64;
+                                    if al.is_nonzero(my, mx) {
+                                        in_sum += pv;
+                                        in_cnt += 1;
+                                    } else {
+                                        out_sum += pv;
+                                        out_cnt += 1;
+                                    }
                                 }
                             }
-                        }
-                        if in_cnt >= 15 && out_cnt >= 15 {
-                            let delta = (in_sum / in_cnt as f64) - (out_sum / out_cnt as f64);
-                            score += 8.0 * delta;
+                            if in_cnt >= 15 && out_cnt >= 15 {
+                                let delta = (in_sum / in_cnt as f64) - (out_sum / out_cnt as f64);
+                                score += 8.0 * delta;
+                            }
                         }
                     }
-                }
 
-                if best_choice.is_none_or(|(bs, _, _)| score > bs) {
-                    best_choice = Some((score, g, fl));
+                    if best_choice.is_none_or(|(bs, _, _)| score > bs) {
+                        best_choice = Some((score, g, fl));
+                    }
                 }
+            }
+            if best_choice.is_some() {
+                break;
             }
         }
 
@@ -6353,6 +6367,24 @@ mod tests {
         assert_eq!(r_ug.surface_idx, 0);
         assert!(r_ug.is_underground);
         assert_eq!(r_ug.floor_name, "B1");
+
+        // Case 4: 3-floor above-ground/floating-island elevator (`[LA, LI, MI]`, bottom mountain)
+        // Must emit "L1" (never "B1") because active slot is above the mountain icon.
+        let mut l1_img = Array3::<u8>::from_elem((1440, 2560, 3), 230);
+        paint_capsule(&mut l1_img, xc, 624, 812);
+        // Slot 0 (LA): vivid cyan diamond r=20 on dark capsule
+        paint_disk(&mut l1_img, xc, 624, 20, [245, 215, 25]);
+        // Slot 1 (LI): compact white diamond r=10
+        paint_disk(&mut l1_img, xc, 722, 10, [230, 230, 230]);
+        // Slot 2 (MI): large pure-white mountain r=19 on bottom slot
+        paint_disk(&mut l1_img, xc, 812, 19, [245, 245, 245]);
+        let r_l1 = loc.detect_layers_universal(l1_img.view());
+        assert!(r_l1.has_layers, "expected 3-floor L1 elevator: {r_l1:?}");
+        assert_eq!(r_l1.total_floors, 3);
+        assert_eq!(r_l1.active_floor_idx, 0);
+        assert_eq!(r_l1.surface_idx, 2);
+        assert!(r_l1.is_underground);
+        assert_eq!(r_l1.floor_name, "L1");
     }
 
     fn build_synthetic_terrain_raster(h: usize, w: usize) -> TerrainRaster {

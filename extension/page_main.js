@@ -138,6 +138,13 @@
     let exportInProgress = false;
     let lastLanPinsTs = 0;
     let lastLanPinsFp = '';
+    let manualPickMode = false;
+    let manualPickLockFloor = false;
+    let manualFloorLockState = { locked: false, floorName: '' };
+    let manualLocDockEl = null;
+    let manualLocBannerEl = null;
+    let manualLocCtxEl = null;
+    let manualLocListenersCleanup = null;
     const cachedMarkedIdsByMap = new Map();
     const cachedMarkedFetchedAt = new Map();
     const markedFetchInFlight = new Map();
@@ -255,10 +262,10 @@
 
     function isProtectedSpaNode(el) {
         if (!el || el.nodeType !== 1) return true;
-        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay')) {
+        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx')) {
             return true;
         }
-        if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask')) {
+        if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx')) {
             return true;
         }
         if (el.querySelector && el.querySelector('.leaflet-container')) {
@@ -557,6 +564,8 @@
             if (activeWebRoute && activeWebRoute.active) {
                 renderRouteBar(activeWebRoute);
             }
+            if (typeof renderManualLocDock === 'function') renderManualLocDock();
+            if (typeof renderManualLocBanner === 'function') renderManualLocBanner();
         });
     }
 
@@ -686,7 +695,10 @@
             .gh-root, .gh-root *,
             #gh-route-bar, #gh-route-bar *,
             #gh-recenter-btn, #gh-recenter-btn *,
-            #gh-mini-toast, #gh-mini-toast * {
+            #gh-mini-toast, #gh-mini-toast *,
+            #gh-manual-loc-dock, #gh-manual-loc-dock *,
+            #gh-manual-loc-banner, #gh-manual-loc-banner *,
+            #gh-manual-loc-ctx, #gh-manual-loc-ctx * {
                 font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif !important;
             }
             .gh-root, .gh-root * {
@@ -803,6 +815,151 @@
             }
             #gh-recenter-btn:active {
                 transform: translateX(-50%) translateY(1px);
+            }
+
+            /* --- Manual Position & Floor Dock / Pick Banner / Context Menu --- */
+            #gh-manual-loc-dock {
+                position: fixed;
+                left: 20px;
+                bottom: 86px;
+                z-index: 2147483645;
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                pointer-events: auto;
+            }
+            #gh-manual-loc-btn,
+            #gh-manual-lock-badge {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                height: 32px;
+                padding: 0 12px;
+                border-radius: 999px;
+                background: rgba(26, 30, 40, 0.92);
+                border: 1px solid rgba(211, 188, 142, 0.48);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.12), 0 8px 22px rgba(8, 10, 16, 0.58);
+                color: #F2ECE0;
+                font-size: 12px;
+                font-weight: 600;
+                line-height: 1;
+                white-space: nowrap;
+                cursor: pointer;
+                backdrop-filter: blur(8px);
+                transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+            }
+            #gh-manual-loc-btn:hover,
+            #gh-manual-lock-badge:hover {
+                background: rgba(43, 50, 68, 0.96);
+                border-color: #DFC48C;
+                color: #FFF8EA;
+            }
+            #gh-manual-loc-btn.is-active {
+                background: rgba(68, 52, 24, 0.95);
+                border-color: #F0C975;
+                color: #FFF4D4;
+            }
+            #gh-manual-lock-badge {
+                border-color: rgba(245, 185, 66, 0.62);
+                background: rgba(58, 42, 16, 0.94);
+                color: #FDE68A;
+            }
+            #gh-manual-loc-banner {
+                position: fixed;
+                top: 16px;
+                left: 50%;
+                transform: translateX(-50%);
+                z-index: 2147483646;
+                display: none;
+                align-items: center;
+                gap: 10px;
+                max-width: calc(100vw - 32px);
+                padding: 7px 12px;
+                border-radius: 10px;
+                background: rgba(26, 30, 40, 0.96);
+                border: 1px solid rgba(240, 201, 117, 0.68);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.16), 0 12px 28px rgba(8, 10, 16, 0.68);
+                color: #F2ECE0;
+                font-size: 12px;
+                font-weight: 600;
+                line-height: 1.3;
+                backdrop-filter: blur(10px);
+            }
+            #gh-manual-loc-banner.is-visible {
+                display: inline-flex;
+            }
+            body.gh-has-route-bar #gh-manual-loc-banner {
+                top: 62px;
+            }
+            .gh-manual-lock-toggle {
+                display: inline-flex;
+                align-items: center;
+                gap: 5px;
+                padding: 3px 8px;
+                border-radius: 6px;
+                background: rgba(255, 255, 255, 0.06);
+                border: 1px solid rgba(211, 188, 142, 0.28);
+                color: #F2ECE0;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                user-select: none;
+            }
+            .gh-manual-lock-toggle input {
+                margin: 0;
+                accent-color: #D3BC8E;
+                cursor: pointer;
+            }
+            .gh-manual-banner-cancel {
+                border: 1px solid rgba(248, 113, 113, 0.55);
+                background: rgba(220, 38, 38, 0.22);
+                color: #FECACA;
+                border-radius: 6px;
+                padding: 4px 9px;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+            }
+            .gh-manual-banner-cancel:hover {
+                background: rgba(220, 38, 38, 0.42);
+                color: #FFFFFF;
+            }
+            #gh-manual-loc-ctx {
+                position: fixed;
+                z-index: 2147483647;
+                display: none;
+                flex-direction: column;
+                gap: 4px;
+                min-width: 220px;
+                padding: 6px;
+                border-radius: 10px;
+                background: rgba(22, 26, 36, 0.97);
+                border: 1px solid rgba(211, 188, 142, 0.55);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.14), 0 12px 30px rgba(8, 10, 16, 0.72);
+                backdrop-filter: blur(10px);
+            }
+            #gh-manual-loc-ctx.is-visible {
+                display: flex;
+            }
+            #gh-manual-loc-ctx button {
+                width: 100%;
+                text-align: left;
+                border: 0;
+                border-radius: 7px;
+                padding: 7px 10px;
+                background: transparent;
+                color: #F2ECE0;
+                font-size: 12px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: background-color 0.12s ease;
+            }
+            #gh-manual-loc-ctx button:hover {
+                background: rgba(211, 188, 142, 0.18);
+                color: #FFF8EA;
+            }
+            body.gh-manual-pick-active .leaflet-container {
+                cursor: crosshair !important;
             }
 
             /* --- Live In-Place Dual-Rotation Player Marker (--gh-dir & --gh-rot) --- */
@@ -3549,8 +3706,30 @@
             return;
         }
 
+        if (data.type === 'MANUAL_FLOOR_LOCK_UPDATED') {
+            manualFloorLockState = {
+                locked: Boolean(data.locked),
+                floorName: data.locked ? String(data.floor_name || manualFloorLockState.floorName || '') : ''
+            };
+            if (typeof renderManualLocDock === 'function') renderManualLocDock();
+            return;
+        }
+
         if (data.type === 'SYNC_POSITION_ONLY' || data.type === 'SYNC_AND_MARK') {
             nativeFeedbackActive = data.native_feedback === true;
+            if (data.type === 'SYNC_POSITION_ONLY' && data.detected !== false) {
+                if (data.source === 'manual') {
+                    manualFloorLockState = {
+                        locked: Boolean(data.manual_floor_locked),
+                        floorName: data.manual_floor_locked
+                            ? String(data.floor_name || data.floor_short || tr('page.layer.surface_label'))
+                            : ''
+                    };
+                } else {
+                    manualFloorLockState = { locked: false, floorName: '' };
+                }
+                if (typeof renderManualLocDock === 'function') renderManualLocDock();
+            }
             const markAfterSync = (data.type === 'SYNC_AND_MARK') && isEventForThisHoyolabTab(data);
             const eventSeq = typeof data._seq === 'number' ? data._seq : 0;
             if (data.detected === false) {
@@ -3941,7 +4120,9 @@
             const hasWorld = (data && data.has_world_coords && data.lat !== undefined && data.lng !== undefined);
             const targetLat = hasWorld ? data.lat : null;
             const targetLng = hasWorld ? data.lng : null;
-            const targetZoom = computeTargetLeafletZoom(ctx.map, data);
+            const targetZoom = (data && data.source === 'manual' && ctx.map && typeof ctx.map.getZoom === 'function')
+                ? ctx.map.getZoom()
+                : computeTargetLeafletZoom(ctx.map, data);
 
             if (hasWorld) {
                 const mapName = data.map_name ? ` (${data.map_name})` : '';
@@ -4035,7 +4216,7 @@
             // Auto-sync on Map (M) only updates position/marker/layer — never opens popups or clicks "Ghim"
             if (!markAfterSync) {
                 closeOpenPopup();
-                if (hasWorld) {
+                if (hasWorld && data.source !== 'manual') {
                     const floorDesc = data.is_underground
                         ? ` [${data.hoyolab_floor_name || data.floor_short || data.floor_name || tr('page.layer.layered_label')}]`
                         : ` [${tr('page.layer.surface_label')}]`;
@@ -4823,6 +5004,382 @@
         }
         renderTargetLockPill();
         syncPopupNavigateButtonState();
+    }
+
+    function readCurrentManualLayerSpec(ctx) {
+        const layerState = getWebLayerState(ctx);
+        if (!layerState || !layerState.inLayer) {
+            return {
+                is_underground: false,
+                group_id: null,
+                floor_id: null,
+                floor_name: 'G',
+                label: tr('page.layer.surface_label')
+            };
+        }
+        const info = layerState.activeInfo || {};
+        const floorId = (typeof layerState.activeFloorId === 'number' && Number.isFinite(layerState.activeFloorId) && layerState.activeFloorId > 0)
+            ? layerState.activeFloorId
+            : null;
+        const rawGid = info.group_id ?? info.activeGroupId ?? info.groupId ?? info.id;
+        const parsedGid = rawGid !== undefined && rawGid !== null ? Number(rawGid) : NaN;
+        const groupId = Number.isFinite(parsedGid) && parsedGid > 0 ? parsedGid : null;
+        let displayLabel = '';
+        const list = Array.isArray(info.floors)
+            ? info.floors
+            : (Array.isArray(info.floor_list) ? info.floor_list : (Array.isArray(info.children) ? info.children : null));
+        if (list && floorId !== null) {
+            const matched = list.find((f) => f && Number(f.id) === floorId);
+            if (matched && matched.name) displayLabel = String(matched.name).trim();
+        }
+        if (!displayLabel) {
+            const activeElev = document.querySelector('#underground-elevator .active, .underground-elevator .active, #underground-elevator [class*="active"], .underground-elevator [class*="active"]');
+            if (activeElev && activeElev.textContent) {
+                displayLabel = String(activeElev.textContent).trim().split(/\s+/)[0] || '';
+            }
+        }
+        const fallbackLabel = floorId !== null ? `#${floorId}` : tr('page.layer.default_underground');
+        return {
+            is_underground: true,
+            group_id: groupId,
+            floor_id: floorId,
+            // Pass null when floor_id is known so backend resolves canonical short code ("B1", "L1", ...).
+            floor_name: floorId !== null ? null : (displayLabel || null),
+            label: displayLabel || fallbackLabel
+        };
+    }
+
+    function closeManualLocCtx() {
+        if (manualLocCtxEl) {
+            manualLocCtxEl.classList.remove('is-visible');
+        }
+    }
+
+    function setManualPickMode(enabled) {
+        manualPickMode = Boolean(enabled);
+        try {
+            if (document.body) {
+                document.body.classList.toggle('gh-manual-pick-active', manualPickMode);
+            }
+        } catch (e) {}
+        if (manualPickMode) closeManualLocCtx();
+        renderManualLocDock();
+        renderManualLocBanner();
+    }
+
+    function renderManualLocDock() {
+        const root = document.body || document.documentElement;
+        if (!root) return;
+        injectThemeStyles();
+        if (!manualLocDockEl || !manualLocDockEl.isConnected) {
+            manualLocDockEl = document.getElementById('gh-manual-loc-dock');
+        }
+        if (!manualLocDockEl) {
+            manualLocDockEl = document.createElement('div');
+            manualLocDockEl.id = 'gh-manual-loc-dock';
+            manualLocDockEl.className = 'gh-root';
+            const setBtn = document.createElement('button');
+            setBtn.id = 'gh-manual-loc-btn';
+            setBtn.type = 'button';
+            setBtn.addEventListener('click', (evt) => {
+                evt.preventDefault();
+                evt.stopPropagation();
+                setManualPickMode(!manualPickMode);
+            });
+            const lockBadge = document.createElement('button');
+            lockBadge.id = 'gh-manual-lock-badge';
+            lockBadge.type = 'button';
+            lockBadge.style.display = 'none';
+            lockBadge.addEventListener('click', (evt) => {
+                evt.preventDefault();
+                evt.stopPropagation();
+                unlockManualFloor();
+            });
+            manualLocDockEl.appendChild(setBtn);
+            manualLocDockEl.appendChild(lockBadge);
+            root.appendChild(manualLocDockEl);
+        }
+        const setBtn = manualLocDockEl.querySelector('#gh-manual-loc-btn');
+        if (setBtn) {
+            setBtn.textContent = manualPickMode
+                ? `✕ ${tr('page.manual.btn_cancel')}`
+                : `📍 ${tr('page.manual.btn_set')}`;
+            setBtn.title = tr('page.manual.btn_set_title');
+            setBtn.classList.toggle('is-active', manualPickMode);
+        }
+        const lockBadge = manualLocDockEl.querySelector('#gh-manual-lock-badge');
+        if (lockBadge) {
+            if (manualFloorLockState.locked) {
+                const lbl = manualFloorLockState.floorName || tr('page.layer.layered_label');
+                lockBadge.textContent = `🔒 ${lbl} ×`;
+                lockBadge.title = tr('page.manual.unlock_floor_title');
+                lockBadge.style.display = 'inline-flex';
+            } else {
+                lockBadge.style.display = 'none';
+            }
+        }
+    }
+
+    function renderManualLocBanner() {
+        const root = document.body || document.documentElement;
+        if (!root) return;
+        injectThemeStyles();
+        if (!manualLocBannerEl || !manualLocBannerEl.isConnected) {
+            manualLocBannerEl = document.getElementById('gh-manual-loc-banner');
+        }
+        if (!manualPickMode) {
+            if (manualLocBannerEl) manualLocBannerEl.classList.remove('is-visible');
+            return;
+        }
+        if (!manualLocBannerEl) {
+            manualLocBannerEl = document.createElement('div');
+            manualLocBannerEl.id = 'gh-manual-loc-banner';
+            manualLocBannerEl.className = 'gh-root';
+            const textSpan = document.createElement('span');
+            textSpan.className = 'gh-manual-banner-text';
+
+            const lockLabel = document.createElement('label');
+            lockLabel.className = 'gh-manual-lock-toggle';
+            const lockChk = document.createElement('input');
+            lockChk.type = 'checkbox';
+            lockChk.className = 'gh-manual-lock-chk';
+            lockChk.checked = manualPickLockFloor;
+            lockChk.addEventListener('change', () => {
+                manualPickLockFloor = Boolean(lockChk.checked);
+            });
+            const lockTxt = document.createElement('span');
+            lockTxt.className = 'gh-manual-lock-txt';
+            lockLabel.appendChild(lockChk);
+            lockLabel.appendChild(lockTxt);
+
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'gh-manual-banner-cancel';
+            cancelBtn.addEventListener('click', (evt) => {
+                evt.preventDefault();
+                evt.stopPropagation();
+                setManualPickMode(false);
+            });
+
+            manualLocBannerEl.appendChild(textSpan);
+            manualLocBannerEl.appendChild(lockLabel);
+            manualLocBannerEl.appendChild(cancelBtn);
+            root.appendChild(manualLocBannerEl);
+        }
+        const textSpan = manualLocBannerEl.querySelector('.gh-manual-banner-text');
+        const lockChk = manualLocBannerEl.querySelector('.gh-manual-lock-chk');
+        const lockTxt = manualLocBannerEl.querySelector('.gh-manual-lock-txt');
+        const cancelBtn = manualLocBannerEl.querySelector('.gh-manual-banner-cancel');
+        if (textSpan) textSpan.textContent = tr('page.manual.banner_pick');
+        if (lockChk) lockChk.checked = manualPickLockFloor;
+        if (lockTxt) lockTxt.textContent = `🔒 ${tr('page.manual.lock_floor')}`;
+        if (cancelBtn) cancelBtn.textContent = tr('page.manual.btn_cancel');
+        manualLocBannerEl.classList.add('is-visible');
+    }
+
+    function showManualLocCtx(ctx, clientX, clientY, lat, lng) {
+        const root = document.body || document.documentElement;
+        if (!root) return;
+        injectThemeStyles();
+        if (!manualLocCtxEl || !manualLocCtxEl.isConnected) {
+            manualLocCtxEl = document.getElementById('gh-manual-loc-ctx');
+        }
+        if (!manualLocCtxEl) {
+            manualLocCtxEl = document.createElement('div');
+            manualLocCtxEl.id = 'gh-manual-loc-ctx';
+            manualLocCtxEl.className = 'gh-root';
+            root.appendChild(manualLocCtxEl);
+        }
+        while (manualLocCtxEl.firstChild) {
+            manualLocCtxEl.removeChild(manualLocCtxEl.firstChild);
+        }
+        const layer = readCurrentManualLayerSpec(ctx);
+
+        const addItem = (label, onClick) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = label;
+            btn.addEventListener('click', (evt) => {
+                evt.preventDefault();
+                evt.stopPropagation();
+                closeManualLocCtx();
+                onClick();
+            });
+            manualLocCtxEl.appendChild(btn);
+        };
+
+        addItem(tr('page.manual.ctx_set_here', { layer: layer.label }), () => {
+            submitManualLocation(ctx, lat, lng, false);
+        });
+        addItem(tr('page.manual.ctx_set_lock', { layer: layer.label }), () => {
+            submitManualLocation(ctx, lat, lng, true);
+        });
+        if (manualFloorLockState.locked) {
+            addItem(tr('page.manual.ctx_unlock'), () => {
+                unlockManualFloor();
+            });
+        }
+
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 720;
+        manualLocCtxEl.style.left = `${Math.max(8, Math.min(clientX, vw - 260))}px`;
+        manualLocCtxEl.style.top = `${Math.max(8, Math.min(clientY, vh - 140))}px`;
+        manualLocCtxEl.classList.add('is-visible');
+    }
+
+    function extractLeafletLatLngFromEvent(ctx, ev) {
+        if (!ctx || !ctx.map) return null;
+        if (typeof ctx.map.mouseEventToLatLng === 'function') {
+            try {
+                const ll = ctx.map.mouseEventToLatLng(ev);
+                if (ll && Number.isFinite(ll.lat) && Number.isFinite(ll.lng)) return ll;
+            } catch (e) {}
+        }
+        if (typeof ctx.map.containerPointToLatLng === 'function' && typeof ctx.map.getContainer === 'function') {
+            try {
+                const c = ctx.map.getContainer();
+                const rect = c ? c.getBoundingClientRect() : null;
+                if (rect) {
+                    const ll = ctx.map.containerPointToLatLng([ev.clientX - rect.left, ev.clientY - rect.top]);
+                    if (ll && Number.isFinite(ll.lat) && Number.isFinite(ll.lng)) return ll;
+                }
+            } catch (e) {}
+        }
+        return null;
+    }
+
+    async function submitManualLocation(ctx, lat, lng, lockFloor) {
+        setManualPickMode(false);
+        closeManualLocCtx();
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+            showMiniToast(tr('page.manual.toast_failed'), '#ef4444');
+            return;
+        }
+        const layer = readCurrentManualLayerSpec(ctx);
+        try {
+            const res = await extRequest('/nav_command', {
+                method: 'POST',
+                body: {
+                    action: 'set_manual_location',
+                    map_id: getCurrentWebMapId(),
+                    lat,
+                    lng,
+                    is_underground: layer.is_underground,
+                    group_id: layer.group_id,
+                    floor_id: layer.floor_id,
+                    floor_name: layer.floor_name,
+                    lock_floor: Boolean(lockFloor),
+                    tab_id: GH_TAB_ID,
+                    provider_id: 'hoyolab',
+                    user_initiated: true
+                }
+            });
+            if (res && res.ok) {
+                const resolvedLabel = res.floor_name || layer.label;
+                manualFloorLockState = {
+                    locked: Boolean(res.manual_floor_locked),
+                    floorName: res.manual_floor_locked ? resolvedLabel : ''
+                };
+                renderManualLocDock();
+                showMiniToast(
+                    res.manual_floor_locked
+                        ? tr('page.manual.toast_set_locked', { layer: resolvedLabel })
+                        : tr('page.manual.toast_set', { layer: resolvedLabel }),
+                    '#22c55e'
+                );
+            } else {
+                showMiniToast(tr('page.manual.toast_failed'), '#ef4444');
+            }
+        } catch (e) {
+            showMiniToast(tr('page.manual.toast_failed'), '#ef4444');
+        }
+    }
+
+    async function unlockManualFloor() {
+        closeManualLocCtx();
+        try {
+            await extRequest('/nav_command', {
+                method: 'POST',
+                body: {
+                    action: 'unlock_manual_floor',
+                    tab_id: GH_TAB_ID,
+                    provider_id: 'hoyolab',
+                    user_initiated: true
+                }
+            });
+            manualFloorLockState = { locked: false, floorName: '' };
+            renderManualLocDock();
+            showMiniToast(tr('page.manual.toast_unlocked'), '#38bdf8');
+        } catch (e) {
+            showMiniToast(tr('page.manual.toast_failed'), '#ef4444');
+        }
+    }
+
+    function installManualLocUi() {
+        renderManualLocDock();
+        if (manualLocListenersCleanup) return;
+        const onPickClick = (ev) => {
+            if (!manualPickMode || ev.button !== 0) return;
+            const target = ev.target;
+            if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #underground-elevator, .underground-elevator, [class*="underground"]')) {
+                return;
+            }
+            const mapEl = target && target.closest ? target.closest('.leaflet-container') : null;
+            if (!mapEl) return;
+            const ctx = findMapContext();
+            const ll = extractLeafletLatLngFromEvent(ctx, ev);
+            if (!ll) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+            submitManualLocation(ctx, ll.lat, ll.lng, manualPickLockFloor);
+        };
+        const onContextMenu = (ev) => {
+            if (!ev.shiftKey) return;
+            const target = ev.target;
+            const mapEl = target && target.closest ? target.closest('.leaflet-container') : null;
+            if (!mapEl) return;
+            const ctx = findMapContext();
+            const ll = extractLeafletLatLngFromEvent(ctx, ev);
+            if (!ll) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+            showManualLocCtx(ctx, ev.clientX, ev.clientY, ll.lat, ll.lng);
+        };
+        const onKeyDown = (ev) => {
+            if (ev.key === 'Escape') {
+                if (manualLocCtxEl && manualLocCtxEl.classList.contains('is-visible')) {
+                    closeManualLocCtx();
+                } else if (manualPickMode) {
+                    setManualPickMode(false);
+                }
+            }
+        };
+        const onOutsideDown = (ev) => {
+            if (manualLocCtxEl && manualLocCtxEl.classList.contains('is-visible')) {
+                if (!ev.target || !manualLocCtxEl.contains(ev.target)) {
+                    closeManualLocCtx();
+                }
+            }
+        };
+        const onWheelOrBlur = () => {
+            closeManualLocCtx();
+        };
+        document.addEventListener('click', onPickClick, true);
+        document.addEventListener('contextmenu', onContextMenu, true);
+        document.addEventListener('keydown', onKeyDown, true);
+        document.addEventListener('mousedown', onOutsideDown, true);
+        window.addEventListener('wheel', onWheelOrBlur, { passive: true });
+        window.addEventListener('blur', onWheelOrBlur);
+        manualLocListenersCleanup = () => {
+            document.removeEventListener('click', onPickClick, true);
+            document.removeEventListener('contextmenu', onContextMenu, true);
+            document.removeEventListener('keydown', onKeyDown, true);
+            document.removeEventListener('mousedown', onOutsideDown, true);
+            window.removeEventListener('wheel', onWheelOrBlur);
+            window.removeEventListener('blur', onWheelOrBlur);
+        };
     }
 
     function injectPopupNavigateButton(popupRef) {
@@ -8037,6 +8594,7 @@
 
     // Inject marker/toast/compact styles, restore opt-in compact mode, attach drag-unpin, and sync initial status
     injectThemeStyles();
+    installManualLocUi();
     installHoYoLabRouteHooks();
     installRouteDetailDomObserver();
     installPopupNavigateObserver();
@@ -8159,6 +8717,19 @@
         try { clearLayerTimers(); } catch (e) {}
         try { clearMinimapAuxTimers(); } catch (e) {}
         try { if (typeof dragListenersCleanup === 'function') dragListenersCleanup(); } catch (e) {}
+        try {
+            if (manualLocListenersCleanup) {
+                manualLocListenersCleanup();
+                manualLocListenersCleanup = null;
+            }
+            manualPickMode = false;
+            manualPickLockFloor = false;
+            manualFloorLockState = { locked: false, floorName: '' };
+            if (document.body) document.body.classList.remove('gh-manual-pick-active');
+            if (manualLocDockEl) { manualLocDockEl.remove(); manualLocDockEl = null; }
+            if (manualLocBannerEl) { manualLocBannerEl.remove(); manualLocBannerEl = null; }
+            if (manualLocCtxEl) { manualLocCtxEl.remove(); manualLocCtxEl = null; }
+        } catch (e) {}
         try {
             if (ghRouteBarEl) {
                 ghRouteBarEl.remove();

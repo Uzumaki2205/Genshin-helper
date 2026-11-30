@@ -26,7 +26,7 @@ use gh_core::route_doc::{
     RouteStopKind, delete_saved_route, list_saved_routes, load_saved_route,
     parse_hoyolab_route_share_url, parse_route_auto, save_route_to_library,
 };
-use gh_core::traits::ConflictAdvisor;
+use gh_core::traits::{ConflictAdvisor, UndergroundOverlaySource};
 use gh_core::{CoreError, CoreResult, DEFAULT_SYNC_HOST};
 use gh_cv::locator::{LocateResult, MapLocator};
 use gh_cv::map_state::MapScreenStateMachine;
@@ -1645,10 +1645,212 @@ impl AppState {
         }
 
         self.anchor_seq.fetch_add(1, Ordering::AcqRel);
+        self.prefetch_underground_overlays_around(map_id, world_x, world_y);
         if self.radar_active.load(Ordering::Acquire) {
             self.prefetch_radar_tiles_around(map_id, world_x, world_y);
         }
         self.push_lan_snapshot(true);
+    }
+
+    /// Manually anchors player position & floor from the web map (and optionally locks floor).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_manual_anchor(
+        &self,
+        map_id: i32,
+        world_x: f64,
+        world_y: f64,
+        is_underground: bool,
+        group_id: Option<i32>,
+        floor_id: Option<i32>,
+        floor_name: Option<&str>,
+        lock_floor: bool,
+    ) -> CoreResult<Value> {
+        if !world_x.is_finite() || !world_y.is_finite() {
+            return Err(CoreError::InvalidArgument(
+                "Manual location requires finite coordinates".to_owned(),
+            ));
+        }
+        let eff_map_id = if map_id > 0 { map_id } else { 2 };
+        let has_map_meta = self.maps_db.map(eff_map_id).is_some();
+        let eff_fid = if is_underground {
+            floor_id
+                .filter(|&f| {
+                    f > 0 && (!has_map_meta || self.maps_db.get_floor_overlay(eff_map_id, f, None).is_some())
+                })
+                .or_else(|| {
+                    self.maps_db
+                        .infer_unique_underground_floor(eff_map_id, world_y, world_x, 20.0)
+                        .map(|(fid, _)| fid)
+                })
+                .or_else(|| {
+                    let mut cands = self
+                        .maps_db
+                        .find_overlapping_floors(eff_map_id, world_x, world_y, 20.0);
+                    cands.sort_by(|a, b| {
+                        let ia = a.lx <= world_x && world_x <= a.rx && a.ly <= world_y && world_y <= a.ry;
+                        let ib = b.lx <= world_x && world_x <= b.rx && b.ly <= world_y && world_y <= b.ry;
+                        ib.cmp(&ia).then_with(|| {
+                            let aa = (a.rx - a.lx) * (a.ry - a.ly);
+                            let ab = (b.rx - b.lx) * (b.ry - b.ly);
+                            aa.total_cmp(&ab)
+                        })
+                    });
+                    cands.first().map(|r| r.floor_id)
+                })
+        } else {
+            None
+        };
+        let eff_gid = if is_underground {
+            group_id
+                .filter(|&g| g > 0)
+                .or_else(|| eff_fid.and_then(|f| self.maps_db.resolve_floor_group_id(eff_map_id, f)))
+        } else {
+            None
+        };
+        let supplied_name = floor_name.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_label = eff_fid.and_then(|f| self.maps_db.resolve_floor_label(eff_map_id, f));
+        let eff_fname = if is_underground {
+            supplied_name
+                .map(str::to_owned)
+                .or(resolved_label)
+                .unwrap_or_else(|| "B1".to_owned())
+        } else {
+            "G".to_owned()
+        };
+        let (eff_area_id, eff_area_name) = self
+            .maps_db
+            .nearest_area_for_pos(eff_map_id, world_x, world_y)
+            .map(|(aid, aname)| (Some(aid), aname))
+            .unwrap_or((None, None));
+        let lang = get_language();
+        let eff_map_name = HoYoLABLabelCatalog::get_map_name(
+            eff_map_id,
+            Some(&lang),
+            self.maps_db.map_name(eff_map_id).unwrap_or(""),
+        );
+
+        self.prefetch_underground_overlays_around(eff_map_id, world_x, world_y);
+        self.prefetch_radar_tiles_around(eff_map_id, world_x, world_y);
+
+        let now_s = self.start_instant.elapsed().as_secs_f64();
+        let heading_opt = {
+            let gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            gs.last_pos
+                .as_ref()
+                .and_then(|lp| lp.get("heading").and_then(Value::as_f64))
+                .filter(|v| v.is_finite())
+        };
+        let pos_info = json!({
+            "map_id": eff_map_id,
+            "area_id": eff_area_id,
+            "area_name": eff_area_name,
+            "lat": world_y,
+            "lng": world_x,
+            "world_x": world_x,
+            "world_y": world_y,
+            "heading": heading_opt,
+            "camera_heading": heading_opt,
+            "view_heading": heading_opt,
+            "is_underground": is_underground,
+            "group_id": eff_gid,
+            "floor_id": eff_fid,
+            "floor_name": eff_fname,
+        });
+        {
+            let mut gs = self.game_state.lock().unwrap_or_else(|e| e.into_inner());
+            gs.last_pos = Some(pos_info);
+        }
+        {
+            let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref mut tracker, ref mut last_ts)) = *guard {
+                let ts = if now_s < *last_ts { *last_ts } else { now_s };
+                *last_ts = ts;
+                tracker
+                    .set_manual_anchor(
+                        eff_map_id,
+                        world_x,
+                        world_y,
+                        is_underground,
+                        eff_fid,
+                        &eff_fname,
+                        lock_floor,
+                        Some(ts),
+                    )
+                    .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+            }
+        }
+        self.anchor_seq.fetch_add(1, Ordering::AcqRel);
+        let payload = json!({
+            "type": "SYNC_POSITION_ONLY",
+            "source": "manual",
+            "detected": true,
+            "has_world_coords": true,
+            "map_id": eff_map_id,
+            "map_name": eff_map_name,
+            "area_id": eff_area_id,
+            "area_name": eff_area_name,
+            "world_x": world_x,
+            "world_y": world_y,
+            "lat": world_y,
+            "lng": world_x,
+            "heading": heading_opt,
+            "is_underground": is_underground,
+            "group_id": eff_gid,
+            "floor_id": eff_fid,
+            "floor_short": eff_fname,
+            "floor_name": eff_fname,
+            "manual_floor_locked": lock_floor,
+        });
+        self.server.broadcast(payload, false, false);
+        self.push_lan_snapshot(true);
+        let _ = self.audio.play("info", false);
+        self.nav_flash(
+            "hud.flash.manual_location_set",
+            HudPalette::Info,
+            2.4,
+            &[("floor", &eff_fname)],
+        );
+        Ok(json!({
+            "ok": true,
+            "action": "set_manual_location",
+            "map_id": eff_map_id,
+            "lat": world_y,
+            "lng": world_x,
+            "world_x": world_x,
+            "world_y": world_y,
+            "is_underground": is_underground,
+            "group_id": eff_gid,
+            "floor_id": eff_fid,
+            "floor_name": eff_fname,
+            "manual_floor_locked": lock_floor,
+        }))
+    }
+
+    /// Clears any active manual floor lock on the minimap tracker.
+    pub fn clear_manual_floor_lock(&self) -> bool {
+        let cleared = {
+            let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_mut()
+                .is_some_and(|(tr, _)| tr.clear_manual_floor_lock())
+        };
+        if cleared {
+            self.server.broadcast(
+                json!({
+                    "type": "MANUAL_FLOOR_LOCK_UPDATED",
+                    "locked": false,
+                }),
+                false,
+                false,
+            );
+            self.nav_flash(
+                "hud.flash.manual_floor_unlocked",
+                HudPalette::Info,
+                2.0,
+                &[],
+            );
+        }
+        cleared
     }
 
     pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
@@ -3429,6 +3631,21 @@ impl AppState {
         }
         let (map_id, pins) = parse_radar_pins_payload(payload);
         *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) = Some((map_id, Arc::new(pins)));
+    }
+
+    /// Pre-warms overlapping underground floor PNGs asynchronously around `(world_x, world_y)`
+    /// regardless of whether Radar is active so post-M-Map/manual floor checks have overlays ready.
+    pub fn prefetch_underground_overlays_around(&self, map_id: i32, world_x: f64, world_y: f64) {
+        if !world_x.is_finite() || !world_y.is_finite() {
+            return;
+        }
+        for rec in self
+            .maps_db
+            .find_overlapping_floors(map_id, world_x, world_y, 120.0)
+        {
+            let spec = format!("{}:{}", rec.group_id, rec.floor_id);
+            let _ = self.ug_provider.get_overlay_bytes(map_id, &spec, true);
+        }
     }
 
     pub fn prefetch_radar_tiles_around(&self, map_id: i32, world_x: f64, world_y: f64) {
