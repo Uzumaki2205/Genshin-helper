@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -244,11 +246,51 @@ jobs:
             ${{ github.workspace }}/dist/installer/GenshinHelper-Firefox-v*.xpi
             ${{ github.workspace }}/dist/installer/SHA256SUMS.txt
 
+      - name: Prepare GitHub Release Notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $Tag = $env:GITHUB_REF_NAME
+          $OutPath = "dist/installer/RELEASE_NOTES.md"
+          $NotesFile = ".github/release-notes/$Tag.md"
+          if (Test-Path -LiteralPath $NotesFile) {
+            Copy-Item -LiteralPath $NotesFile -Destination $OutPath -Force
+            Write-Host "Using authored release notes: $NotesFile"
+            exit 0
+          }
+          $PrevTag = (git describe --tags --abbrev=0 "$Tag^" 2>$null)
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($PrevTag)) {
+            $PrevTag = ""
+            $Commits = @(git log -n 30 --no-merges --pretty=format:"- %s (%h)")
+          } else {
+            $PrevTag = $PrevTag.Trim()
+            $Commits = @(git log "$PrevTag..$Tag" --no-merges --pretty=format:"- %s (%h)")
+          }
+          $Lines = [System.Collections.Generic.List[string]]::new()
+          $Lines.Add("## Genshin-Helper $Tag")
+          $Lines.Add("")
+          if ($Commits.Count -gt 0) {
+            $Lines.Add("### Changes")
+            $Lines.Add("")
+            foreach ($Line in $Commits) {
+              if (-not [string]::IsNullOrWhiteSpace($Line)) { $Lines.Add($Line) }
+            }
+          } else {
+            $Lines.Add("Automated release build for ``$Tag``.")
+          }
+          if ($PrevTag) {
+            $Lines.Add("")
+            $Lines.Add("**Full Changelog**: https://github.com/${{ github.repository }}/compare/$PrevTag...$Tag")
+          }
+          [System.IO.File]::WriteAllLines($OutPath, $Lines, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Generated fallback release notes from commits ($($Commits.Count) commit(s), prev=$PrevTag)."
+
       - name: Publish GitHub Release (Setup.exe + signed .xpi + SHA256SUMS.txt)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: Genshin-Helper ${{ github.ref_name }}
+          body_path: dist/installer/RELEASE_NOTES.md
+          generate_release_notes: false
           files: |
             dist/installer/GenshinHelper-Setup-v*.exe
             dist/installer/GenshinHelper-Firefox-v*.xpi

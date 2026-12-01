@@ -232,6 +232,8 @@ SKIP_SCAN_PATHS = {
     "scripts/bump_version.py",
 }
 
+SKIP_SCAN_PREFIXES = (".github/release-notes/",)
+
 SKIP_SCAN_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".ico", ".gif", ".bmp",
     ".zip", ".xpi", ".exe", ".dll", ".pdb", ".npz", ".mp4", ".mkv", ".wav",
@@ -299,7 +301,7 @@ def _collect_repo_text_files(repo_root: Path) -> list[Path]:
             out: list[Path] = []
             for rel in res.stdout.splitlines():
                 rel_norm = rel.strip().replace("\\", "/")
-                if not rel_norm or rel_norm in SKIP_SCAN_PATHS:
+                if not rel_norm or rel_norm in SKIP_SCAN_PATHS or rel_norm.startswith(SKIP_SCAN_PREFIXES):
                     continue
                 p = repo_root / rel_norm
                 if p.is_file() and p.suffix.lower() not in SKIP_SCAN_EXTS:
@@ -312,7 +314,7 @@ def _collect_repo_text_files(repo_root: Path) -> list[Path]:
         rel_norm = p.relative_to(repo_root).as_posix()
         if rel_norm.startswith((".git/", "dist/", "data/", "scratch/", ".venv/", "rust/target/")):
             continue
-        if rel_norm in SKIP_SCAN_PATHS or p.suffix.lower() in SKIP_SCAN_EXTS:
+        if rel_norm in SKIP_SCAN_PATHS or rel_norm.startswith(SKIP_SCAN_PREFIXES) or p.suffix.lower() in SKIP_SCAN_EXTS:
             continue
         out.append(p)
     return out
