@@ -11,6 +11,16 @@
               "strict_min_version": "140.0"
             }
           }
+        },
+        {
+          "version": "5.8.5",
+          "update_link": "https://github.com/tuanminh26596/Genshin-helper/releases/download/v5.8.5/GenshinHelper-Firefox-v5.8.5.xpi",
+          "update_hash": "sha256:54930de1c06184c788d61c3ba96ce5660578b2f31ce92bf964c23afc4a993946",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "140.0"
+            }
+          }
         }
       ]
     }
