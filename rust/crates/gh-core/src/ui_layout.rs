@@ -8,6 +8,94 @@ use serde::{Deserialize, Serialize};
 pub const REF_CANVAS_W: u32 = 1920;
 pub const REF_CANVAS_H: u32 = 1080;
 pub const REF_ASPECT_16_9: f64 = 1920.0 / 1080.0;
+pub const REF_MMAP_W: f64 = 2560.0;
+pub const REF_MMAP_H: f64 = 1440.0;
+
+/// Uniform Unity CanvasScaler (`2560x1440 Expand`) scale factor: `min(w / 2560, h / 1440)`.
+#[inline]
+pub fn ui_scale_1440(w: usize, h: usize) -> f64 {
+    (w.max(1) as f64 / REF_MMAP_W).min(h.max(1) as f64 / REF_MMAP_H)
+}
+
+/// Inverse of [`ui_scale_1440`] for mapping screen-space lengths/scales back to 1440p reference.
+#[inline]
+pub fn inv_ui_scale_1440(w: usize, h: usize) -> f64 {
+    1.0 / ui_scale_1440(w, h).max(1e-9)
+}
+
+/// 9-point Unity CanvasScaler anchor for resolving reference-space ROIs onto arbitrary aspects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor9 {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MidLeft,
+    Center,
+    MidRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+/// Reference-resolution ROI plus a 9-point anchor (`ADAPT_IDEA` from BetterGI `ReferenceRect`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReferenceRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub anchor: Anchor9,
+}
+
+impl ReferenceRect {
+    /// Resolves this ROI from `(ref_w, ref_h)` to clamped `(x0, y0, x1, y1)` in `(frame_w, frame_h)`.
+    pub fn resolve_in_frame(
+        &self,
+        frame_w: usize,
+        frame_h: usize,
+        ref_w: f64,
+        ref_h: f64,
+    ) -> (usize, usize, usize, usize) {
+        if frame_w == 0 || frame_h == 0 || ref_w <= 0.0 || ref_h <= 0.0 {
+            return (0, 0, 0, 0);
+        }
+        let scale = (frame_w as f64 / ref_w).min(frame_h as f64 / ref_h);
+        let ex_w = (frame_w as f64 - ref_w * scale).max(0.0);
+        let ex_h = (frame_h as f64 - ref_h * scale).max(0.0);
+        let ox = match self.anchor {
+            Anchor9::TopLeft | Anchor9::MidLeft | Anchor9::BottomLeft => 0.0,
+            Anchor9::TopCenter | Anchor9::Center | Anchor9::BottomCenter => 0.5 * ex_w,
+            Anchor9::TopRight | Anchor9::MidRight | Anchor9::BottomRight => ex_w,
+        };
+        let oy = match self.anchor {
+            Anchor9::TopLeft | Anchor9::TopCenter | Anchor9::TopRight => 0.0,
+            Anchor9::MidLeft | Anchor9::Center | Anchor9::MidRight => 0.5 * ex_h,
+            Anchor9::BottomLeft | Anchor9::BottomCenter | Anchor9::BottomRight => ex_h,
+        };
+        let x0 = ((ox + self.x * scale).round_ties_even() as isize).clamp(0, frame_w as isize) as usize;
+        let y0 = ((oy + self.y * scale).round_ties_even() as isize).clamp(0, frame_h as isize) as usize;
+        let x1 = ((ox + (self.x + self.width) * scale).round_ties_even() as isize)
+            .clamp(x0 as isize, frame_w as isize) as usize;
+        let y1 = ((oy + (self.y + self.height) * scale).round_ties_even() as isize)
+            .clamp(y0 as isize, frame_h as isize) as usize;
+        (x0, y0, x1, y1)
+    }
+}
+
+/// Physical horizontal HUD safe-area inset in pixels for ultrawide (`> 16:9`) viewports.
+pub fn ultrawide_hud_inset_x_px(frame_w: usize, frame_h: usize) -> f64 {
+    if frame_w == 0 || frame_h == 0 {
+        return 0.0;
+    }
+    let aspect = frame_w as f64 / frame_h as f64;
+    if aspect <= REF_ASPECT_16_9 + 1e-6 {
+        return 0.0;
+    }
+    let s = frame_h as f64 / REF_CANVAS_H as f64;
+    let cw_exact = frame_w as f64 / s;
+    let inset_canvas = ultrawide_hud_inset_x_canvas(aspect, cw_exact);
+    inset_canvas as f64 * s
+}
 
 /// Ultrawide (>16:9) horizontal HUD safe-area inset ratio per extra reference-canvas pixel
 /// beyond 16:9 (`REF_CANVAS_W = 1920`).
@@ -98,6 +186,19 @@ pub struct UiLayout {
     pub uid_rect_canvas: RectI32,
     pub uid_rect: RectI32,
     pub uid_maybe_rect: RectI32,
+}
+
+impl UiLayout {
+    /// Horizontal HUD safe-area inset in `1080p` reference-canvas pixels (`0` on `<= 16:9`).
+    #[inline]
+    pub fn hud_inset_x_canvas(&self) -> i32 {
+        let base_x = if self.is_gamepad {
+            MINIMAP_RECT_GAMEPAD_1080P.x
+        } else {
+            MINIMAP_RECT_DESKTOP_1080P.x
+        };
+        (self.minimap_rect_canvas.x - base_x).max(0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -362,6 +463,122 @@ pub fn detect_hdr_clipping(frame: FrameView<'_>) -> HdrClippingReport {
         p95,
         white_ratio,
     }
+}
+
+/// Detects uniform letterbox / pillarbox black bars (`>= 8 px`) along the 4 edges of `frame`
+/// (adapted from MIT `Sallee1/cvAutotrack@8bf622a`). Returns `None` when full-bleed or dark/loading.
+pub fn detect_black_borders(frame: FrameView<'_>) -> Option<RectI32> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let ch = frame.format.channels();
+    if w < 320 || h < 200 || frame.stride < w * ch {
+        return None;
+    }
+    let required_bytes = (h - 1)
+        .saturating_mul(frame.stride)
+        .saturating_add(w.saturating_mul(ch));
+    if frame.data.len() < required_bytes {
+        return None;
+    }
+
+    let max_ch = |y: usize, x: usize| -> u8 {
+        let off = y * frame.stride + x * ch;
+        match frame.format {
+            PixelFormat::Gray8 => frame.data[off],
+            PixelFormat::Bgr8 => frame.data[off].max(frame.data[off + 1]).max(frame.data[off + 2]),
+            PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                frame.data[off].max(frame.data[off + 1]).max(frame.data[off + 2])
+            }
+        }
+    };
+
+    const DARK_THR: u8 = 16;
+    const MIN_BAR: usize = 8;
+    const FRACS: [f64; 5] = [0.15, 0.35, 0.50, 0.65, 0.85];
+
+    let detect_edge = |is_horizontal: bool, from_end: bool| -> usize {
+        let axis_len = if is_horizontal { w } else { h };
+        let orth_len = if is_horizontal { h } else { w };
+        let max_d = (axis_len * 22 / 100).max(MIN_BAR);
+        if max_d < MIN_BAR {
+            return 0;
+        }
+        let mut depths = [0usize; 5];
+        for (si, &f) in FRACS.iter().enumerate() {
+            let orth = ((orth_len as f64 * f) as usize).min(orth_len - 1);
+            // Fast check of first MIN_BAR pixels so full-bleed frames exit in <= 40 reads.
+            let mut hit = None;
+            for d in 0..max_d {
+                let idx = if from_end { axis_len - 1 - d } else { d };
+                let val = if is_horizontal {
+                    max_ch(orth, idx)
+                } else {
+                    max_ch(idx, orth)
+                };
+                if val > DARK_THR {
+                    hit = Some(d);
+                    break;
+                }
+            }
+            let d = hit.unwrap_or(max_d);
+            if d < MIN_BAR {
+                return 0;
+            }
+            depths[si] = d;
+        }
+        let min_d = depths.iter().copied().min().unwrap_or(0);
+        let max_seen = depths.iter().copied().max().unwrap_or(0);
+        if min_d >= MIN_BAR && max_seen.saturating_sub(min_d) <= 2 {
+            min_d
+        } else {
+            0
+        }
+    };
+
+    let left = detect_edge(true, false);
+    let right = detect_edge(true, true);
+    let top = detect_edge(false, false);
+    let bottom = detect_edge(false, true);
+
+    if left < MIN_BAR && right < MIN_BAR && top < MIN_BAR && bottom < MIN_BAR {
+        return None;
+    }
+
+    let x0 = left;
+    let x1 = w.saturating_sub(right);
+    let y0 = top;
+    let y1 = h.saturating_sub(bottom);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let act_w = x1 - x0;
+    let act_h = y1 - y0;
+    if (act_w as f64) < (w as f64 * 0.60) || (act_h as f64) < (h as f64 * 0.60) {
+        return None;
+    }
+
+    // Reject blank / dark loading screens using 5 interior probe points.
+    let cx = x0 + act_w / 2;
+    let cy = y0 + act_h / 2;
+    let dx = (act_w / 6).max(1);
+    let dy = (act_h / 6).max(1);
+    let probes = [
+        (cx, cy),
+        (cx.saturating_sub(dx), cy),
+        ((cx + dx).min(x1 - 1), cy),
+        (cx, cy.saturating_sub(dy)),
+        (cx, (cy + dy).min(y1 - 1)),
+    ];
+    if !probes.iter().any(|&(px, py)| max_ch(py, px) > 24) {
+        return None;
+    }
+
+    Some(RectI32 {
+        x: x0 as i32,
+        y: y0 as i32,
+        width: act_w as i32,
+        height: act_h as i32,
+    })
 }
 
 /// Builds Unity borderless windowed command-line arguments without altering game files.
@@ -985,5 +1202,99 @@ mod tests {
                 assert!(uh >= lay.paimon_rect.y + lay.paimon_rect.height);
             }
         }
+    }
+
+    #[test]
+    fn ui_scale_and_reference_rect_handle_non_16_9_resolutions() {
+        assert!((ui_scale_1440(2560, 1440) - 1.0).abs() < 1e-12);
+        assert!((ui_scale_1440(1920, 1080) - 0.75).abs() < 1e-12);
+        assert!((ui_scale_1440(3440, 1440) - 1.0).abs() < 1e-12);
+        assert!((ui_scale_1440(2560, 1080) - 0.75).abs() < 1e-12);
+        assert!((ui_scale_1440(5120, 1440) - 1.0).abs() < 1e-12);
+        assert!((ui_scale_1440(1920, 1200) - 0.75).abs() < 1e-12);
+        assert!((ui_scale_1440(1600, 1200) - 0.625).abs() < 1e-12);
+        assert!((inv_ui_scale_1440(3440, 1440) - 1.0).abs() < 1e-12);
+
+        let br = ReferenceRect {
+            x: 1843.0,
+            y: 1267.0,
+            width: 614.0,
+            height: 115.0,
+            anchor: Anchor9::BottomRight,
+        };
+        assert_eq!(br.resolve_in_frame(2560, 1440, 2560.0, 1440.0), (1843, 1267, 2457, 1382));
+        // 3440x1440 adds +880 px horizontally to Right-anchored rects.
+        assert_eq!(br.resolve_in_frame(3440, 1440, 2560.0, 1440.0), (2723, 1267, 3337, 1382));
+        // 1920x1200 adds +120 px vertically to Bottom-anchored rects after 0.75x scaling.
+        assert_eq!(br.resolve_in_frame(1920, 1200, 2560.0, 1440.0), (1382, 1070, 1843, 1156));
+
+        let ml = ReferenceRect {
+            x: 31.0,
+            y: 316.0,
+            width: 128.0,
+            height: 662.0,
+            anchor: Anchor9::MidLeft,
+        };
+        assert_eq!(ml.resolve_in_frame(2560, 1440, 2560.0, 1440.0), (31, 316, 159, 978));
+        assert_eq!(ml.resolve_in_frame(1920, 1200, 2560.0, 1440.0), (23, 297, 119, 794));
+
+        assert_eq!(compute_ui_layout(1920, 1080, false).unwrap().hud_inset_x_canvas(), 0);
+        assert_eq!(compute_ui_layout(2560, 1080, false).unwrap().hud_inset_x_canvas(), 72);
+        assert_eq!(compute_ui_layout(3440, 1440, false).unwrap().hud_inset_x_canvas(), 74);
+    }
+
+    #[test]
+    fn detect_black_borders_identifies_pillarbox_and_letterbox_without_false_positives() {
+        // 1. Full-bleed non-dark frame -> None
+        let mut full = FrameBuf::new_zeroed(640, 360, PixelFormat::Bgr8);
+        full.data.fill(80);
+        assert_eq!(detect_black_borders(full.as_view()), None);
+
+        // 2. All-black loading frame -> None
+        let black = FrameBuf::new_zeroed(640, 360, PixelFormat::Bgr8);
+        assert_eq!(detect_black_borders(black.as_view()), None);
+
+        // 3. Pillarbox (40px left, 40px right black bars)
+        let mut pb = FrameBuf::new_zeroed(640, 360, PixelFormat::Bgr8);
+        for y in 0..360usize {
+            for x in 40..600usize {
+                let off = y * pb.stride + x * 3;
+                pb.data[off] = 90;
+                pb.data[off + 1] = 100;
+                pb.data[off + 2] = 110;
+            }
+        }
+        assert_eq!(
+            detect_black_borders(pb.as_view()),
+            Some(RectI32 {
+                x: 40,
+                y: 0,
+                width: 560,
+                height: 360,
+            })
+        );
+
+        // 4. Letterbox (24px top & bottom black bars)
+        let mut lb = FrameBuf::new_zeroed(640, 360, PixelFormat::Gray8);
+        for y in 24..336usize {
+            lb.data[y * lb.stride..y * lb.stride + 640].fill(95);
+        }
+        assert_eq!(
+            detect_black_borders(lb.as_view()),
+            Some(RectI32 {
+                x: 0,
+                y: 24,
+                width: 640,
+                height: 312,
+            })
+        );
+
+        // 5. Dark left corner but bright left edge mid-way -> None
+        let mut corner_dark = FrameBuf::new_zeroed(640, 360, PixelFormat::Gray8);
+        corner_dark.data.fill(90);
+        for y in 0..100usize {
+            corner_dark.data[y * corner_dark.stride..y * corner_dark.stride + 40].fill(0);
+        }
+        assert_eq!(detect_black_borders(corner_dark.as_view()), None);
     }
 }

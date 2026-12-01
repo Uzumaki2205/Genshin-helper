@@ -347,8 +347,13 @@ impl MMapViewEngine {
         let (seq, stable, mut out) = {
             let mut tr = self.shared.tracker.lock().unwrap_or_else(|e| e.into_inner());
             let map_id = tr.output().transform.map_or(map_fallback, |t| t.map_id);
-            let reading = ZoomSliderDetector::get_map_scale(slider, map_id, bgr.dim().1)
-                .map(|scale| SliderScale { map_id, scale });
+            let reading = ZoomSliderDetector::get_map_scale_for_dims(
+                slider,
+                map_id,
+                bgr.dim().1,
+                bgr.dim().0,
+            )
+            .map(|scale| SliderScale { map_id, scale });
             let seq = tr.on_frame(bgr, reading, cursor);
             (seq, tr.frame_is_stable(), tr.output())
         };

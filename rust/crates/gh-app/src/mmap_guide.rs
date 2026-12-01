@@ -226,7 +226,12 @@ pub fn compute_guide_scene(inp: &GuideInput<'_>) -> Option<MMapGuideScene> {
 
     let safe = frac_rect(SAFE, w, h);
     let sec_px = (sec_box[2] - sec_box[0]).max(sec_box[3] - sec_box[1]);
-    let scale_1440 = v.scale * h / 1440.0 / map_scale_multiplier(v.map_id).max(1e-6);
+    let scale_1440 = v.scale
+        * gh_core::ui_layout::ui_scale_1440(
+            inp.game_rect.width as usize,
+            inp.game_rect.height as usize,
+        )
+        / map_scale_multiplier(v.map_id).max(1e-6);
     let zoomed_in = sec_px >= TELEPORT_MIN_SECTION_FRAC * h || scale_1440 <= TELEPORT_MAX_SCALE_1440;
     let anchor = sec.anchor_teleport.as_ref().map(|a| (a, to_screen(a.lat, a.lng)));
     let (scx, scy) = center(sec_box);

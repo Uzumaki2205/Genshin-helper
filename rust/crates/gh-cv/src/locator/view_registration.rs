@@ -139,22 +139,39 @@ impl MapLocator {
     /// Registers the displayed M-Map view with explicit [`ViewOptions`].
     pub fn locate_view_with(
         &self,
-        frame_bgr: ArrayView3<'_, u8>,
+        raw_frame: ArrayView3<'_, u8>,
         slider_res_override: Option<&ZoomSliderResult>,
         hint: ViewHint,
         opts: ViewOptions,
     ) -> Option<ViewRegistration> {
-        let (h, w, c) = frame_bgr.dim();
-        if h == 0 || w == 0 || c < 3 || self.db.maps.is_empty() {
+        let (rh, rw, rc) = raw_frame.dim();
+        if rh == 0 || rw == 0 || rc < 3 || self.db.maps.is_empty() {
             return None;
         }
+        let (frame_bgr, off_x, off_y, eff_slider) =
+            if let Some(act) = crate::detect_black_borders_bgr(raw_frame)
+                && (act.x > 0 || act.y > 0 || act.width < rw as i32 || act.height < rh as i32)
+            {
+                let x0 = (act.x.max(0) as usize).min(rw);
+                let y0 = (act.y.max(0) as usize).min(rh);
+                let x1 = ((act.x + act.width).max(0) as usize).min(rw);
+                let y1 = ((act.y + act.height).max(0) as usize).min(rh);
+                if y1 > y0 && x1 > x0 {
+                    (raw_frame.slice(s![y0..y1, x0..x1, ..]), x0 as f64, y0 as f64, None)
+                } else {
+                    (raw_frame, 0.0, 0.0, slider_res_override)
+                }
+            } else {
+                (raw_frame, 0.0, 0.0, slider_res_override)
+            };
+        let (h, w, c) = frame_bgr.dim();
         let bgr3 = if c > 3 {
             frame_bgr.slice(s![.., .., 0..3])
         } else {
             frame_bgr
         };
         let n_px = h * w;
-        LOCATOR_IMG_SCRATCH.with(|cell| {
+        let mut reg = LOCATOR_IMG_SCRATCH.with(|cell| {
             let mut im = cell.borrow_mut();
             if im.hsv_buf.len() < n_px * 3 {
                 im.hsv_buf.resize(n_px * 3, 0);
@@ -168,8 +185,13 @@ impl MapLocator {
             fill_hsv_and_gray_into(frame_bgr, hsv_s, gray_s);
             let hsv = ArrayView3::from_shape((h, w, 3), &*hsv_s).ok()?;
             let frame_gray = ArrayView2::from_shape((h, w), &*gray_s).ok()?;
-            self.locate_view_inner(bgr3, hsv, frame_gray, slider_res_override, hint, opts)
-        })
+            self.locate_view_inner(bgr3, hsv, frame_gray, eff_slider, hint, opts)
+        })?;
+        if off_x > 0.0 || off_y > 0.0 {
+            reg.tx -= reg.scale * off_x;
+            reg.ty -= reg.scale * off_y;
+        }
+        Some(reg)
     }
 
     fn locate_view_inner(
@@ -193,7 +215,7 @@ impl MapLocator {
             }
         };
         let zoom_t = slider_res.map(|s| s.ratio_t);
-        let known_scale_m2 = ZoomSliderDetector::get_map_scale(slider_res, 2, w);
+        let known_scale_m2 = ZoomSliderDetector::get_map_scale_for_dims(slider_res, 2, w, h);
 
         let candidates =
             self.detect_waypoint_candidates_with_gray(bgr3, None, Some(hsv), Some(frame_gray));
@@ -207,6 +229,7 @@ impl MapLocator {
             ViewHint::Map(mid) => (self.db.maps.contains_key(&mid).then_some(mid), None),
         };
         let is_ug_hint = layer_info.is_underground;
+        let ug_floors = if is_ug_hint { layer_info.total_floors } else { 0 };
 
         let primary_indices = |wps: &[WaypointEntry]| -> Vec<usize> {
             let p: Vec<usize> = wps
@@ -227,9 +250,9 @@ impl MapLocator {
             && t_mid != 2
             && let Some(mdata) = self.db.map(t_mid)
         {
-            let strict_sub = ZoomSliderDetector::get_map_scale(slider_res, t_mid, w);
-            let base_s =
-                strict_sub.unwrap_or_else(|| map_base_scale_cfg(t_mid) * (2560.0 / w as f64));
+            let strict_sub = ZoomSliderDetector::get_map_scale_for_dims(slider_res, t_mid, w, h);
+            let base_s = strict_sub
+                .unwrap_or_else(|| map_base_scale_cfg(t_mid) * inv_ui_scale_1440(w, h));
             let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
             let lims: &[usize] = if candidates.len() > 12 { &[12, 18] } else { &[12] };
             for &lim in lims {
@@ -240,6 +263,7 @@ impl MapLocator {
                     &all_idx,
                     lim,
                     w,
+                    h,
                     base_s,
                     None,
                     None,
@@ -247,6 +271,7 @@ impl MapLocator {
                     strict_sub,
                     Some(frame_gray),
                     is_ug_hint,
+                    ug_floors,
                 ) {
                     best = Some((mdata, inl, sc, t_vec, rmse));
                     break;
@@ -269,7 +294,7 @@ impl MapLocator {
             if opts.translation_votes
                 && let Some(s) = strict_m2
             {
-                votes = self.match_by_translation_votes(&candidates, &m2.waypoints, &prim_idx, s, h);
+                votes = self.match_by_translation_votes_with_dims(&candidates, &m2.waypoints, &prim_idx, s, w, h);
                 if let Some(v) = votes.as_ref()
                     && v.0.len() >= VOTE_ACCEPT_INLIERS
                 {
@@ -291,6 +316,7 @@ impl MapLocator {
                         &major_idx,
                         26,
                         w,
+                        h,
                         base_m2,
                         target_area_id,
                         None,
@@ -298,6 +324,7 @@ impl MapLocator {
                         strict_m2,
                         Some(frame_gray),
                         is_ug_hint,
+                        ug_floors,
                     )
                 {
                     best = Some((m2, inl, sc, t_vec, rmse));
@@ -314,6 +341,7 @@ impl MapLocator {
                         &prim_idx,
                         lim,
                         w,
+                        h,
                         base_m2,
                         target_area_id,
                         None,
@@ -321,6 +349,7 @@ impl MapLocator {
                         strict_m2,
                         Some(frame_gray),
                         is_ug_hint,
+                        ug_floors,
                     ) {
                         best = Some((m2, inl, sc, t_vec, rmse));
                         break;
@@ -337,6 +366,7 @@ impl MapLocator {
                     &all_idx,
                     14,
                     w,
+                    h,
                     base_m2,
                     target_area_id,
                     None,
@@ -344,6 +374,7 @@ impl MapLocator {
                     strict_m2,
                     Some(frame_gray),
                     is_ug_hint,
+                    ug_floors,
                 ) {
                     best = Some((m2, inl, sc, t_vec, rmse));
                 }
@@ -369,7 +400,7 @@ impl MapLocator {
                 let Some(mdata) = self.db.map(mid) else {
                     continue;
                 };
-                let strict_sub = ZoomSliderDetector::get_map_scale(slider_res, mid, w);
+                let strict_sub = ZoomSliderDetector::get_map_scale_for_dims(slider_res, mid, w, h);
                 let base_s = strict_sub.unwrap_or_else(|| map_base_scale_cfg(mid));
                 let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
                 if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
@@ -379,6 +410,7 @@ impl MapLocator {
                     &all_idx,
                     10,
                     w,
+                    h,
                     base_s,
                     None,
                     None,
@@ -386,6 +418,7 @@ impl MapLocator {
                     strict_sub,
                     Some(frame_gray),
                     is_ug_hint,
+                    ug_floors,
                 ) {
                     best = Some((mdata, inl, sc, t_vec, rmse));
                     break;
@@ -400,52 +433,102 @@ impl MapLocator {
             && slider_res.is_some()
             && inl.len() <= 4
         {
+            let inl_len = inl.len();
             let fb_mid = target_map_id
                 .filter(|mid| self.db.maps.contains_key(mid))
                 .unwrap_or(mdata.id);
-            if self.has_terrain_for_map(fb_mid) {
-                let t_sc = if self.has_terrain_for_map(mdata.id) {
-                    self.score_terrain_alignment(
-                        Some(frame_gray),
-                        mdata.id,
-                        sc,
-                        t_vec[0],
-                        t_vec[1],
-                        8,
-                    )
-                } else {
-                    0.0
-                };
-                if t_sc < WEAK_MATCH_TERRAIN_CHECK_THRESH
-                    && let Some(fb_scale) = ZoomSliderDetector::get_map_scale(slider_res, fb_mid, w)
-                    && let Some(alt) =
-                        self.match_zero_waypoint_terrain(frame_gray, fb_mid, fb_scale, target_area_id)
+            let t_sc_opt = if self.has_terrain_for_map(mdata.id) {
+                self.score_terrain_alignment_checked(
+                    Some(frame_gray),
+                    mdata.id,
+                    sc,
+                    t_vec[0],
+                    t_vec[1],
+                    8,
+                )
+            } else {
+                None
+            };
+            let t_sc = t_sc_opt.unwrap_or(0.0);
+            let mut guard_overrode = false;
+            if self.has_terrain_for_map(fb_mid)
+                && t_sc < WEAK_MATCH_TERRAIN_CHECK_THRESH
+                && let Some(fb_scale) =
+                    ZoomSliderDetector::get_map_scale_for_dims(slider_res, fb_mid, w, h)
+                && let Some(alt) =
+                    self.match_zero_waypoint_terrain(frame_gray, fb_mid, fb_scale, target_area_id)
+            {
+                let alt_t = self.score_terrain_alignment(
+                    Some(frame_gray),
+                    fb_mid,
+                    alt.1,
+                    alt.2[0],
+                    alt.2[1],
+                    8,
+                );
+                if should_terrain_guard_override(
+                    inl_len,
+                    mdata.id,
+                    sc,
+                    t_vec,
+                    t_sc,
+                    fb_mid,
+                    alt.1,
+                    alt.2,
+                    alt_t,
+                    w,
+                    h,
+                ) && let Some(fb_mdata) = self.db.map(fb_mid)
                 {
-                    let alt_t = self.score_terrain_alignment(
-                        Some(frame_gray),
-                        fb_mid,
-                        alt.1,
-                        alt.2[0],
-                        alt.2[1],
-                        8,
-                    );
-                    if should_terrain_guard_override(
-                        inl.len(),
-                        mdata.id,
-                        sc,
-                        t_vec,
-                        t_sc,
-                        fb_mid,
-                        alt.1,
-                        alt.2,
-                        alt_t,
-                        w,
-                        h,
-                    ) && let Some(fb_mdata) = self.db.map(fb_mid)
-                    {
-                        terrain_only = alt.0.is_empty();
-                        best = Some((fb_mdata, alt.0, alt.1, alt.2, alt.3));
+                    terrain_only = alt.0.is_empty();
+                    best = Some((fb_mdata, alt.0, alt.1, alt.2, alt.3));
+                    guard_overrode = true;
+                }
+            }
+            if !guard_overrode
+                && inl_len <= 3
+                && t_sc_opt.is_some_and(|v| v < WEAK_MATCH_TERRAIN_REJECT_THRESH)
+            {
+                best = None;
+            }
+        }
+
+        // Underground structural consistency guard parity for view registration.
+        if let Some((mdata, ref inl, sc, t_vec, _)) = best
+            && is_ug_hint
+            && layer_info.total_floors >= 2
+            && inl.len() <= 3
+            && mdata.id == 2
+        {
+            let probe_wx = sc * (w as f64 * 0.5) + t_vec[0];
+            let probe_wy = sc * (h as f64 * 0.5) + t_vec[1];
+            let (has_groups, matched_ug, _) = self.evaluate_underground_consistency(
+                mdata.id,
+                probe_wx,
+                probe_wy,
+                layer_info.total_floors,
+                inl,
+                350.0,
+            );
+            if has_groups && !matched_ug {
+                let mut area_counts: HashMap<i32, usize> = HashMap::new();
+                for &(_, wp) in inl {
+                    if wp.area_id != 0 {
+                        *area_counts.entry(wp.area_id).or_insert(0) += 1;
                     }
+                }
+                let dom_area = area_counts
+                    .into_iter()
+                    .max_by_key(|&(_, c)| c)
+                    .map(|(aid, _)| aid);
+                let scale_dev = known_scale_m2
+                    .map_or(1.0, |ks| (sc - ks).abs() / ks.max(1e-6));
+                let area_override = inl.len() == 3
+                    && target_area_id.is_some()
+                    && dom_area == target_area_id
+                    && scale_dev <= 0.03;
+                if !area_override {
+                    best = None;
                 }
             }
         }
@@ -456,7 +539,8 @@ impl MapLocator {
                 .filter(|mid| self.db.maps.contains_key(mid))
                 .or_else(|| self.db.maps.contains_key(&2).then_some(2));
             if let Some(fb_mid) = fallback_mid
-                && let Some(fb_scale) = ZoomSliderDetector::get_map_scale(slider_res, fb_mid, w)
+                && let Some(fb_scale) =
+                    ZoomSliderDetector::get_map_scale_for_dims(slider_res, fb_mid, w, h)
                 && let Some(res) =
                     self.match_zero_waypoint_terrain(frame_gray, fb_mid, fb_scale, target_area_id)
                 && let Some(mdata) = self.db.map(fb_mid)
@@ -470,7 +554,7 @@ impl MapLocator {
         let mut tx = t_vec[0];
         let mut ty = t_vec[1];
         if !inliers.is_empty() {
-            let scale_ui = h as f64 / 1440.0;
+            let scale_ui = ui_scale_1440(w, h);
             let adj = Self::compensate_inliers_screen_anchors(&inliers, scale_ui);
             if adj.len() >= 2 {
                 if let Some((lsq_s, lsq_tx, lsq_ty, lsq_rmse)) = Self::fit_isometric_lsq(&adj)
@@ -534,6 +618,7 @@ impl MapLocator {
     /// matches to share one area, which lost zoomed-out views spanning area borders. Returns
     /// raw-candidate inlier pairs like the combinatorial matcher (anchor compensation and LSQ
     /// happen afterwards), or `None` without a clear winner.
+    #[cfg(test)]
     pub(super) fn match_by_translation_votes<'a>(
         &self,
         candidates: &[(f64, f64, i32)],
@@ -542,10 +627,23 @@ impl MapLocator {
         scale: f64,
         frame_h: usize,
     ) -> Option<MatchResult<'a>> {
+        let frame_w = (frame_h.max(1) * 16).div_ceil(9);
+        self.match_by_translation_votes_with_dims(candidates, wps, idx, scale, frame_w, frame_h)
+    }
+
+    pub(super) fn match_by_translation_votes_with_dims<'a>(
+        &self,
+        candidates: &[(f64, f64, i32)],
+        wps: &'a [WaypointEntry],
+        idx: &[usize],
+        scale: f64,
+        frame_w: usize,
+        frame_h: usize,
+    ) -> Option<MatchResult<'a>> {
         if candidates.len() < VOTE_MIN_INLIERS || idx.len() < VOTE_MIN_INLIERS || scale.is_nan() || scale <= 0.0 {
             return None;
         }
-        let ui = frame_h as f64 / 1440.0;
+        let ui = ui_scale_1440(frame_w, frame_h);
         let cell = scale * VOTE_CELL_PX_1440 * ui;
         let tol = scale * VOTE_TOL_PX_1440 * ui;
         let offs: Vec<(f64, f64)> = idx.iter().map(|&i| icon_anchor_offset_px(wps[i].label_id, ui)).collect();

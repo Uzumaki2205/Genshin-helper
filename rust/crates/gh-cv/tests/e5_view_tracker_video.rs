@@ -309,7 +309,8 @@ fn measure(video: &Path, segs: &[Segment], fps: f64, w: usize, h: usize, prior: 
         let slider = ZoomSliderDetector::detect_slider(img).filter(|s| s.found && s.ratio_t.is_finite());
         let slider_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let map_for_scale = hint.unwrap_or(2);
-        let slider_scale = ZoomSliderDetector::get_map_scale(slider.as_ref(), map_for_scale, w);
+        let slider_scale =
+            ZoomSliderDetector::get_map_scale_for_dims(slider.as_ref(), map_for_scale, w, h);
         // Same rule as `ViewTracker::on_frame`: ratios only between readings of one map.
         let reading = slider_scale.map(|scale| SliderScale { map_id: map_for_scale, scale });
         let zoom_r = slider_zoom_ratio(last_scale, reading);

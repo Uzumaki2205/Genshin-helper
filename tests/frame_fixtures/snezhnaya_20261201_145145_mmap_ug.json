@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "snezhnaya_20261201_145145_mmap_ug",
+  "description": "Teyvat (Map 2) Area 16 Novokitezhgrad underground M-Map (Group 239 Floor 356 B2) where rmse=4.020>4.0 and 1-hop neighbor bleed into Area 13 Nod-Krai previously false-locked (-10382.6, -3078.3).",
+  "notes": "Copied from local diagnostic report diag_20261201_145145/01_game.png (2560x1440). Ground truth fitted from true waypoints 106197, 106195, 106194 + player arrow at (1282.20, 722.75) with WORLD_ANCHOR_Y_OFFSET=-8.5.",
+  "image": "scratch/frame_fixtures/snezhnaya_20261201_145145.png",
+  "width": 2560,
+  "height": 1440,
+  "is_gamepad": false,
+  "mmap_locate": {
+    "expected_map_id": 2,
+    "expected_world_x": -4922.24,
+    "expected_world_y": -8280.13,
+    "pos_tolerance_w": 40.0,
+    "perturb_seeds": [145145, 245145]
+  }
+}

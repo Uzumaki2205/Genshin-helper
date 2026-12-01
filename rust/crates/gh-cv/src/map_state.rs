@@ -12,6 +12,7 @@ use crate::zoom_slider::{ZoomSliderDetector, ZoomSliderResult};
 use gh_core::assets::resolve_data_asset;
 use gh_core::frame::{FrameView, RectI32};
 use gh_core::npz::NpzArchive;
+use gh_core::ui_layout::{Anchor9, ReferenceRect, ui_scale_1440};
 use ndarray::{Array2, Array3, ArrayView3, s};
 use std::collections::HashMap;
 use std::path::Path;
@@ -336,6 +337,18 @@ impl MapScreenStateMachine {
         if frame_h < 500 {
             return (false, 0.0);
         }
+        self.is_close_x_probe_scaled(close_roi_bgr, frame_h as f64 / 1440.0, threshold)
+    }
+
+    fn is_close_x_probe_scaled(
+        &mut self,
+        close_roi_bgr: Option<ArrayView3<'_, u8>>,
+        scale_ui: f64,
+        threshold: f64,
+    ) -> (bool, f64) {
+        if scale_ui <= 0.1 {
+            return (false, 0.0);
+        }
         let Some(roi) = close_roi_bgr else {
             return (false, 0.0);
         };
@@ -343,7 +356,6 @@ impl MapScreenStateMachine {
         if rh < 4 || rw < 4 || rc < 3 {
             return (false, 0.0);
         }
-        let scale_ui = frame_h as f64 / 1440.0;
         let (_, Some(tpl_close)) = self.get_scaled_anchors(scale_ui) else {
             return (false, 0.0);
         };
@@ -437,8 +449,22 @@ impl MapScreenStateMachine {
     }
 
     pub fn is_map_m_open(&mut self, frame: Option<ArrayView3<'_, u8>>) -> MapOpenCheck {
-        let Some(frame) = frame else {
+        let Some(raw_frame) = frame else {
             return MapOpenCheck::default();
+        };
+        let frame = if let Some(act) = crate::detect_black_borders_bgr(raw_frame) {
+            let (rh, rw, _) = raw_frame.dim();
+            let x0 = (act.x.max(0) as usize).min(rw);
+            let y0 = (act.y.max(0) as usize).min(rh);
+            let x1 = ((act.x + act.width).max(0) as usize).min(rw);
+            let y1 = ((act.y + act.height).max(0) as usize).min(rh);
+            if y1 > y0 && x1 > x0 {
+                raw_frame.slice(s![y0..y1, x0..x1, ..])
+            } else {
+                raw_frame
+            }
+        } else {
+            raw_frame
         };
         let (h, w, c) = frame.dim();
         if h < 500 || w < 800 || c < 3 {
@@ -457,15 +483,21 @@ impl MapScreenStateMachine {
             && match_score >= SLIDER_STRICT_MATCH
             && slider_ccoeff >= SLIDER_CCOEFF_THRESHOLD;
 
-        let scale_ui = h as f64 / 1440.0;
+        let scale_ui = ui_scale_1440(w, h);
         let (tpl_gear, _) = self.get_scaled_anchors(scale_ui);
 
         let mut gear_score = 0.0;
         if let Some(tg) = tpl_gear {
-            let gy0 = (0.88 * h as f64) as usize;
-            let gx1 = (0.09 * w as f64) as usize;
-            if h > gy0 && gx1 > 0 {
-                let gear_roi = frame.slice(s![gy0..h, 0..gx1, ..]);
+            let (gx0, gy0, gx1, gy1) = ReferenceRect {
+                x: 0.0,
+                y: 1267.0,
+                width: 230.0,
+                height: 173.0,
+                anchor: Anchor9::BottomLeft,
+            }
+            .resolve_in_frame(w, h, 2560.0, 1440.0);
+            if gy1 > gy0 && gx1 > gx0 {
+                let gear_roi = frame.slice(s![gy0..gy1, gx0..gx1, ..]);
                 let (gh, gw, gc) = gear_roi.dim();
                 if gh >= 4 && gw >= 4 && gc >= 3 {
                     let roi_3 = if gc > 3 {
@@ -491,11 +523,18 @@ impl MapScreenStateMachine {
             }
         }
 
-        let cy1 = (0.11 * h as f64) as usize;
-        let cx0 = (0.90 * w as f64) as usize;
-        let close_score = if cy1 > 0 && w > cx0 {
-            let close_roi = frame.slice(s![0..cy1, cx0..w, ..]);
-            self.is_close_x_probe(Some(close_roi), h, ANCHOR_THRESHOLD).1
+        let (cx0, cy0, cx1, cy1) = ReferenceRect {
+            x: 2304.0,
+            y: 0.0,
+            width: 256.0,
+            height: 158.0,
+            anchor: Anchor9::TopRight,
+        }
+        .resolve_in_frame(w, h, 2560.0, 1440.0);
+        let close_score = if cy1 > cy0 && cx1 > cx0 {
+            let close_roi = frame.slice(s![cy0..cy1, cx0..cx1, ..]);
+            self.is_close_x_probe_scaled(Some(close_roi), scale_ui, ANCHOR_THRESHOLD)
+                .1
         } else {
             0.0
         };

@@ -9,6 +9,10 @@ use crate::heading360::{
     shortest_angle_delta, wrap_angle_360,
 };
 use crate::image_io::DecodedImage;
+use crate::minimap_clean::{
+    compute_minimap_icon_mask_with_white, compute_radial_cave_interior_mask,
+    deblend_camera_cone_and_vignette_u8,
+};
 use crate::ops::color::{bgr_px_to_gray, bgr_to_gray, bgr_to_hsv, frame_view_to_array3};
 use crate::ops::filters::clahe_u8;
 use crate::ops::flann::{bf_knn_match_l2, lowe_ratio_filter};
@@ -1801,6 +1805,8 @@ pub struct HybridMinimapTracker {
     sift_interframe_budget: usize,
     global_vote_bins: VoteBins,
     global_query_count: usize,
+    global_consec_fails: u32,
+    global_next_allowed_ts: f64,
     last_sift_inliers: usize,
 
     paimon_cache_path: Option<PathBuf>,
@@ -1948,6 +1954,8 @@ impl HybridMinimapTracker {
             sift_interframe_budget: 0,
             global_vote_bins: VoteBins::new(),
             global_query_count: 0,
+            global_consec_fails: 0,
+            global_next_allowed_ts: 0.0,
             last_sift_inliers: 0,
             paimon_cache_path: None,
             has_paimon_tpl: false,
@@ -2664,6 +2672,7 @@ impl HybridMinimapTracker {
     fn compute_pivot_offset_frac(
         is_gp: bool,
         scale_ui: f64,
+        inset_x_canvas: i32,
         cal: (i32, i32),
         crop_xy: (usize, usize),
         crop_wh: (usize, usize),
@@ -2677,7 +2686,7 @@ impl HybridMinimapTracker {
         } else {
             MINIMAP_PIVOT_DESKTOP_1080P
         };
-        let piv_x_edge = piv_x_1080 * scale_ui + cal.0 as f64;
+        let piv_x_edge = (piv_x_1080 + inset_x_canvas as f64) * scale_ui + cal.0 as f64;
         let piv_y_edge = piv_y_1080 * scale_ui + cal.1 as f64;
         let crop_cx_edge = crop_xy.0 as f64 + 0.5 * mw as f64;
         let crop_cy_edge = crop_xy.1 as f64 + 0.5 * mh as f64;
@@ -2882,6 +2891,8 @@ impl HybridMinimapTracker {
         self.sift_interframe_budget = 0;
         self.global_vote_bins.clear();
         self.global_query_count = 0;
+        self.global_consec_fails = 0;
+        self.global_next_allowed_ts = 0.0;
         self.last_sift_inliers = 0;
         self.stationary_settled = true;
         self.cone_sector_ref = None;
@@ -2981,6 +2992,8 @@ impl HybridMinimapTracker {
             self.pause_start_ts = Some(ts);
             self.global_vote_bins.clear();
             self.global_query_count = 0;
+            self.global_consec_fails = 0;
+            self.global_next_allowed_ts = 0.0;
         }
         if let Some(ps) = self.pause_start_ts
             && (ts - ps) >= 1.2
@@ -3036,6 +3049,8 @@ impl HybridMinimapTracker {
         self.pending_layer_score = 0;
         self.global_vote_bins.clear();
         self.global_query_count = 0;
+        self.global_consec_fails = 0;
+        self.global_next_allowed_ts = 0.0;
         self.cone_sector_ref = None;
         self.cone_sector_prev = None;
         self.cone_static_streak = 0;
@@ -3111,6 +3126,50 @@ impl HybridMinimapTracker {
             );
         }
         mask
+    }
+
+    fn prepare_minimap_clean_mask(
+        mm_bgr: Option<ArrayView3<'_, u8>>,
+        tpl_sz: usize,
+        pre_rotate_cw_deg: f64,
+        include_white_icons: bool,
+        include_cave_border: bool,
+    ) -> Option<Array2<u8>> {
+        let bgr = mm_bgr?;
+        if tpl_sz < 16 || bgr.dim().2 < 3 {
+            return None;
+        }
+        let mut combined =
+            compute_minimap_icon_mask_with_white(bgr, tpl_sz, include_white_icons);
+        if include_cave_border
+            && let Some((cave_m, hit_frac)) = compute_radial_cave_interior_mask(bgr, tpl_sz)
+            && hit_frac >= 0.25
+        {
+            for (dst, &cv) in combined.iter_mut().zip(cave_m.iter()) {
+                if cv == 0 {
+                    *dst = 0;
+                }
+            }
+        }
+        if pre_rotate_cw_deg.abs() > 0.25 {
+            let m_rot = get_rotation_matrix_2d(
+                ((tpl_sz - 1) as f64 * 0.5, (tpl_sz - 1) as f64 * 0.5),
+                -pre_rotate_cw_deg,
+                1.0,
+            );
+            if let Ok(rot) = warp_affine_u8(
+                combined.view(),
+                &m_rot,
+                tpl_sz,
+                tpl_sz,
+                Interpolation::Nearest,
+                false,
+                BorderMode::Constant(255.0),
+            ) {
+                combined = rot;
+            }
+        }
+        Some(combined)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4339,6 +4398,7 @@ impl HybridMinimapTracker {
         span_world: f64,
         search_rad_w: f64,
         eff_cone: Option<f64>,
+        clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
     ) -> Option<(f64, f64, f64)> {
         let (cell_ox, cell_oy, eff_ppu, tpl_sz, x0, y0, roi_edge) = {
             let cell = &mut self.cell_cache[cell_idx].1;
@@ -4382,6 +4442,25 @@ impl HybridMinimapTracker {
         let tpl_edge = sobel_magnitude_u8_f32(tpl_mm.view()).ok()?;
 
         let mut mask = self.get_cone_masked_annulus(tpl_sz, eff_cone, 50.0);
+        if let Some((bgr, pre_rot, is_ug)) = clean_src
+            && let Some(clean_m) =
+                Self::prepare_minimap_clean_mask(Some(bgr), tpl_sz, pre_rot, false, is_ug)
+        {
+            let pre_cnt = mask.iter().filter(|&&v| v > 0).count();
+            let surv_cnt = mask
+                .iter()
+                .zip(clean_m.iter())
+                .filter(|&(&m, &c)| m > 0 && c > 0)
+                .count();
+            let min_surv_frac = if is_ug { 0.55 } else { 0.70 };
+            if pre_cnt > 0 && (surv_cnt as f64) >= (pre_cnt as f64 * min_surv_frac) {
+                for (m, &c) in mask.iter_mut().zip(clean_m.iter()) {
+                    if c == 0 {
+                        *m = 0;
+                    }
+                }
+            }
+        }
         let mut base_cnt = 0usize;
         let mut non_bright_cnt = 0usize;
         for y in 0..tpl_sz {
@@ -4462,9 +4541,11 @@ impl HybridMinimapTracker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn match_sobel_fast(
+    fn match_sobel_fast_clean(
         &mut self,
         mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
+        is_ug: bool,
         cell_idx: usize,
         anchor_x: f64,
         anchor_y: f64,
@@ -4501,6 +4582,7 @@ impl HybridMinimapTracker {
         };
 
         let eff_cone = exclude_cone_cw_deg.map(|c| wrap_angle_360(c + pre_rotate_cw_deg));
+        let clean_src = mm_bgr.map(|b| (b, pre_rotate_cw_deg, is_ug));
         let (mut best_wx, mut best_wy, mut best_corr) = self.run_sobel_stage(
             mm_work,
             cell_idx,
@@ -4510,6 +4592,7 @@ impl HybridMinimapTracker {
             span_world,
             search_rad_w,
             eff_cone,
+            clean_src,
         )?;
 
         // Stage 2: Coarse-to-fine refinement directly on native `cell.sobel` (0.50 ppu in open
@@ -4525,6 +4608,7 @@ impl HybridMinimapTracker {
                 span_world,
                 fine_rad_w,
                 eff_cone,
+                clean_src,
             ) && (fwx - best_wx).hypot(fwy - best_wy) <= (6.0 / ppu.max(0.1))
                 && fcorr >= best_corr * 0.75
             {
@@ -4753,6 +4837,7 @@ impl HybridMinimapTracker {
         &mut self,
         tpl_sz: usize,
         cone_excl: Option<f64>,
+        icon_bgr: Option<(ArrayView3<'_, u8>, f64)>,
     ) -> (Vec<bool>, Vec<bool>) {
         let c = (tpl_sz.saturating_sub(1)) as f64 * 0.5;
         let r_max = tpl_sz as f64 * 0.5;
@@ -4764,6 +4849,24 @@ impl HybridMinimapTracker {
                 let rr = dx.hypot(dy) / r_max;
                 if (0.16..=0.88).contains(&rr) {
                     base_ann[y * tpl_sz + x] = true;
+                }
+            }
+        }
+        if let Some((bgr, rot_deg)) = icon_bgr
+            && let Some(icon_m) =
+                Self::prepare_minimap_clean_mask(Some(bgr), tpl_sz, rot_deg, false, false)
+        {
+            let pre_cnt = base_ann.iter().filter(|&&b| b).count();
+            let surv_cnt = base_ann
+                .iter()
+                .zip(icon_m.iter())
+                .filter(|&(&b, &m)| b && m > 0)
+                .count();
+            if pre_cnt > 0 && (surv_cnt as f64) >= (pre_cnt as f64 * 0.65) {
+                for (b, &m) in base_ann.iter_mut().zip(icon_m.iter()) {
+                    if m == 0 {
+                        *b = false;
+                    }
                 }
             }
         }
@@ -4800,6 +4903,7 @@ impl HybridMinimapTracker {
         surf: ArrayView2<'_, u8>,
         base_ann: &[bool],
         cone_ann: &[bool],
+        cone_excl: Option<f64>,
         map_id: i32,
         floor_id: i32,
         group_id: Option<i32>,
@@ -4938,15 +5042,29 @@ impl HybridMinimapTracker {
         else {
             return FloorScoreOutcome::Unavailable;
         };
-        let Some((in_zncc, in_l1, _)) =
+        let Some((in_zncc_raw, in_l1, _)) =
             Self::masked_zncc_and_l1_u8(mm_t, fg.view(), mask_in)
         else {
             return FloorScoreOutcome::Unavailable;
         };
-        let surf_in_zncc = if has_surf {
-            Self::masked_zncc_and_l1_u8(mm_t, surf, mask_in).map_or(0.0, |(z, _, _)| z)
+        let (in_zncc, surf_in_zncc) = if !use_cone_for_in && cone_excl.is_some() {
+            let mm_in_deblended = deblend_camera_cone_and_vignette_u8(mm_t, cone_excl);
+            let z_fg = Self::masked_zncc_and_l1_u8(mm_in_deblended.view(), fg.view(), mask_in)
+                .map_or(in_zncc_raw, |(z, _, _)| z);
+            let z_surf = if has_surf {
+                Self::masked_zncc_and_l1_u8(mm_in_deblended.view(), surf, mask_in)
+                    .map_or(0.0, |(z, _, _)| z)
+            } else {
+                0.0
+            };
+            (z_fg, z_surf)
         } else {
-            0.0
+            let z_surf = if has_surf {
+                Self::masked_zncc_and_l1_u8(mm_t, surf, mask_in).map_or(0.0, |(z, _, _)| z)
+            } else {
+                0.0
+            };
+            (in_zncc_raw, z_surf)
         };
 
         let eligible_from_surface = full_zncc >= 0.35
@@ -4974,6 +5092,7 @@ impl HybridMinimapTracker {
     fn score_ug_floor_at_span(
         &mut self,
         mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
         map_id: i32,
         fid: i32,
         wx: f64,
@@ -4981,14 +5100,19 @@ impl HybridMinimapTracker {
         span_w: f64,
         cone_mask_opt: Option<f64>,
     ) -> FloorScoreOutcome {
-        let mm_rot_owned;
-        let mm_work = if self.minimap_mode == MinimapMode::FollowView
+        let rot_deg = if self.minimap_mode == MinimapMode::FollowView
             && self.map_rotation_deg.abs() > 0.5
         {
+            self.map_rotation_deg
+        } else {
+            0.0
+        };
+        let mm_rot_owned;
+        let mm_work = if rot_deg.abs() > 0.5 {
             let (mh, mw) = mm_gray.dim();
             let m_rot = get_rotation_matrix_2d(
                 ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
-                -self.map_rotation_deg,
+                -rot_deg,
                 1.0,
             );
             mm_rot_owned = warp_affine_u8(
@@ -5011,7 +5135,8 @@ impl HybridMinimapTracker {
         let Ok(mm_t) = resize_u8(mm_work, tpl_sz, tpl_sz, Interpolation::Area) else {
             return FloorScoreOutcome::Unavailable;
         };
-        let (base_ann, cone_ann) = self.build_floor_annulus_masks(tpl_sz, cone_mask_opt);
+        let icon_bgr = mm_bgr.map(|b| (b, rot_deg));
+        let (base_ann, cone_ann) = self.build_floor_annulus_masks(tpl_sz, cone_mask_opt, icon_bgr);
         let (has_surf, surf) = if let (Some(surf), _) =
             self.tile_cache.extract_local_patch(map_id, wx, wy, half_ext, ppu)
             && surf.dim() == (tpl_sz, tpl_sz)
@@ -5028,6 +5153,7 @@ impl HybridMinimapTracker {
             surf.view(),
             &base_ann,
             &cone_ann,
+            cone_mask_opt,
             map_id,
             fid,
             None,
@@ -5042,10 +5168,35 @@ impl HybridMinimapTracker {
 
     /// Directly scores surface (`G`) and all overlapping underground composite hypotheses
     /// against the live minimap frame. Returns `true` if `self.fsm` switched floor.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn verify_active_floor_composite(
         &mut self,
         mm_gray: ArrayView2<'_, u8>,
+        map_id: i32,
+        wx: f64,
+        wy: f64,
+        cone_excl: Option<f64>,
+        ts: f64,
+        immediate_relocate: bool,
+    ) -> bool {
+        self.verify_active_floor_composite_with_bgr(
+            mm_gray,
+            None,
+            map_id,
+            wx,
+            wy,
+            cone_excl,
+            ts,
+            immediate_relocate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_active_floor_composite_with_bgr(
+        &mut self,
+        mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
         map_id: i32,
         wx: f64,
         wy: f64,
@@ -5125,14 +5276,19 @@ impl HybridMinimapTracker {
             return false;
         }
 
-        let mm_rot_owned;
-        let mm_work = if self.minimap_mode == MinimapMode::FollowView
+        let rot_deg = if self.minimap_mode == MinimapMode::FollowView
             && self.map_rotation_deg.abs() > 0.5
         {
+            self.map_rotation_deg
+        } else {
+            0.0
+        };
+        let mm_rot_owned;
+        let mm_work = if rot_deg.abs() > 0.5 {
             let (mh, mw) = mm_gray.dim();
             let m_rot = get_rotation_matrix_2d(
                 ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
-                -self.map_rotation_deg,
+                -rot_deg,
                 1.0,
             );
             mm_rot_owned = warp_affine_u8(
@@ -5160,6 +5316,7 @@ impl HybridMinimapTracker {
         let mut best_span_evals: Vec<FloorEval> = Vec::new();
         let mut best_span_surf_zncc = 0.0_f64;
 
+        let icon_bgr = mm_bgr.map(|b| (b, rot_deg));
         let ppu = 0.5_f64;
         for &span_w in probe_spans {
             let tpl_sz = round_usize_even(span_w * ppu).clamp(48, 220);
@@ -5168,7 +5325,7 @@ impl HybridMinimapTracker {
                 continue;
             };
 
-            let (base_ann, cone_ann) = self.build_floor_annulus_masks(tpl_sz, cone_excl);
+            let (base_ann, cone_ann) = self.build_floor_annulus_masks(tpl_sz, cone_excl, icon_bgr);
 
             let (has_surf, surf, surf_full_zncc, surf_score) = if let (Some(surf), _) = self
                 .tile_cache
@@ -5246,6 +5403,7 @@ impl HybridMinimapTracker {
                     surf.view(),
                     &base_ann,
                     &cone_ann,
+                    cone_excl,
                     map_id,
                     rec.floor_id,
                     Some(rec.group_id),
@@ -5368,6 +5526,7 @@ impl HybridMinimapTracker {
         des_m: &[[f32; 128]],
         mm_sz: usize,
         mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
         cone_excl: f64,
         map_id: i32,
         anchor_x: f64,
@@ -5559,7 +5718,11 @@ impl HybridMinimapTracker {
                 chosen_cand = Some((cand, cand_in_grace));
                 break;
             };
-            let (base_ann, cone_ann) = self.build_floor_annulus_masks(tpl_sz, cone_opt);
+            let (base_ann, cone_ann) = self.build_floor_annulus_masks(
+                tpl_sz,
+                cone_opt,
+                mm_bgr.map(|b| (b, cand.theta_map)),
+            );
             let (has_surf, surf, surf_full_zncc, surf_score) = if let (Some(surf), _) = self
                 .tile_cache
                 .extract_local_patch(map_id, cand.wx, cand.wy, half_ext, ppu)
@@ -5585,6 +5748,7 @@ impl HybridMinimapTracker {
                             surf.view(),
                             &base_ann,
                             &cone_ann,
+                            cone_opt,
                             map_id,
                             cand_fid,
                             cand.group_id,
@@ -5604,6 +5768,7 @@ impl HybridMinimapTracker {
                                 surf.view(),
                                 &base_ann,
                                 &cone_ann,
+                                cone_opt,
                                 map_id,
                                 cur_fid,
                                 cur_gid,
@@ -5657,6 +5822,7 @@ impl HybridMinimapTracker {
                         surf.view(),
                         &base_ann,
                         &cone_ann,
+                        cone_opt,
                         map_id,
                         cur_fid,
                         cur_gid,
@@ -5686,6 +5852,7 @@ impl HybridMinimapTracker {
                         surf.view(),
                         &base_ann,
                         &cone_ann,
+                        cone_opt,
                         map_id,
                         cand_fid,
                         cand.group_id,
@@ -5995,6 +6162,13 @@ impl HybridMinimapTracker {
         if !reloc.is_ready() {
             return None;
         }
+        if self.global_query_count >= 6
+            && ts > 0.0
+            && self.global_next_allowed_ts > 0.0
+            && ts < self.global_next_allowed_ts
+        {
+            return None;
+        }
 
         let q_idx = self.global_query_count;
         self.global_query_count += 1;
@@ -6002,12 +6176,22 @@ impl HybridMinimapTracker {
             return None;
         }
 
+        let record_miss = |this: &mut Self| {
+            this.global_consec_fails = this.global_consec_fails.saturating_add(1);
+            if this.global_consec_fails >= 3 && ts > 0.0 {
+                let tier = ((this.global_consec_fails - 3) / 3 + 1) as f64;
+                let backoff_s = (tier * 0.15).min(1.0);
+                this.global_next_allowed_ts = ts + backoff_s;
+            }
+        };
+
         let cands = if let Some(bgr) = mm_bgr {
             reloc.query_candidates(bgr, Some(&mut self.global_vote_bins), 3, 3.5)
         } else {
             reloc.query_candidates_gray(mm_gray, Some(&mut self.global_vote_bins), 3, 3.5)
         };
         if cands.is_empty() {
+            record_miss(self);
             return None;
         }
 
@@ -6020,6 +6204,7 @@ impl HybridMinimapTracker {
             }
         };
         if kp_m.is_empty() || des_m.is_empty() {
+            record_miss(self);
             return None;
         }
 
@@ -6038,8 +6223,10 @@ impl HybridMinimapTracker {
             let mut verified = gninl >= 16;
             if !verified && gninl >= 10 {
                 let is_fv = g_theta_map.abs() > 10.0;
-                let s_chk = self.match_sobel_fast(
+                let s_chk = self.match_sobel_fast_clean(
                     mm_gray,
+                    mm_bgr,
+                    false,
                     cell_g,
                     gwx,
                     gwy,
@@ -6064,7 +6251,10 @@ impl HybridMinimapTracker {
             }
         }
 
-        let (gwx, gwy, gninl, gspan, g_theta_map) = best_global?;
+        let Some((gwx, gwy, gninl, gspan, g_theta_map)) = best_global else {
+            record_miss(self);
+            return None;
+        };
         self.long_pause_pending = false;
         self.relocate_tier2_left = 0;
         self.just_resumed_from_pause = false;
@@ -6076,6 +6266,8 @@ impl HybridMinimapTracker {
         self.pending_layer_score = 0;
         self.global_vote_bins.clear();
         self.global_query_count = 0;
+        self.global_consec_fails = 0;
+        self.global_next_allowed_ts = 0.0;
         self.last_zoom_tier = -1;
         self.last_sift_inliers = gninl;
         self.stationary_settled = true;
@@ -6089,7 +6281,16 @@ impl HybridMinimapTracker {
             self.manual_floor_lock = None;
         }
         let _ = self.fsm.set_anchor(2, gwx, gwy, ts, false, None, "G");
-        self.verify_active_floor_composite(mm_gray, 2, gwx, gwy, Some(cone_excl), ts, true);
+        self.verify_active_floor_composite_with_bgr(
+            mm_gray,
+            mm_bgr,
+            2,
+            gwx,
+            gwy,
+            Some(cone_excl),
+            ts,
+            true,
+        );
         self.seed_phase_keyframe_lazy(mm_gray, cone_excl, Some((gwx, gwy)));
         self.last_match_ms = t_match_start.elapsed().as_secs_f64() * 1000.0;
         Some(self.build_pose(
@@ -6278,6 +6479,7 @@ impl HybridMinimapTracker {
         self.pivot_offset_frac = Self::compute_pivot_offset_frac(
             cur_gp,
             lay.scale_ui,
+            lay.hud_inset_x_canvas(),
             (self.cal_dx_px, self.cal_dy_px),
             (cx, cy),
             (mw, mh),
@@ -6353,6 +6555,7 @@ impl HybridMinimapTracker {
                         self.pivot_offset_frac = Self::compute_pivot_offset_frac(
                             alt_gp,
                             lay.scale_ui,
+                            lay.hud_inset_x_canvas(),
                             (0, 0),
                             (amx, amy),
                             (amw, amh),
@@ -6617,8 +6820,10 @@ impl HybridMinimapTracker {
                 }
                 if let Some(c_idx) = cell_opt {
                     let cone_excl = self.cone_mask_heading().unwrap_or(0.0);
-                    if let Some((wx, wy, sc)) = self.match_sobel_fast(
+                    if let Some((wx, wy, sc)) = self.match_sobel_fast_clean(
                         mm_gray,
+                        mm_bgr_opt,
+                        is_ug,
                         c_idx,
                         cur_x,
                         cur_y,
@@ -6664,8 +6869,9 @@ impl HybridMinimapTracker {
                 } else {
                     None
                 };
-                floor_switched = self.verify_active_floor_composite(
+                floor_switched = self.verify_active_floor_composite_with_bgr(
                     mm_gray,
+                    mm_bgr_opt,
                     map_id,
                     cur_x,
                     cur_y,
@@ -6863,8 +7069,10 @@ impl HybridMinimapTracker {
                 self.config.interframe_sobel_min_corr
             };
             if let Some(cf_idx) = cell_fast {
-                let fast_res = self.match_sobel_fast(
+                let fast_res = self.match_sobel_fast_clean(
                     mm_gray,
+                    mm_bgr_opt,
+                    is_ug,
                     cf_idx,
                     anchor_x,
                     anchor_y,
@@ -6904,8 +7112,9 @@ impl HybridMinimapTracker {
                     if (probe_due
                         || self.direct_floor_streak > 0
                         || self.just_resumed_from_pause)
-                        && self.verify_active_floor_composite(
+                        && self.verify_active_floor_composite_with_bgr(
                             mm_gray,
+                            mm_bgr_opt,
                             map_id,
                             wx,
                             wy,
@@ -7031,6 +7240,7 @@ impl HybridMinimapTracker {
                 &des_m,
                 mm_sz,
                 mm_gray,
+                mm_bgr_opt,
                 cone_excl,
                 map_id,
                 anchor_x,
@@ -7072,6 +7282,8 @@ impl HybridMinimapTracker {
             self.relocate_tier2_left = 0;
             self.global_vote_bins.clear();
             self.global_query_count = 0;
+            self.global_consec_fails = 0;
+            self.global_next_allowed_ts = 0.0;
 
             self.update_zoom_from_span(span_w);
             self.apply_rotation_mode(theta_map, ninl);
@@ -7132,8 +7344,9 @@ impl HybridMinimapTracker {
             if (probe_due
                 || self.direct_floor_streak > 0
                 || was_resumed)
-                && self.verify_active_floor_composite(
+                && self.verify_active_floor_composite_with_bgr(
                     mm_gray,
+                    mm_bgr_opt,
                     map_id,
                     wx,
                     wy,
@@ -7196,8 +7409,10 @@ impl HybridMinimapTracker {
                 };
                 if !is_ug {
                     if self.span_confirmed
-                        && let Some((wx, wy, sc)) = self.match_sobel_fast(
+                        && let Some((wx, wy, sc)) = self.match_sobel_fast_clean(
                             mm_gray,
+                            mm_bgr_opt,
+                            false,
                             c_idx,
                             anchor_x,
                             anchor_y,
@@ -7231,8 +7446,16 @@ impl HybridMinimapTracker {
                             let (wx, wy, sc, strict_gate) = if direct_anchor {
                                 (anchor_x, anchor_y, 0.0_f64, true)
                             } else {
-                                let Some((wx, wy, sc)) = self.match_sobel_fast(
-                                    mm_gray, c_idx, anchor_x, anchor_y, p_span, 24.0, pre_rot,
+                                let Some((wx, wy, sc)) = self.match_sobel_fast_clean(
+                                    mm_gray,
+                                    mm_bgr_opt,
+                                    true,
+                                    c_idx,
+                                    anchor_x,
+                                    anchor_y,
+                                    p_span,
+                                    24.0,
+                                    pre_rot,
                                     cone_h,
                                 ) else {
                                     continue;
@@ -7251,6 +7474,7 @@ impl HybridMinimapTracker {
                             };
                             if let FloorScoreOutcome::Scored(ev) = self.score_ug_floor_at_span(
                                 mm_gray,
+                                mm_bgr_opt,
                                 map_id,
                                 fid,
                                 wx,
@@ -7290,6 +7514,8 @@ impl HybridMinimapTracker {
                 self.motion_fallback_frames = 0;
                 self.global_vote_bins.clear();
                 self.global_query_count = 0;
+                self.global_consec_fails = 0;
+                self.global_next_allowed_ts = 0.0;
                 if !self.span_confirmed {
                     self.update_zoom_from_span(matched_span);
                 }
@@ -7369,8 +7595,10 @@ impl HybridMinimapTracker {
                 self.cone_mask_heading()
             };
             for &p_span in probe_spans {
-                if let Some((wx, wy, sc)) = self.match_sobel_fast(
+                if let Some((wx, wy, sc)) = self.match_sobel_fast_clean(
                     mm_gray,
+                    mm_bgr_opt,
+                    is_ug,
                     c_idx,
                     anchor_x,
                     anchor_y,
@@ -7468,8 +7696,9 @@ impl HybridMinimapTracker {
             if (probe_due
                 || self.direct_floor_streak > 0
                 || self.just_resumed_from_pause)
-                && self.verify_active_floor_composite(
+                && self.verify_active_floor_composite_with_bgr(
                     mm_gray,
+                    mm_bgr_opt,
                     map_id,
                     wx,
                     wy,
@@ -7597,6 +7826,7 @@ impl HybridMinimapTracker {
             };
             if let FloorScoreOutcome::Scored(ev) = self.score_ug_floor_at_span(
                 mm_gray,
+                mm_bgr_opt,
                 map_id,
                 fid,
                 anchor_x,
@@ -10844,5 +11074,91 @@ mod tests {
         assert!(tracker.span_confirmed);
         let err = (p_ok.world_x.unwrap() - 1024.0).hypot(p_ok.world_y.unwrap() - 1024.0);
         assert!(err < 4.0, "expected <4w error on Step 5D UG recovery, got {err:.2}w");
+    }
+
+    #[test]
+    fn ultrawide_pivot_offset_includes_hud_inset_without_west_clamp() {
+        for (w, h, is_gp) in [
+            (1920u32, 1080u32, false),
+            (2560, 1440, false),
+            (2560, 1080, false),
+            (3440, 1440, false),
+            (3440, 1440, true),
+            (5120, 1440, false),
+        ] {
+            let lay = compute_ui_layout(w, h, is_gp).unwrap();
+            let (ox, oy) = HybridMinimapTracker::compute_pivot_offset_frac(
+                is_gp,
+                lay.scale_ui,
+                lay.hud_inset_x_canvas(),
+                (0, 0),
+                (lay.minimap_rect.x as usize, lay.minimap_rect.y as usize),
+                (lay.minimap_rect.width as usize, lay.minimap_rect.height as usize),
+            );
+            assert!(
+                ox.abs() < 0.015 && oy.abs() < 0.015,
+                "{w}x{h} gp={is_gp}: pivot offset drifted ({ox:.4}, {oy:.4})"
+            );
+        }
+    }
+
+    #[test]
+    fn global_relocate_backoff_throttles_after_misses_and_resets_on_anchor() {
+        let tmp = TempDirGuard::new("gh_mt_backoff");
+        let cache = make_empty_cache(&tmp.0);
+        let mut tracker = HybridMinimapTracker::new(cache, MinimapTrackerConfig::default()).unwrap();
+        let gray = Array2::from_shape_fn((256, 256), |(y, x)| {
+            ((x * 17 + y * 31 + ((x * y) % 47)) % 230) as u8
+        });
+        let raster = Arc::new(TerrainRaster {
+            gray,
+            meta: [0.0, 0.0, 0.0, 0.0, 0.0],
+        });
+        let reloc = Arc::new(TeyvatGlobalRelocator::new(
+            Some(raster),
+            Some(tmp.0.join("backoff_idx.npz")),
+            false,
+        ));
+        assert!(reloc.ensure_ready(), "synthetic global index must be ready");
+        tracker = tracker.with_global_relocator(reloc);
+
+        let blank_mm = Array2::<u8>::from_elem((100, 100), 120);
+        // First 6 misses run freely (counts 1..=6), triggering backoff after miss >= 3
+        for step in 0..6usize {
+            let _ = tracker.try_global_teyvat_relocate(
+                blank_mm.view(),
+                None,
+                None,
+                None,
+                100,
+                10.0 + step as f64 * 0.05,
+                1.0,
+                0.0,
+                Instant::now(),
+            );
+        }
+        assert_eq!(tracker.global_query_count, 6);
+        assert!(tracker.global_consec_fails >= 3);
+        let locked_until = tracker.global_next_allowed_ts;
+        assert!(locked_until > 10.25);
+
+        // Next call before backoff expires must not increment global_query_count
+        let _ = tracker.try_global_teyvat_relocate(
+            blank_mm.view(),
+            None,
+            None,
+            None,
+            100,
+            10.26,
+            1.0,
+            0.0,
+            Instant::now(),
+        );
+        assert_eq!(tracker.global_query_count, 6);
+
+        // External anchor reset clears backoff state
+        let _ = tracker.set_map_m_anchor(2, 100.0, 100.0, false, None, "G", Some(12.0));
+        assert_eq!(tracker.global_consec_fails, 0);
+        assert_eq!(tracker.global_next_allowed_ts, 0.0);
     }
 }

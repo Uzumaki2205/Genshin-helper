@@ -10,6 +10,7 @@ use crate::ops::ncc::{
 use crate::ops::resize::resize_u8_hwc;
 use crate::ops::{Interpolation, Point2i};
 use gh_core::frame::FrameView;
+use gh_core::ui_layout::{inv_ui_scale_1440, ui_scale_1440, ultrawide_hud_inset_x_px};
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3, s};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -277,11 +278,11 @@ impl ZoomSliderDetector {
         y_start: usize,
     ) -> Option<ZoomSliderResult> {
         let (roi_h, roi_w, channels) = roi.dim();
-        if roi_h == 0 || roi_w == 0 || channels < 3 || full_h == 0 {
+        if roi_h == 0 || roi_w == 0 || channels < 3 || full_h == 0 || full_w == 0 {
             return None;
         }
-        let scale_ui = full_h as f64 / 1440.0;
-        let fw_ratio = 2560.0 / (full_w.max(1) as f64);
+        let scale_ui = ui_scale_1440(full_w, full_h);
+        let fw_ratio = inv_ui_scale_1440(full_w, full_h);
 
         let tpl_w = ((31.0 * scale_ui).round_ties_even() as isize).max(15) as usize;
         let tpl_h = ((31.0 * scale_ui).round_ties_even() as isize).max(15) as usize;
@@ -309,10 +310,12 @@ impl ZoomSliderDetector {
 
         let thumb_cx = x_start as f64 + px0 as f64 + (tpl_w as f64 / 2.0);
         let thumb_cy = py0 as f64 + (tpl_h as f64 / 2.0);
+        let y_thumb_global = y_start as f64 + thumb_cy;
 
-        let y_minus_roi = 531.5 * scale_ui;
+        // MidLeft-anchored slider vertical center (`0.5 * h + 127.5 * scale_ui`), exact match at 16:9.
+        let y_minus_global = 0.5 * full_h as f64 + 127.5 * scale_ui;
         let total_span = 256.0 * scale_ui;
-        let rho = (y_minus_roi - thumb_cy) / total_span;
+        let rho = (y_minus_global - y_thumb_global) / total_span;
         let ratio_t = ((rho - RHO_MIN) / RHO_SPAN).clamp(0.0, 1.0);
 
         let scale_1440p = SCALE_T0_1440P + (SCALE_T1_1440P - SCALE_T0_1440P) * ratio_t;
@@ -320,9 +323,9 @@ impl ZoomSliderDetector {
 
         let box_coords = [
             (thumb_cx - 22.0 * scale_ui).round_ties_even() as i32,
-            (y_start as f64 + 255.0 * scale_ui).round_ties_even() as i32,
+            (0.5 * full_h as f64 - 149.0 * scale_ui).round_ties_even() as i32,
             (thumb_cx + 22.0 * scale_ui).round_ties_even() as i32,
-            (y_start as f64 + 552.0 * scale_ui).round_ties_even() as i32,
+            (0.5 * full_h as f64 + 148.0 * scale_ui).round_ties_even() as i32,
         ];
 
         Some(ZoomSliderResult {
@@ -336,7 +339,7 @@ impl ZoomSliderDetector {
             ccoeff,
             box_coords,
             x_track: thumb_cx,
-            y_thumb_global: y_start as f64 + thumb_cy,
+            y_thumb_global,
             total_span,
         })
     }
@@ -346,10 +349,12 @@ impl ZoomSliderDetector {
         if h == 0 || w == 0 || c < 3 {
             return None;
         }
-        let x_start = (w as f64 * 0.012) as usize;
-        let x_end = w.min((w as f64 * 0.062) as usize);
-        let y_start = (h as f64 * 0.22) as usize;
-        let y_end = h.min((h as f64 * 0.68) as usize);
+        let scale_ui = ui_scale_1440(w, h);
+        let inset_px = ultrawide_hud_inset_x_px(w, h);
+        let x_start = ((24.0 * scale_ui).floor() as usize).min(w);
+        let x_end = ((165.0 * scale_ui + inset_px * 1.25).ceil() as usize).min(w);
+        let y_start = (0.5 * h as f64 - 404.0 * scale_ui).max(0.0).floor() as usize;
+        let y_end = (0.5 * h as f64 + 260.0 * scale_ui).min(h as f64).ceil() as usize;
         if x_end <= x_start || y_end <= y_start {
             return None;
         }
@@ -362,29 +367,42 @@ impl ZoomSliderDetector {
         Self::detect_slider(bgr.view())
     }
 
-    pub fn get_map_scale(
+    /// Computes world-units-per-screen-pixel map scale for arbitrary `(frame_w, frame_h)`
+    /// aspects (16:9, 21:9, 32:9, 16:10, 4:3) using Unity Expand `min(w/2560, h/1440)` scaling.
+    pub fn get_map_scale_for_dims(
         slider_res: Option<&ZoomSliderResult>,
         map_id: i32,
         frame_w: usize,
+        frame_h: usize,
     ) -> Option<f64> {
         let res = slider_res?;
         if !res.ratio_t.is_finite() {
             return None;
         }
         let t = res.ratio_t.clamp(0.0, 1.0);
-        let fw_ratio = 2560.0 / (frame_w.max(1) as f64);
+        let inv_ui = inv_ui_scale_1440(frame_w, frame_h);
         if map_id == 40 {
             let s_40 = (MAP40_SCALE_MID_1440P - MAP40_SCALE_SLOPE_1440P * (t - 0.50))
                 .clamp(MAP40_SCALE_MIN_1440P, MAP40_SCALE_MAX_1440P);
-            return Some(s_40 * fw_ratio);
+            return Some(s_40 * inv_ui);
         }
         if map_id == 7 {
             let s_7 = (MAP7_SCALE_MID_1440P - MAP7_SCALE_SLOPE_1440P * (t - 0.50))
                 .clamp(MAP7_SCALE_MIN_1440P, MAP7_SCALE_MAX_1440P);
-            return Some(s_7 * fw_ratio);
+            return Some(s_7 * inv_ui);
         }
-        let s_m2 = (SCALE_T0_1440P + (SCALE_T1_1440P - SCALE_T0_1440P) * t) * fw_ratio;
+        let s_m2 = (SCALE_T0_1440P + (SCALE_T1_1440P - SCALE_T0_1440P) * t) * inv_ui;
         Some(s_m2 * map_scale_multiplier(map_id))
+    }
+
+    /// 16:9 convenience wrapper; callers that have `frame_h` must prefer [`Self::get_map_scale_for_dims`].
+    pub fn get_map_scale(
+        slider_res: Option<&ZoomSliderResult>,
+        map_id: i32,
+        frame_w: usize,
+    ) -> Option<f64> {
+        let h_16_9 = (frame_w.max(1) * 9).div_ceil(16).max(1);
+        Self::get_map_scale_for_dims(slider_res, map_id, frame_w, h_16_9)
     }
 }
 
@@ -547,6 +565,77 @@ mod tests {
         assert!(
             (s_1080 - exp_1080).abs() / exp_1080 <= 0.005,
             "1080p scale mismatch: got={s_1080:.5}, expected={exp_1080:.5}"
+        );
+    }
+
+    #[test]
+    fn non_16_9_map_scale_and_slider_roundtrip() {
+        let make_res = |t: f64| ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: t,
+            rho: RHO_MIN + t * RHO_SPAN,
+            scale: 0.0,
+            match_score: 1.0,
+            score: 1.0,
+            ccoeff: 1.0,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        let r0 = make_res(1.0);
+        let s_1440 = ZoomSliderDetector::get_map_scale_for_dims(Some(&r0), 2, 2560, 1440).unwrap();
+        let s_21x9_1440 =
+            ZoomSliderDetector::get_map_scale_for_dims(Some(&r0), 2, 3440, 1440).unwrap();
+        let s_32x9_1440 =
+            ZoomSliderDetector::get_map_scale_for_dims(Some(&r0), 2, 5120, 1440).unwrap();
+        assert!((s_21x9_1440 - s_1440).abs() < 1e-9);
+        assert!((s_32x9_1440 - s_1440).abs() < 1e-9);
+
+        let s_1080 = ZoomSliderDetector::get_map_scale_for_dims(Some(&r0), 2, 1920, 1080).unwrap();
+        let s_2560x1080 =
+            ZoomSliderDetector::get_map_scale_for_dims(Some(&r0), 2, 2560, 1080).unwrap();
+        let s_1920x1200 =
+            ZoomSliderDetector::get_map_scale_for_dims(Some(&r0), 2, 1920, 1200).unwrap();
+        assert!((s_2560x1080 - s_1080).abs() < 1e-9);
+        assert!((s_1920x1200 - s_1080).abs() < 1e-9);
+
+        let s_4x3 = ZoomSliderDetector::get_map_scale_for_dims(Some(&r0), 2, 1600, 1200).unwrap();
+        assert!((s_4x3 - s_1440 * 1.6).abs() < 1e-9);
+
+        // Synthetic 3440x1440 (21:9 with ultrawide safe inset, t=0.5 -> rho=0.5 -> py0=388)
+        let tpl = base_template();
+        let mut f_uw = Array3::<u8>::from_elem((1440, 3440, 3), 30u8);
+        let x_uw = 48usize + 99usize; // base + 21:9 inset
+        let y_uw = 316usize + 388usize;
+        for dy in 0..31 {
+            for dx in 0..31 {
+                for ch in 0..3 {
+                    f_uw[[y_uw + dy, x_uw + dx, ch]] = tpl[[dy, dx, ch]];
+                }
+            }
+        }
+        let res_uw = ZoomSliderDetector::detect_slider(f_uw.view()).expect("21:9 slider");
+        assert!((res_uw.scale - 1.1214).abs() < 0.02, "got uw scale={}", res_uw.scale);
+
+        let mut f_1610 = Array3::<u8>::from_elem((1200, 1920, 3), 30u8);
+        let tpl_1610 = resize_u8_hwc(tpl.view(), 23, 23, Interpolation::Area).unwrap();
+        let x_1610 = 36usize;
+        // t=0.5 @ 0.75 scale, MidLeft center = 600: y_thumb_center = 600 + (127.5 - 0.5*256)*0.75 = 599.625 -> top 588 = 297 + 291
+        let y_1610 = (0.5 * 1200.0 - 404.0 * 0.75) as usize + 291usize;
+        for dy in 0..23 {
+            for dx in 0..23 {
+                for ch in 0..3 {
+                    f_1610[[y_1610 + dy, x_1610 + dx, ch]] = tpl_1610[[dy, dx, ch]];
+                }
+            }
+        }
+        let res_1610 = ZoomSliderDetector::detect_slider(f_1610.view()).expect("16:10 slider");
+        assert!(
+            (res_1610.ratio_t - 0.5).abs() < 0.05,
+            "16:10 ratio_t={}",
+            res_1610.ratio_t
         );
     }
 }
