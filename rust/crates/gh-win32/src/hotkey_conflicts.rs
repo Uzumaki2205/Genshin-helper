@@ -2545,7 +2545,9 @@ mod tests {
                     "nav_layout": "alt+f7",
                     "nav_toggle": "alt+x",
                     "nav_unlock": "alt+f6",
-                    "radar_toggle": "alt+`"
+                    "radar_toggle": "alt+`",
+                    "route_prev": "alt+[",
+                    "route_next": "alt+]"
                 },
                 "lang": "vi",
                 "suppress_conflicts": false
@@ -2564,6 +2566,8 @@ mod tests {
             "nav_toggle",
             "nav_unlock",
             "radar_toggle",
+            "route_prev",
+            "route_next",
         ] {
             assert_eq!(res["actions"][act]["ok"], true, "action={act}");
             assert_eq!(

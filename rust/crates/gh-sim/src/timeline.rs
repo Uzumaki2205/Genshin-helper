@@ -365,6 +365,8 @@ mod tests {
             "nav_mark",
             "nav_undo",
             "radar_toggle",
+            "route_prev",
+            "route_next",
         ] {
             assert!(
                 gh_app::is_replay_dispatchable_hotkey(allowed),

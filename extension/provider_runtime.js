@@ -1064,7 +1064,9 @@
     async markPin(ctx, rawId, action) {
       const targetId = String(rawId || '').trim();
       if (!targetId) return { ok: false, error: 'Missing pin id' };
-      const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
+      const getSt = () => (ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {});
+      const isMarkedNow = (s) => (s.found instanceof Set ? s.found.has(targetId) : false);
+      let st = getSt();
       if (!st.user) {
         return {
           ok: false,
@@ -1073,13 +1075,28 @@
         };
       }
       const wantMarked = action !== 'unmark';
-      const alreadyFound = st.found instanceof Set ? st.found.has(targetId) : false;
-      if (alreadyFound === wantMarked) {
+      if (isMarkedNow(st) === wantMarked) {
         return { ok: true, already: true };
       }
       if (ctx.progress && typeof ctx.progress.toggleFound === 'function') {
+        const deadline = Date.now() + 2000;
+        while (st.foundPending && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 60));
+          st = getSt();
+        }
+        if (isMarkedNow(st) === wantMarked) {
+          return { ok: true, already: true };
+        }
         await ctx.progress.toggleFound(targetId);
-        return { ok: true };
+        const afterSt = getSt();
+        if (isMarkedNow(afterSt) === wantMarked) {
+          return { ok: true };
+        }
+        return {
+          ok: false,
+          authRequired: !afterSt.user,
+          error: 'AppSample cloud sync did not update pin state'
+        };
       }
       return { ok: false, error: 'AppSample progress controller unavailable' };
     },
@@ -3469,6 +3486,10 @@
     for (const rawId of rawStopIds) {
       if (markedRawSet && markedRawSet.has(rawId)) markedIds.push(`${prefix}${rawId}`);
     }
+    if (activeAdapter.id === 'appsample' && markedIds.length === 0) {
+      const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : null;
+      if (!st || !st.user) return;
+    }
     markedIds.sort();
     const routeKey = `${activeWebRoute.path_id || activeWebRoute.title || ''}:${activeWebRoute.active_section || 0}`;
     const foundSig = `${routeKey}:${markedIds.join(',')}`;
@@ -4034,13 +4055,17 @@
       return;
     }
     const rawId = fullId.slice(prefix.length);
+    const isRouteStop = Boolean(data && data.is_route_stop);
+    const pinName = (data && data.name) ? String(data.name) : '';
 
     navMarkChain = navMarkChain.then(async () => {
       const ctx = getLiveContext();
       if (!ctx) {
         extRequest('/action_feedback', {
           method: 'POST',
-          body: { event_type: 'NAV_MARK', status: 'error', action, pin_id: fullId, seq, detail: 'Map not ready' }
+          body: isRouteStop
+            ? { event_type: 'NAV_MARK', status: 'local_only', reason: 'map_not_ready', action, title: pinName, pin_id: fullId, seq, detail: '' }
+            : { event_type: 'NAV_MARK', status: 'error', action, title: pinName, pin_id: fullId, seq, detail: 'Map not ready' }
         });
         return;
       }
@@ -4049,24 +4074,37 @@
         if (res && res.ok) {
           extRequest('/action_feedback', {
             method: 'POST',
-            body: { event_type: 'NAV_MARK', status: 'ok', action, pin_id: fullId, seq }
+            body: { event_type: 'NAV_MARK', status: 'ok', action, title: pinName, pin_id: fullId, seq }
           });
           syncActiveRouteMarkedIds(ctx);
           pushNearbyPins(ctx, { force: true, userInitiated: true });
+        } else if (isRouteStop) {
+          const reason = (res && res.authRequired) ? 'not_logged_in' : 'web_sync_skipped';
+          extRequest('/action_feedback', {
+            method: 'POST',
+            body: { event_type: 'NAV_MARK', status: 'local_only', reason, action, title: pinName, pin_id: fullId, seq, detail: '' }
+          });
         } else {
           const msg = (res && res.error) || 'Failed to mark pin';
           showMiniToast(msg, 3200);
           extRequest('/action_feedback', {
             method: 'POST',
-            body: { event_type: 'NAV_MARK', status: 'error', action, pin_id: fullId, seq, detail: msg }
+            body: { event_type: 'NAV_MARK', status: 'error', action, title: pinName, pin_id: fullId, seq, detail: msg }
           });
         }
       } catch (err) {
-        const msg = (err && err.message) ? err.message : 'Mark error';
-        extRequest('/action_feedback', {
-          method: 'POST',
-          body: { event_type: 'NAV_MARK', status: 'error', action, pin_id: fullId, seq, detail: msg }
-        });
+        if (isRouteStop) {
+          extRequest('/action_feedback', {
+            method: 'POST',
+            body: { event_type: 'NAV_MARK', status: 'local_only', reason: 'web_sync_skipped', action, title: pinName, pin_id: fullId, seq, detail: '' }
+          });
+        } else {
+          const msg = (err && err.message) ? err.message : 'Mark error';
+          extRequest('/action_feedback', {
+            method: 'POST',
+            body: { event_type: 'NAV_MARK', status: 'error', action, title: pinName, pin_id: fullId, seq, detail: msg }
+          });
+        }
       }
     });
   }

@@ -165,6 +165,7 @@ async function main() {
     let swDetachedCount = 0;
     let swStoppedEvents = 0;
     let swTargetId = null;
+    const actionFeedbacks = [];
     const waitUntil = async (pred, timeoutMs = 15000, intervalMs = 100) => {
       const deadline = Date.now() + timeoutMs;
       let lastVal = null;
@@ -211,6 +212,9 @@ async function main() {
         if (swSessions.delete(m.params.sessionId)) swDetachedCount++;
       } else if (m.method === 'Fetch.requestPaused' && swSessions.has(m.sessionId)) {
         const path = new URL(m.params.request.url).pathname;
+        if (path === '/action_feedback' && m.params.request.postData) {
+          try { actionFeedbacks.push(JSON.parse(m.params.request.postData)); } catch (e) {}
+        }
         const body = path === '/status'
           ? { ok: true, language: 'vi', engine_active: true, latest_seq: 0 }
           : path === '/poll' ? { events: [], latest_seq: 0 } : { ok: true };
@@ -685,6 +689,157 @@ async function main() {
       return { ok: autoOk && lockOk && routeOk && clearedForeign, autoOk, lockOk, routeOk, clearedForeign };
     })()`);
     check('HoYoLAB 4-corner target reticle renders auto, locked, route and clears on foreign provider', hlReticleRes.ok, hlReticleRes);
+
+    // Real HoYoLAB page (filter-OFF / .route-detail) direct API mark + unauthenticated Route local_only fallback
+    const fbSeqWait = (seq) => waitUntil(
+      () => actionFeedbacks.find((f) => f && f.event_type === 'NAV_MARK' && Number(f.seq) === seq) || null,
+      15000,
+      100
+    );
+
+    // (a) Real unauthenticated HoYoLAB batch_mark_map_point with is_route_stop=true -> local_only + not_logged_in
+    await page.eval(`window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'SERVER_EVENT', data: {
+      type: 'NAV_MARK_PIN', action: 'mark', pin_id: '72253', map_id: 2, lat: 4532.75, lng: -9293.625,
+      is_route_stop: true, name: 'Quả Quenepa', target_provider: 'hoyolab',
+      owner_tab_id: window.__GH_BRIDGE__.tabId, _seq: 901
+    } }, window.location.origin)`);
+    const fb901 = await fbSeqWait(901);
+    check(
+      'HoYoLAB unauthenticated route stop mark falls back to local_only (not_logged_in)',
+      Boolean(fb901 && fb901.status === 'local_only' && fb901.reason === 'not_logged_in'),
+      fb901
+    );
+
+    // (b) Real unauthenticated HoYoLAB with is_route_stop=false -> error + not_logged_in (never local_only)
+    await page.eval(`window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'SERVER_EVENT', data: {
+      type: 'NAV_MARK_PIN', action: 'mark', pin_id: '72253', map_id: 2, lat: 4532.75, lng: -9293.625,
+      is_route_stop: false, name: 'Quả Quenepa', target_provider: 'hoyolab',
+      owner_tab_id: window.__GH_BRIDGE__.tabId, _seq: 902
+    } }, window.location.origin)`);
+    const fb902 = await fbSeqWait(902);
+    check(
+      'HoYoLAB unauthenticated non-route pin keeps strict error status',
+      Boolean(fb902 && fb902.status === 'error' && fb902.reason === 'not_logged_in'),
+      fb902
+    );
+
+    // (c) Simulated signed-in HoYoLAB direct API + Vuex markPointList sync (filter OFF & routeState=detail)
+    await page.eval(`(() => {
+      window.__ghOrigFetchSmoke = window.fetch;
+      window.__ghBatchMarkCalls = [];
+      const mockMarked = new Set();
+      window.fetch = async (url, opts) => {
+        const u = String(typeof url === 'string' ? url : (url && url.url) || '');
+        if (u.includes('/v1/map/point/batch_mark_map_point')) {
+          const bodyObj = JSON.parse((opts && opts.body) || '{}');
+          const verHdr = opts && opts.headers && (opts.headers['x-rpc-map_version'] || opts.headers['X-Rpc-Map_Version']);
+          window.__ghBatchMarkCalls.push({ url: u, body: bodyObj, verHdr });
+          for (const it of (bodyObj.list || [])) {
+            const pid = Number(it.point_id);
+            if (it.is_delete) mockMarked.delete(pid);
+            else mockMarked.add(pid);
+          }
+          return new Response(JSON.stringify({ retcode: 0, message: 'OK', data: {} }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (u.includes('/v1/map/point/mark_map_point_list')) {
+          const list = Array.from(mockMarked).map((pid, idx) => ({ id: 80000 + idx, point_id: pid }));
+          return new Response(JSON.stringify({ retcode: 0, message: 'OK', data: { list } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return window.__ghOrigFetchSmoke(url, opts);
+      };
+      return true;
+    })()`);
+    try {
+      await page.eval(`window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'SERVER_EVENT', data: {
+        type: 'NAV_MARK_PIN', action: 'mark', pin_id: '72253', map_id: 2, lat: 4532.75, lng: -9293.625,
+        is_route_stop: true, name: 'Quả Quenepa', target_provider: 'hoyolab',
+        owner_tab_id: window.__GH_BRIDGE__.tabId, _seq: 903
+      } }, window.location.origin)`);
+      const fb903 = await fbSeqWait(903);
+      const afterMark = await waitUntil(() => page.eval(`(() => {
+        const el = document.querySelector('.mhy-game-gis');
+        const vm = el && el.__vue__;
+        const list = vm && vm.$store && vm.$store.state && vm.$store.state.markPointList;
+        const hasPin = Array.isArray(list) && list.some((x) => x && Number(x.point_id) === 72253);
+        const call = (window.__ghBatchMarkCalls || [])[0] || null;
+        return hasPin && call ? { hasPin, call } : null;
+      })()`), 10000, 100);
+      check(
+        'HoYoLAB filter-OFF route mark hits batch_mark_map_point and syncs Vuex markPointList',
+        Boolean(
+          fb903 && fb903.status === 'marked' && afterMark && afterMark.hasPin &&
+          afterMark.call.verHdr === '4.5' &&
+          afterMark.call.body?.list?.[0]?.point_id === 72253 &&
+          afterMark.call.body?.list?.[0]?.is_delete === false
+        ),
+        { fb903, afterMark }
+      );
+
+      // Switch Vuex routeState to 'detail' and unmark -> uses direct batch_mark_map_point with is_delete=true
+      await page.eval(`(() => {
+        const el = document.querySelector('.mhy-game-gis');
+        const vm = el && el.__vue__;
+        if (vm && vm.$store && vm.$store.state) {
+          window.__ghPrevRouteState = vm.$store.state.routeState;
+          vm.$store.state.routeState = 'detail';
+        }
+        window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'SERVER_EVENT', data: {
+          type: 'NAV_MARK_PIN', action: 'unmark', pin_id: '72253', map_id: 2, lat: 4532.75, lng: -9293.625,
+          is_route_stop: true, name: 'Quả Quenepa', target_provider: 'hoyolab',
+          owner_tab_id: window.__GH_BRIDGE__.tabId, _seq: 904
+        } }, window.location.origin);
+      })()`);
+      const fb904 = await fbSeqWait(904);
+      const afterUnmark = await waitUntil(() => page.eval(`(() => {
+        const el = document.querySelector('.mhy-game-gis');
+        const vm = el && el.__vue__;
+        const list = vm && vm.$store && vm.$store.state && vm.$store.state.markPointList;
+        const stillHas = Array.isArray(list) && list.some((x) => x && Number(x.point_id) === 72253);
+        const call = (window.__ghBatchMarkCalls || [])[1] || null;
+        return !stillHas && call ? { cleared: true, call } : null;
+      })()`), 10000, 100);
+      check(
+        'HoYoLAB routeState=detail unmark calls batch_mark_map_point (is_delete=true) and clears Vuex',
+        Boolean(
+          fb904 && fb904.status === 'unmarked' && afterUnmark && afterUnmark.cleared &&
+          afterUnmark.call.body?.list?.[0]?.point_id === 72253 &&
+          afterUnmark.call.body?.list?.[0]?.is_delete === true
+        ),
+        { fb904, afterUnmark }
+      );
+    } finally {
+      await page.eval(`(() => {
+        if (window.__ghOrigFetchSmoke) {
+          window.fetch = window.__ghOrigFetchSmoke;
+          delete window.__ghOrigFetchSmoke;
+        }
+        const el = document.querySelector('.mhy-game-gis');
+        const vm = el && el.__vue__;
+        if (vm && vm.$store && vm.$store.state && window.__ghPrevRouteState !== undefined) {
+          vm.$store.state.routeState = window.__ghPrevRouteState;
+          delete window.__ghPrevRouteState;
+        }
+      })()`).catch(() => {});
+    }
+
+    // (d) Custom non-numeric route stop -> zero API call, local_only (custom_pin)
+    await page.eval(`window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'SERVER_EVENT', data: {
+      type: 'NAV_MARK_PIN', action: 'mark', pin_id: 'route_custom_99', map_id: 2, lat: 100, lng: 200,
+      is_route_stop: true, name: 'Custom Route Spot', target_provider: 'hoyolab',
+      owner_tab_id: window.__GH_BRIDGE__.tabId, _seq: 905
+    } }, window.location.origin)`);
+    const fb905 = await fbSeqWait(905);
+    check(
+      'HoYoLAB custom non-numeric route stop reports local_only (custom_pin)',
+      Boolean(fb905 && fb905.status === 'local_only' && fb905.reason === 'custom_pin'),
+      fb905
+    );
 
     // Informational: >1 means Chromium stopped and restarted the worker during the run.
     console.log(`[info] extension service worker started ${swStarts} time(s); app mock attached each time`);

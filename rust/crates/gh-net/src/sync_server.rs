@@ -62,7 +62,7 @@ pub const TAB_VISIBLE_TTL_SECS: f64 = 20.0;
 /// Upper bound on tracked tab ids (oldest entries are pruned first).
 pub const TAB_VISIBILITY_MAXLEN: usize = 16;
 
-pub const HOTKEY_ACTIONS: [&str; 12] = [
+pub const HOTKEY_ACTIONS: [&str; 14] = [
     "sync",
     "debug",
     "switch",
@@ -75,6 +75,8 @@ pub const HOTKEY_ACTIONS: [&str; 12] = [
     "nav_toggle",
     "nav_unlock",
     "radar_toggle",
+    "route_prev",
+    "route_next",
 ];
 
 const HEADER_ALLOW_PRIVATE_NETWORK: HeaderName =
@@ -1942,6 +1944,8 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
         "nav_toggle" => cfg.hotkey_nav_toggle = norm.clone(),
         "nav_unlock" => cfg.hotkey_nav_unlock = norm.clone(),
         "radar_toggle" => cfg.hotkey_radar_toggle = norm.clone(),
+        "route_prev" => cfg.hotkey_route_prev = norm.clone(),
+        "route_next" => cfg.hotkey_route_next = norm.clone(),
         _ => return (false, String::new()),
     }
     (true, format_hotkey_display_name(&norm))
@@ -4968,18 +4972,20 @@ mod tests {
             assert_eq!(j, json!({"ok": false, "error": "Forbidden"}));
         }
 
-        // 4. /status returns all 56 keys (including Radar, nav_unlock and nav_guide_next keys)
+        // 4. /status returns all 60 keys (including Radar, nav_unlock, nav_guide_next, and route_prev/next keys)
         let r_st = cli.get(format!("{base}/status")).send().await.expect("status");
         assert_eq!(r_st.status(), 200);
         assert_cors_pna(r_st.headers());
         let st_json: Value = r_st.json().await.expect("status json");
-        assert_eq!(st_json.as_object().expect("obj").len(), 56);
+        assert_eq!(st_json.as_object().expect("obj").len(), 60);
         assert_eq!(st_json["hotkey_nav_guide_next"], "alt+n");
         assert_eq!(st_json["version"], gh_core::APP_VERSION);
         assert_eq!(st_json["script_version"], gh_core::SCRIPT_VERSION);
         assert_eq!(st_json["radar_enabled"], false);
         assert_eq!(st_json["hotkey_radar_toggle"], "alt+`");
         assert_eq!(st_json["hotkey_nav_unlock"], "alt+f6");
+        assert_eq!(st_json["hotkey_route_prev"], "alt+[");
+        assert_eq!(st_json["hotkey_route_next"], "alt+]");
 
         let r_radar = cli
             .post(format!("{base}/set_radar"))

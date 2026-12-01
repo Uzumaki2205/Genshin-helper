@@ -26,9 +26,11 @@ pub const DEFAULT_HOTKEY_NAV_LAYOUT: &str = "alt+f7";
 pub const DEFAULT_HOTKEY_NAV_TOGGLE: &str = "alt+x";
 pub const DEFAULT_HOTKEY_NAV_UNLOCK: &str = "alt+f6";
 pub const DEFAULT_HOTKEY_RADAR_TOGGLE: &str = "alt+`";
+pub const DEFAULT_HOTKEY_ROUTE_PREV: &str = "alt+[";
+pub const DEFAULT_HOTKEY_ROUTE_NEXT: &str = "alt+]";
 pub const DEFAULT_RADAR_ZOOM: f64 = -0.45;
 pub const RADAR_ZOOM_MIN: f64 = -1.2;
-pub const RADAR_ZOOM_MAX: f64 = 0.3;
+pub const RADAR_ZOOM_MAX: f64 = 2.8;
 pub const DEFAULT_RADAR_OPACITY: f64 = 0.94;
 pub const RADAR_OPACITY_MIN: f64 = 0.45;
 pub const RADAR_OPACITY_MAX: f64 = 1.0;
@@ -203,6 +205,8 @@ pub struct AppConfig {
     pub hotkey_nav_toggle: String,
     pub hotkey_nav_unlock: String,
     pub hotkey_radar_toggle: String,
+    pub hotkey_route_prev: String,
+    pub hotkey_route_next: String,
     /// Schema version for hotkey default migration (`2` = Shift-free left-hand defaults).
     pub hotkey_profile_version: u32,
     pub hotkey_suppress_conflicts: bool,
@@ -226,7 +230,7 @@ pub struct AppConfig {
     pub radar_enabled: bool,
     /// Optional relative `[x_rel, y_rel, w_rel, h_rel]` inside the game client viewport.
     pub radar_rect: Option<[f64; 4]>,
-    /// Radar tile zoom level (`-1.2..=0.3`, default `-0.45`).
+    /// Radar tile zoom level (`-1.2..=2.8`, default `-0.45`).
     pub radar_zoom: f64,
     /// Radar window opacity (`0.45..=1.0`, default `0.94`).
     pub radar_opacity: f64,
@@ -258,6 +262,8 @@ impl Default for AppConfig {
             hotkey_nav_toggle: DEFAULT_HOTKEY_NAV_TOGGLE.to_owned(),
             hotkey_nav_unlock: DEFAULT_HOTKEY_NAV_UNLOCK.to_owned(),
             hotkey_radar_toggle: DEFAULT_HOTKEY_RADAR_TOGGLE.to_owned(),
+            hotkey_route_prev: DEFAULT_HOTKEY_ROUTE_PREV.to_owned(),
+            hotkey_route_next: DEFAULT_HOTKEY_ROUTE_NEXT.to_owned(),
             hotkey_profile_version: CURRENT_HOTKEY_PROFILE_VERSION,
             hotkey_suppress_conflicts: true,
             audio_enabled: true,
@@ -329,6 +335,10 @@ impl AppConfig {
             parse_string_or(map.get("hotkey_nav_unlock"), &cfg.hotkey_nav_unlock);
         cfg.hotkey_radar_toggle =
             parse_string_or(map.get("hotkey_radar_toggle"), &cfg.hotkey_radar_toggle);
+        cfg.hotkey_route_prev =
+            parse_string_or(map.get("hotkey_route_prev"), &cfg.hotkey_route_prev);
+        cfg.hotkey_route_next =
+            parse_string_or(map.get("hotkey_route_next"), &cfg.hotkey_route_next);
 
         // Migrate unmodified legacy v1 hotkey defaults (which used `Shift` = Genshin Sprint
         // and right-hand `K`/`N`) to the v2 left-hand `Alt`-only defaults, while preserving
@@ -446,6 +456,10 @@ impl AppConfig {
         self.hotkey_nav_unlock = non_empty_or(&self.hotkey_nav_unlock, DEFAULT_HOTKEY_NAV_UNLOCK);
         self.hotkey_radar_toggle =
             non_empty_or(&self.hotkey_radar_toggle, DEFAULT_HOTKEY_RADAR_TOGGLE);
+        self.hotkey_route_prev =
+            non_empty_or(&self.hotkey_route_prev, DEFAULT_HOTKEY_ROUTE_PREV);
+        self.hotkey_route_next =
+            non_empty_or(&self.hotkey_route_next, DEFAULT_HOTKEY_ROUTE_NEXT);
         if self.hotkey_profile_version < CURRENT_HOTKEY_PROFILE_VERSION {
             self.hotkey_profile_version = CURRENT_HOTKEY_PROFILE_VERSION;
         }
@@ -812,6 +826,8 @@ mod tests {
         assert_eq!(cfg.hotkey_nav_layout, "alt+f7");
         assert_eq!(cfg.hotkey_nav_unlock, "alt+f6");
         assert_eq!(cfg.hotkey_radar_toggle, "alt+`");
+        assert_eq!(cfg.hotkey_route_prev, "alt+[");
+        assert_eq!(cfg.hotkey_route_next, "alt+]");
         assert_eq!(cfg.hotkey_profile_version, CURRENT_HOTKEY_PROFILE_VERSION);
         assert_eq!(cfg.ws_port, 8765);
         assert_eq!(cfg.lan_companion_port, 8766);
@@ -1001,5 +1017,20 @@ mod tests {
         let serialized = with_gp.to_json_pretty().expect("serialize");
         let reparsed = AppConfig::from_json_str(&serialized).expect("reparse");
         assert_eq!(with_gp.gamepad, reparsed.gamepad);
+    }
+
+    #[test]
+    fn radar_zoom_clamp_allows_high_zoom_up_to_max() {
+        let mut cfg = AppConfig::from_json_str(r#"{"radar_zoom": 1.5}"#).expect("mid zoom");
+        assert!((cfg.radar_zoom - 1.5).abs() < 1e-6);
+
+        cfg = AppConfig::from_json_str(r#"{"radar_zoom": 2.8}"#).expect("max zoom");
+        assert!((cfg.radar_zoom - RADAR_ZOOM_MAX).abs() < 1e-6);
+
+        cfg = AppConfig::from_json_str(r#"{"radar_zoom": 9.0}"#).expect("over max zoom");
+        assert!((cfg.radar_zoom - RADAR_ZOOM_MAX).abs() < 1e-6);
+
+        cfg = AppConfig::from_json_str(r#"{"radar_zoom": -5.0}"#).expect("under min zoom");
+        assert!((cfg.radar_zoom - RADAR_ZOOM_MIN).abs() < 1e-6);
     }
 }

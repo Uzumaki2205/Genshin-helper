@@ -215,6 +215,22 @@ impl ServerCallbacks for AppServerCallbacks {
                 "active_target".into(),
                 self.state.active_target_wire_json(),
             );
+            m.insert(
+                "hotkey_route_prev".into(),
+                Value::String(cfg.hotkey_route_prev.clone()),
+            );
+            m.insert(
+                "display_name_route_prev".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("route_prev")),
+            );
+            m.insert(
+                "hotkey_route_next".into(),
+                Value::String(cfg.hotkey_route_next.clone()),
+            );
+            m.insert(
+                "display_name_route_next".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("route_next")),
+            );
             m.insert("gamepad".into(), self.state.gamepad_status_json());
         }
         out
@@ -270,8 +286,49 @@ impl ServerCallbacks for AppServerCallbacks {
         let pin_id = json_str_trimmed(req.get("pin_id"));
         let title_raw = json_str_trimmed(req.get("title"));
         let detail_raw = json_str_trimmed(req.get("detail"));
+        let reason = json_str_trimmed(req.get("reason")).to_ascii_lowercase();
 
         if event_type == "NAV_MARK" {
+            if status == "local_only" {
+                if action == "unmark" {
+                    self.record_in_game_feedback(
+                        &event_type,
+                        &status,
+                        seq,
+                        &InGameFeedback::skipped("local_unmark_ok"),
+                    );
+                    return Ok(json!(false));
+                }
+                let display_name = if !title_raw.is_empty() {
+                    title_raw.clone()
+                } else {
+                    pin_id.clone()
+                };
+                let msg = if !detail_raw.is_empty() {
+                    detail_raw
+                } else if reason == "not_logged_in" {
+                    t("hud.flash.route_local_login", &[("name", &display_name)])
+                } else {
+                    t("hud.flash.route_local_only", &[("name", &display_name)])
+                };
+                self.state
+                    .nav_hud
+                    .flash(&msg, gh_hud::nav_hud::HudPalette::Info, 3.2);
+                self.record_in_game_feedback(
+                    &event_type,
+                    &status,
+                    seq,
+                    &InGameFeedback {
+                        shown: true,
+                        reason: "",
+                        output: "nav_flash",
+                        delivered: true,
+                        sound: "",
+                        sound_played: false,
+                    },
+                );
+                return Ok(json!(true));
+            }
             if matches!(status.as_str(), "error" | "no_nearby" | "not_found") {
                 if action != "unmark" && !pin_id.is_empty() {
                     let restored = {
@@ -2768,6 +2825,132 @@ mod tests {
 
         state.server.set_callbacks(None);
         state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn nav_mark_local_only_preserves_route_stop_without_rollback() {
+        let seq = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_route_local_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = AppServerCallbacks::new(Arc::clone(&state));
+        state
+            .nav_hud
+            .update(Default::default(), None, None, None, None, None, None, 0.0, None, None);
+
+        let route_payload = json!({
+            "format": "genshin-helper-route",
+            "version": 1,
+            "title": "Test Route",
+            "map_id": 2,
+            "sections": [{
+                "index": 0,
+                "name": "S1",
+                "stops": [
+                    { "id": "72253", "name": "Quả Quenepa", "kind": "collectible", "lat": 4532.75, "lng": -9293.625, "label_id": 17 },
+                    { "id": "route_custom_99", "name": "Custom Spot", "kind": "collectible", "lat": 4540.0, "lng": -9280.0, "label_id": 17 }
+                ],
+                "edges": [[0, 1]]
+            }]
+        });
+        let doc = gh_core::route_doc::parse_route_auto(&route_payload, None).unwrap();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.load_route_document(doc, Some(0), &[]);
+            nav.mark_collected(Some("72253"));
+            assert!(nav.collected_ids.contains("72253"));
+        }
+
+        // local_only with not_logged_in keeps collected_ids and flashes Info route_local_login.
+        let handled = cb
+            .on_action_feedback(&json!({
+                "event_type": "NAV_MARK",
+                "action": "mark",
+                "status": "local_only",
+                "reason": "not_logged_in",
+                "pin_id": "72253",
+                "title": "Quả Quenepa",
+                "detail": ""
+            }))
+            .unwrap();
+        assert_eq!(handled, json!(true));
+        assert!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .collected_ids
+                .contains("72253"),
+            "route stop must NOT be rolled back on local_only"
+        );
+        let want_login = t("hud.flash.route_local_login", &[("name", "Quả Quenepa")]);
+        let dl1 = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < dl1 {
+            if state.nav_hud.last_render_meta().subtitle == want_login {
+                break;
+            }
+            let rem = dl1.saturating_duration_since(std::time::Instant::now());
+            state.nav_hud.wait_for_render_meta(rem, |m| m.subtitle == want_login);
+        }
+        assert_eq!(state.nav_hud.last_render_meta().subtitle, want_login);
+        assert_eq!(state.nav_hud.last_render_meta().palette, gh_hud::nav_hud::HudPalette::Info);
+
+        // local_only with custom_pin flashes Info route_local_only.
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.mark_collected(Some("route_custom_99"));
+        }
+        let handled_custom = cb
+            .on_action_feedback(&json!({
+                "event_type": "NAV_MARK",
+                "action": "mark",
+                "status": "local_only",
+                "reason": "custom_pin",
+                "pin_id": "route_custom_99",
+                "title": "Custom Spot",
+                "detail": ""
+            }))
+            .unwrap();
+        assert_eq!(handled_custom, json!(true));
+        assert!(state.nav_controller.lock().unwrap().collected_ids.contains("route_custom_99"));
+        let want_custom = t("hud.flash.route_local_only", &[("name", "Custom Spot")]);
+        let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < dl2 {
+            if state.nav_hud.last_render_meta().subtitle == want_custom {
+                break;
+            }
+            let rem = dl2.saturating_duration_since(std::time::Instant::now());
+            state.nav_hud.wait_for_render_meta(rem, |m| m.subtitle == want_custom);
+        }
+        assert_eq!(state.nav_hud.last_render_meta().subtitle, want_custom);
+        assert_eq!(state.nav_hud.last_render_meta().palette, gh_hud::nav_hud::HudPalette::Info);
+
+        // local_only on unmark skips quietly (returns false) and leaves warning/info unchanged.
+        let handled_unmark = cb
+            .on_action_feedback(&json!({
+                "event_type": "NAV_MARK",
+                "action": "unmark",
+                "status": "local_only",
+                "reason": "not_logged_in",
+                "pin_id": "72253",
+                "title": "Quả Quenepa",
+                "detail": ""
+            }))
+            .unwrap();
+        assert_eq!(handled_unmark, json!(false));
+        assert_eq!(state.nav_hud.last_render_meta().subtitle, want_custom);
+
         state.nav_hud.close();
         state.hud_toast.close();
         state.guide_fetcher.stop();

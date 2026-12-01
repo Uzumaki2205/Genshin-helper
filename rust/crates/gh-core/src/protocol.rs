@@ -126,6 +126,10 @@ pub struct StatusResponse {
     pub display_name_nav_unlock: String,
     pub hotkey_radar_toggle: String,
     pub display_name_radar_toggle: String,
+    pub hotkey_route_prev: String,
+    pub display_name_route_prev: String,
+    pub hotkey_route_next: String,
+    pub display_name_route_next: String,
     pub hotkey_suppress_conflicts: bool,
     pub auto_sync_m: bool,
     pub single_monitor_mode: bool,
@@ -199,6 +203,10 @@ impl StatusResponse {
             display_name_nav_unlock: format_hotkey_display_name(&cfg.hotkey_nav_unlock),
             hotkey_radar_toggle: cfg.hotkey_radar_toggle.clone(),
             display_name_radar_toggle: format_hotkey_display_name(&cfg.hotkey_radar_toggle),
+            hotkey_route_prev: cfg.hotkey_route_prev.clone(),
+            display_name_route_prev: format_hotkey_display_name(&cfg.hotkey_route_prev),
+            hotkey_route_next: cfg.hotkey_route_next.clone(),
+            display_name_route_next: format_hotkey_display_name(&cfg.hotkey_route_next),
             hotkey_suppress_conflicts: cfg.hotkey_suppress_conflicts,
             auto_sync_m: cfg.auto_sync_m,
             single_monitor_mode: cfg.single_monitor_mode,
@@ -377,17 +385,21 @@ mod tests {
     }
 
     #[test]
-    fn status_response_default_and_from_config_expose_all_56_keys() {
+    fn status_response_default_and_from_config_expose_all_60_keys() {
         let status = StatusResponse::default();
         let val = serde_json::to_value(&status).expect("serialize StatusResponse");
         let obj = val.as_object().expect("json object");
-        assert_eq!(obj.len(), 56);
+        assert_eq!(obj.len(), 60);
         assert_eq!(obj["hotkey_nav_guide_next"], "alt+n");
         assert_eq!(obj["display_name_nav_guide_next"], "Alt + N");
         assert_eq!(obj["radar_enabled"], false);
         assert_eq!(obj["hotkey_radar_toggle"], "alt+`");
         assert_eq!(obj["hotkey_nav_unlock"], "alt+f6");
         assert_eq!(obj["display_name_nav_unlock"], "Alt + F6");
+        assert_eq!(obj["hotkey_route_prev"], "alt+[");
+        assert_eq!(obj["display_name_route_prev"], "Alt + [");
+        assert_eq!(obj["hotkey_route_next"], "alt+]");
+        assert_eq!(obj["display_name_route_next"], "Alt + ]");
         assert!(obj["radar_rect"].is_null());
         assert_eq!(obj["mmap_overlay_mode"], "full");
         assert_eq!(obj["status"], "connected");

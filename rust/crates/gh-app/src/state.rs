@@ -19,7 +19,9 @@ use gh_core::gamepad::{
 use gh_core::i18n::{get_language, set_language, t};
 use gh_core::map_bridge::PerMapAffineRegistry;
 use gh_core::multimap::MultimapDb;
-use gh_core::nav_controller::{FloorResolver, InitialNavControllerState, NavPin, NavigationController};
+use gh_core::nav_controller::{
+    FloorResolver, InitialNavControllerState, NavPin, NavigationController, RouteSectionStepResult,
+};
 use gh_core::paths::AppPaths;
 use gh_core::protocol::format_hotkey_display_name;
 use gh_core::route_doc::{
@@ -82,6 +84,8 @@ pub const REPLAY_DISPATCHABLE_HOTKEYS: &[&str] = &[
     "nav_mark",
     "nav_undo",
     "radar_toggle",
+    "route_prev",
+    "route_next",
 ];
 
 pub fn is_replay_dispatchable_hotkey(action: &str) -> bool {
@@ -145,6 +149,8 @@ pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
         "nav_toggle" => state.handle_nav_toggle_hotkey(),
         "nav_unlock" => state.handle_nav_unlock_hotkey(),
         "radar_toggle" => state.handle_radar_toggle_hotkey(),
+        "route_prev" => state.handle_route_prev_hotkey(),
+        "route_next" => state.handle_route_next_hotkey(),
         _ => {}
     }
 }
@@ -266,6 +272,8 @@ pub fn get_hotkey_field(cfg: &AppConfig, action: &str) -> String {
         "nav_toggle" => cfg.hotkey_nav_toggle.clone(),
         "nav_unlock" => cfg.hotkey_nav_unlock.clone(),
         "radar_toggle" => cfg.hotkey_radar_toggle.clone(),
+        "route_prev" => cfg.hotkey_route_prev.clone(),
+        "route_next" => cfg.hotkey_route_next.clone(),
         _ => String::new(),
     }
 }
@@ -291,6 +299,8 @@ pub fn set_hotkey_field(cfg: &mut AppConfig, action: &str, new_hk: &str) -> bool
         "nav_toggle" => cfg.hotkey_nav_toggle = norm,
         "nav_unlock" => cfg.hotkey_nav_unlock = norm,
         "radar_toggle" => cfg.hotkey_radar_toggle = norm,
+        "route_prev" => cfg.hotkey_route_prev = norm,
+        "route_next" => cfg.hotkey_route_next = norm,
         _ => return false,
     }
     true
@@ -941,11 +951,11 @@ impl AppState {
                 };
 
                 let sent = self.broadcast_nav_mark(&resolved_pin, action);
-                self.push_lan_snapshot(true);
-                if action == "mark" {
-                    self.maybe_notify_route_section_completion();
+                let section_pushed = action == "mark" && self.maybe_notify_route_section_completion();
+                if !section_pushed && !self.sync_active_route_progress_update() {
+                    self.push_lan_snapshot(true);
+                    self.broadcast_active_target_state(false);
                 }
-                self.broadcast_active_target_state(false);
                 self.lan_companion.send_event_to_clients(json!({
                     "type": "ACTION_ACK",
                     "ok": sent || action == "mark" || action == "unmark",
@@ -1214,13 +1224,13 @@ impl AppState {
         );
     }
 
-    pub fn maybe_notify_route_section_completion(&self) {
+    pub fn maybe_notify_route_section_completion(&self) -> bool {
         let evt = {
             let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
             nav.check_and_advance_completed_section()
         };
         let Some(evt) = evt else {
-            return;
+            return false;
         };
         let st = self
             .nav_controller
@@ -1240,6 +1250,20 @@ impl AppState {
         } else {
             let title = st.get("title").and_then(Value::as_str).unwrap_or("");
             self.nav_flash("hud.route.all_done", HudPalette::Success, 4.0, &[("title", title)]);
+        }
+        true
+    }
+
+    pub fn sync_active_route_progress_update(&self) -> bool {
+        let st_opt = {
+            let nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            nav.active_route_doc().map(|_| nav.route_status_json())
+        };
+        if let Some(st) = st_opt {
+            self.push_route_state_update(&st);
+            true
+        } else {
+            false
         }
     }
 
@@ -1359,30 +1383,37 @@ impl AppState {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
                     nav.sync_route_marked_ids(&marked)
                 };
-                if changed {
-                    self.maybe_notify_route_section_completion();
-                }
+                let section_pushed = if changed {
+                    self.maybe_notify_route_section_completion()
+                } else {
+                    false
+                };
                 let st = self
                     .nav_controller
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .route_status_json();
-                if changed {
+                if changed && !section_pushed {
                     self.push_route_state_update(&st);
                 }
                 Ok(st)
             }
             "section" => {
                 let idx = json_i64(req.get("section_index")).unwrap_or(0).max(0) as usize;
-                let (ok_sel, st) = {
+                let (ok_sel, lock_cleared, st) = {
                     let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+                    let had_lock = nav.locked_target_pin().is_some();
                     let ok_sel = nav.select_route_section(idx);
-                    (ok_sel, nav.route_status_json())
+                    let has_lock = nav.locked_target_pin().is_some();
+                    (ok_sel, had_lock && !has_lock, nav.route_status_json())
                 };
                 if !ok_sel {
                     return Err(CoreError::InvalidArgument(format!(
                         "Invalid section_index: {idx}"
                     )));
+                }
+                if lock_cleared {
+                    self.broadcast_target_lock_state();
                 }
                 self.push_route_state_update(&st);
                 Ok(st)
@@ -1993,6 +2024,7 @@ impl AppState {
                 "map_id": pin.map_id,
                 "floor_id": pin.floor_id,
                 "is_underground": pin.is_underground,
+                "is_route_stop": pin.stop_kind.is_some(),
                 "name": pin.display_name(),
             }),
             false,
@@ -2092,20 +2124,7 @@ impl AppState {
         self.engine_active.store(active, Ordering::Release);
         self.server.set_engine_active(active);
 
-        self.hotkey_mgr.set_enabled("sync", active);
-        self.hotkey_mgr.set_enabled("debug", active);
-        self.hotkey_mgr.set_enabled("switch", active);
-        for act in [
-            "nav_mark",
-            "nav_undo",
-            "nav_guide",
-            "nav_guide_next",
-            "nav_next",
-            "nav_layout",
-            "nav_toggle",
-            "nav_unlock",
-            "radar_toggle",
-        ] {
+        for act in HOTKEY_ACTIONS {
             self.hotkey_mgr.set_enabled(act, active);
         }
 
@@ -3224,9 +3243,11 @@ impl AppState {
             );
         }
         self.audio.play("success", false);
-        self.push_lan_snapshot(true);
-        self.maybe_notify_route_section_completion();
-        self.broadcast_active_target_state(false);
+        let section_pushed = self.maybe_notify_route_section_completion();
+        if !section_pushed && !self.sync_active_route_progress_update() {
+            self.push_lan_snapshot(true);
+            self.broadcast_active_target_state(false);
+        }
     }
 
     pub fn handle_nav_undo_hotkey(&self) {
@@ -3272,8 +3293,10 @@ impl AppState {
             );
             self.audio.play("info", false);
         }
-        self.push_lan_snapshot(true);
-        self.broadcast_active_target_state(false);
+        if !self.sync_active_route_progress_update() {
+            self.push_lan_snapshot(true);
+            self.broadcast_active_target_state(false);
+        }
     }
 
     pub fn handle_nav_guide_hotkey(self: &Arc<Self>) {
@@ -3390,6 +3413,115 @@ impl AppState {
         } else {
             // Nothing was locked: say so instead of staying silent.
             self.nav_flash("hud.flash.no_lock", HudPalette::Info, 1.8, &[]);
+        }
+    }
+
+    pub fn handle_route_prev_hotkey(self: &Arc<Self>) {
+        self.handle_route_section_step_hotkey(-1);
+    }
+
+    pub fn handle_route_next_hotkey(self: &Arc<Self>) {
+        self.handle_route_section_step_hotkey(1);
+    }
+
+    fn handle_route_section_step_hotkey(self: &Arc<Self>, delta: isize) {
+        if !self.engine_active.load(Ordering::Acquire) {
+            return;
+        }
+        let (step, status_opt, next_target) = {
+            let mut nav = self.nav_controller.lock().unwrap_or_else(|e| e.into_inner());
+            let step = nav.step_route_section(delta);
+            if matches!(step, RouteSectionStepResult::Switched { .. }) {
+                let st = nav.route_status_json();
+                let tgt = nav.current_target_peek().cloned();
+                (step, Some(st), tgt)
+            } else {
+                (step, None, None)
+            }
+        };
+        let nav_hud_enabled = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .nav_hud_enabled;
+        let game_rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+
+        match step {
+            RouteSectionStepResult::NoRoute => {
+                self.nav_flash("hud.flash.route_none", HudPalette::Warning, 2.4, &[]);
+                if !nav_hud_enabled {
+                    self.hud_toast.show_toast(
+                        &t("hud.flash.route_none", &[]),
+                        "",
+                        ToastKind::Warning,
+                        2200,
+                        game_rect,
+                    );
+                }
+            }
+            RouteSectionStepResult::SingleSection { section_name, .. } => {
+                self.nav_flash(
+                    "hud.flash.route_single_section",
+                    HudPalette::Info,
+                    2.2,
+                    &[("name", &section_name)],
+                );
+                if !nav_hud_enabled {
+                    self.hud_toast.show_toast(
+                        &t("hud.flash.route_single_section", &[("name", &section_name)]),
+                        "",
+                        ToastKind::Info,
+                        2200,
+                        game_rect,
+                    );
+                }
+            }
+            RouteSectionStepResult::Switched {
+                section_index,
+                section_total,
+                section_name,
+                done,
+                total,
+                lock_cleared,
+            } => {
+                if lock_cleared {
+                    self.broadcast_target_lock_state();
+                }
+                if let Some(ref st) = status_opt {
+                    self.push_route_state_update(st);
+                }
+                self.ensure_guide(next_target.as_ref());
+                self.audio.play("info", false);
+
+                let sec = format!("S{}/{}", section_index + 1, section_total);
+                let progress = format!("{done}/{total}");
+                let short_tag = format!("S{}", section_index + 1);
+                let sec_name = section_name.trim();
+                let msg = if sec_name.is_empty() || sec_name.eq_ignore_ascii_case(&short_tag) {
+                    t(
+                        "hud.flash.route_section_switched_short",
+                        &[("sec", &sec), ("progress", &progress)],
+                    )
+                } else {
+                    t(
+                        "hud.flash.route_section_switched",
+                        &[("sec", &sec), ("name", sec_name), ("progress", &progress)],
+                    )
+                };
+                self.nav_hud.flash(&msg, HudPalette::Info, 2.6);
+                if !nav_hud_enabled {
+                    self.hud_toast
+                        .show_toast(&msg, "", ToastKind::Info, 2200, game_rect);
+                }
+                self.record_diag_event(
+                    "route_section_hotkey",
+                    &format!("delta={delta} sec={}/{}", section_index + 1, section_total),
+                );
+            }
         }
     }
 
@@ -5832,12 +5964,255 @@ mod tests {
         }
 
         // User explicitly disables gamepad (and clears) -> subsequent controller connects stay off!
-        state
-            .set_gamepad(&json!({ "enabled": false, "clear": true }))
+        state.set_gamepad(&json!({ "enabled": false, "clear": true }))
             .unwrap();
         assert!(!state.maybe_auto_enable_gamepad_with_count(1));
         assert!(!state.config.read().unwrap().gamepad.enabled);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn route_mark_and_undo_stamp_is_route_stop_and_emit_route_updated() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_route_mark_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        let port = state.server.start().await.unwrap();
+        let _hb = http_get_json(port, "/poll?since=-1").await;
+
+        let route_payload = json!({
+            "format": "genshin-helper-route",
+            "version": 1,
+            "title": "Natlan Quenepa",
+            "map_id": 2,
+            "sections": [{
+                "index": 0,
+                "name": "S1",
+                "stops": [
+                    { "id": "72253", "name": "Quenepa #1", "kind": "collectible", "lat": 4532.75, "lng": -9293.625, "label_id": 17 },
+                    { "id": "72254", "name": "Quenepa #2", "kind": "collectible", "lat": 4535.0, "lng": -9291.0, "label_id": 17 }
+                ],
+                "edges": [[0, 1]]
+            }]
+        });
+        state.handle_route_command(&route_payload).unwrap();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let _ = nav.compute_guidance(4531.2, -9294.5, Some(226.0), 2, None, false, "TRACKING", "");
+        }
+
+        // Skip initial ROUTE_UPDATED / NAV_TARGET_UPDATED from load without triggering a long-poll HEARTBEAT.
+        let mut cur_seq = state.server.latest_seq();
+
+        state.handle_nav_mark_hotkey();
+
+        let mut saw_mark = false;
+        let mut saw_route_done1 = false;
+        for _ in 0..8 {
+            let ev = http_get_json(port, &format!("/poll?since={cur_seq}")).await;
+            let next_s = ev["_seq"].as_u64().unwrap_or(cur_seq);
+            if next_s > cur_seq {
+                cur_seq = next_s;
+            }
+            match ev["type"].as_str() {
+                Some("NAV_MARK_PIN") if ev["action"] == "mark" => {
+                    assert_eq!(ev["pin_id"], json!("72253"));
+                    assert_eq!(ev["is_route_stop"], json!(true));
+                    saw_mark = true;
+                }
+                Some("ROUTE_UPDATED") if ev["section_done"] == json!(1) => {
+                    saw_route_done1 = true;
+                }
+                _ => {}
+            }
+            if saw_mark && saw_route_done1 {
+                break;
+            }
+        }
+        assert!(saw_mark && saw_route_done1, "expected NAV_MARK_PIN(is_route_stop=true) & ROUTE_UPDATED(section_done=1)");
+
+        state.handle_nav_undo_hotkey();
+
+        let mut saw_unmark = false;
+        let mut saw_route_done0 = false;
+        for _ in 0..8 {
+            let ev = http_get_json(port, &format!("/poll?since={cur_seq}")).await;
+            let next_s = ev["_seq"].as_u64().unwrap_or(cur_seq);
+            if next_s > cur_seq {
+                cur_seq = next_s;
+            }
+            match ev["type"].as_str() {
+                Some("NAV_MARK_PIN") if ev["action"] == "unmark" => {
+                    assert_eq!(ev["pin_id"], json!("72253"));
+                    assert_eq!(ev["is_route_stop"], json!(true));
+                    saw_unmark = true;
+                }
+                Some("ROUTE_UPDATED") if ev["section_done"] == json!(0) => {
+                    saw_route_done0 = true;
+                }
+                _ => {}
+            }
+            if saw_unmark && saw_route_done0 {
+                break;
+            }
+        }
+        assert!(saw_unmark && saw_route_done0, "expected NAV_MARK_PIN(unmark, is_route_stop=true) & ROUTE_UPDATED(section_done=0)");
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn route_prev_and_next_hotkeys_switch_sections_broadcast_and_resist_bounce() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_state_route_sec_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = make_test_state(&root);
+        let port = state.server.start().await.unwrap();
+        let _hb = http_get_json(port, "/poll?since=-1").await;
+
+        // 1. No route -> warning HUD flash.
+        state.handle_route_next_hotkey();
+        assert_eq!(
+            state.nav_hud.flash_text(),
+            Some(t("hud.flash.route_none", &[]))
+        );
+
+        // 2. Load a 2-section route and lock a single pin beforehand.
+        let route_payload = json!({
+            "format": "genshin-helper-route",
+            "version": 1,
+            "title": "Two Section Route",
+            "map_id": 2,
+            "sections": [
+                {
+                    "index": 0,
+                    "name": "Mondstadt",
+                    "stops": [
+                        { "id": "81001", "name": "Chest 1", "kind": "collectible", "lat": 0.0, "lng": 0.0, "label_id": 17 }
+                    ],
+                    "edges": []
+                },
+                {
+                    "index": 1,
+                    "name": "Liyue",
+                    "stops": [
+                        { "id": "81002", "name": "Chest 2", "kind": "collectible", "lat": 1200.0, "lng": 0.0, "label_id": 17 }
+                    ],
+                    "edges": []
+                }
+            ]
+        });
+        state.handle_route_command(&route_payload).unwrap();
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            let _ = nav.compute_guidance(0.0, 0.0, Some(0.0), 2, None, false, "TRACKING", "");
+            nav.lock_target_pin(NavPin {
+                id: "999999".to_owned(),
+                name: "Locked".to_owned(),
+                lat: -400.0,
+                lng: 0.0,
+                map_id: 2,
+                ..Default::default()
+            });
+        }
+        let mut cur_seq = state.server.latest_seq();
+
+        // 3. route_next switches 0 -> 1, clears target lock, flashes S2/2, broadcasts ROUTE_UPDATED.
+        state.handle_route_next_hotkey();
+        assert!(state.nav_controller.lock().unwrap().locked_target_pin().is_none());
+        assert_eq!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .active_route_doc()
+                .map(|(_, idx)| idx),
+            Some(1)
+        );
+        let expected_s2 = t(
+            "hud.flash.route_section_switched",
+            &[("sec", "S2/2"), ("name", "Liyue"), ("progress", "0/1")],
+        );
+        assert_eq!(state.nav_hud.flash_text(), Some(expected_s2));
+
+        let mut saw_sec1 = false;
+        let mut saw_unlock = false;
+        for _ in 0..8 {
+            let ev = http_get_json(port, &format!("/poll?since={cur_seq}")).await;
+            let next_s = ev["_seq"].as_u64().unwrap_or(cur_seq);
+            if next_s > cur_seq {
+                cur_seq = next_s;
+            }
+            match ev["type"].as_str() {
+                Some("ROUTE_UPDATED") if ev["active_section"] == json!(1) => {
+                    saw_sec1 = true;
+                }
+                Some("TARGET_LOCK_UPDATED") if ev["locked_target"].is_null() => {
+                    saw_unlock = true;
+                }
+                _ => {}
+            }
+            if saw_sec1 && saw_unlock {
+                break;
+            }
+        }
+        assert!(saw_sec1 && saw_unlock, "expected ROUTE_UPDATED(active_section=1) and TARGET_LOCK_UPDATED(null)");
+
+        // 4. Even while standing at Section 1 (0, 0), tick must NOT bounce back to Section 0.
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            assert!(nav.advance_route_on_position(2, 5.0, 0.0).is_none());
+            assert_eq!(nav.active_route_doc().map(|(_, idx)| idx), Some(1));
+        }
+
+        // 5. route_prev returns 1 -> 0 and emits ROUTE_UPDATED(active_section=0).
+        state.handle_route_prev_hotkey();
+        assert_eq!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .active_route_doc()
+                .map(|(_, idx)| idx),
+            Some(0)
+        );
+        let mut saw_sec0 = false;
+        for _ in 0..8 {
+            let ev = http_get_json(port, &format!("/poll?since={cur_seq}")).await;
+            let next_s = ev["_seq"].as_u64().unwrap_or(cur_seq);
+            if next_s > cur_seq {
+                cur_seq = next_s;
+            }
+            if ev["type"].as_str() == Some("ROUTE_UPDATED") && ev["active_section"] == json!(0) {
+                saw_sec0 = true;
+                break;
+            }
+        }
+        assert!(saw_sec0, "expected ROUTE_UPDATED(active_section=0)");
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

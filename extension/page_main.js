@@ -4443,7 +4443,7 @@
     // =========================================================================
     // 5.1 In-game Mark / Unmark of the exact Mini-HUD target (no Alt+Tab)
     // =========================================================================
-    function _sendNavMarkFeedback(action, status, title, seq, pinId = null) {
+    function _sendNavMarkFeedback(action, status, title, seq, pinId = null, detail = '', reason = '') {
         apiRequest('/action_feedback', {
             method: 'POST',
             body: {
@@ -4451,7 +4451,8 @@
                 action: action,
                 status: status,
                 title: title || '',
-                detail: '',
+                detail: detail || '',
+                reason: reason || '',
                 pin_id: (pinId !== null && pinId !== undefined) ? String(pinId) : '',
                 seq: typeof seq === 'number' ? seq : 0
             }
@@ -5561,6 +5562,93 @@
         return restoreView;
     }
 
+    async function _markPinViaHoyolabApi(mapId, pointId, action) {
+        const apiLang = (window.GHI18n && window.GHI18n.getLang() === 'vi') ? 'vi-vn' : 'en-us';
+        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/batch_mark_map_point?app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        try {
+            const resp = await fetch(url, {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-rpc-map_version': '4.5'
+                },
+                body: JSON.stringify({
+                    map_id: Number(mapId) || 2,
+                    app_sn: 'ys_obc',
+                    lang: apiLang,
+                    list: [{ point_id: Number(pointId), is_delete: action === 'unmark' }]
+                })
+            });
+            const json = await resp.json().catch(() => null);
+            const retcode = (json && typeof json.retcode === 'number') ? json.retcode : null;
+            if (resp.ok && retcode === 0) {
+                return { ok: true, retcode: 0 };
+            }
+            const msgStr = (json && json.message) ? String(json.message) : `HTTP ${resp.status}`;
+            const notLoggedIn = (
+                resp.status === 401 ||
+                resp.status === 403 ||
+                retcode === -100 ||
+                retcode === -2004 ||
+                retcode === 10001 ||
+                /log\s*in|sign\s*in|unauth/i.test(msgStr)
+            );
+            return {
+                ok: false,
+                notLoggedIn,
+                retcode,
+                status: resp.status,
+                message: msgStr
+            };
+        } catch (e) {
+            return {
+                ok: false,
+                notLoggedIn: false,
+                networkError: true,
+                message: (e && e.message) ? e.message : 'Network error'
+            };
+        }
+    }
+
+    async function _syncStoreMarkPointList(ctx, targetMapId) {
+        const curMid = getCurrentWebMapId();
+        const mid = (targetMapId !== null && targetMapId !== undefined && !isNaN(Number(targetMapId)))
+            ? parseInt(targetMapId, 10)
+            : curMid;
+        const apiLang = (window.GHI18n && window.GHI18n.getLang() === 'vi') ? 'vi-vn' : 'en-us';
+        const url = `https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/mark_map_point_list?map_id=${encodeURIComponent(mid)}&app_sn=ys_obc&lang=${encodeURIComponent(apiLang)}`;
+        try {
+            const env = await _fetchHoyolabOriginJson(url);
+            if (!env || (env.retcode !== 0 && env.retcode !== undefined)) {
+                return cachedMarkedIdsByMap.get(mid) || new Set();
+            }
+            const ids = _extractMarkedIdsFromEnvelope(env);
+            _applyLocalOverridesToSet(mid, ids);
+            cachedMarkedIdsByMap.set(mid, ids);
+            cachedMarkedFetchedAt.set(mid, Date.now());
+            if (mid === curMid) {
+                const curCtx = ctx || findMapContext();
+                const gisVm = curCtx ? resolveGisVm(curCtx) : null;
+                const rawList = (env.data && Array.isArray(env.data.list))
+                    ? env.data.list
+                    : ((env.data && Array.isArray(env.data.point_list)) ? env.data.point_list : null);
+                if (gisVm && gisVm.$store && rawList && typeof gisVm.$store.commit === 'function') {
+                    try { gisVm.$store.commit('updateMarkPointList', rawList); } catch (e) {}
+                }
+                if (gisVm && Array.isArray(gisVm.markerList) && gisVm.markerList.length > 0 && typeof gisVm.refreshMarkStatus === 'function') {
+                    try { gisVm.refreshMarkStatus(); } catch (e) {}
+                }
+                if (gisVm && typeof gisVm.$gemit === 'function') {
+                    try { gisVm.$gemit('updateMarkerCount'); } catch (e) {}
+                }
+            }
+            return ids;
+        } catch (e) {
+            return cachedMarkedIdsByMap.get(mid) || new Set();
+        }
+    }
+
     async function handleNavMarkPin(data) {
         const rawPinId = (data && data.pin_id !== undefined && data.pin_id !== null) ? String(data.pin_id) : '';
         if (rawPinId.includes(':')) return;
@@ -5569,7 +5657,8 @@
         const task = navMarkChain.then(async () => {
             const action = (data && data.action === 'unmark') ? 'unmark' : 'mark';
             const seq = typeof data._seq === 'number' ? data._seq : 0;
-            const pinId = (data && data.pin_id !== undefined && data.pin_id !== null) ? String(data.pin_id) : '';
+            const pinId = rawPinId.trim();
+            const isRouteStop = Boolean(data && data.is_route_stop);
             const name = (data && data.name) || tr('page.sync.default_pin_title');
             let restoreView = null;
             let ctx = null;
@@ -5577,16 +5666,97 @@
                 const lat = Number(data.lat);
                 const lng = Number(data.lng);
                 ctx = findMapContext();
-                const targetMapId = data.map_id ? parseInt(data.map_id, 10) : 2;
-                if (!ctx || !ctx.map || !Number.isFinite(lat) || !Number.isFinite(lng) || targetMapId !== getCurrentWebMapId()) {
-                    _sendNavMarkFeedback(action, 'error', name, seq, pinId);
-                    return;
+                const curMapId = getCurrentWebMapId();
+                const targetMapId = data.map_id ? parseInt(data.map_id, 10) : curMapId;
+                const sameMap = Boolean(ctx && ctx.map && targetMapId === curMapId);
+                const numericPinId = /^\d+$/.test(pinId) ? Number(pinId) : NaN;
+                const isHoyolabNumericId = Number.isSafeInteger(numericPinId) && numericPinId > 0;
+                const gisVm = sameMap ? resolveGisVm(ctx) : null;
+                const inRouteDetail = Boolean(
+                    (gisVm && gisVm.$store && gisVm.$store.state && gisVm.$store.state.routeState === 'detail') ||
+                    document.querySelector('.route-detail')
+                );
+                if (sameMap) {
+                    _ensureMarkRedrawHooks(ctx);
                 }
-                _ensureMarkRedrawHooks(ctx);
-                const found = _findMarkerForPin(ctx, data.pin_id, lat, lng);
+                const found = (sameMap && !inRouteDetail && Number.isFinite(lat) && Number.isFinite(lng))
+                    ? _findMarkerForPin(ctx, data.pin_id, lat, lng)
+                    : null;
                 if (!found) {
-                    setLog(tr('page.nav.pin_not_found', { name }), '#f59e0b');
-                    _sendNavMarkFeedback(action, 'not_found', name, seq, pinId);
+                    if (isHoyolabNumericId) {
+                        const apiRes = await _markPinViaHoyolabApi(targetMapId, numericPinId, action);
+                        if (apiRes.ok) {
+                            _setLocalMarkOverride(targetMapId, pinId, action === 'mark', 8000);
+                            let curSet = cachedMarkedIdsByMap.get(targetMapId);
+                            if (!curSet) {
+                                curSet = new Set();
+                                cachedMarkedIdsByMap.set(targetMapId, curSet);
+                            }
+                            if (action === 'mark') curSet.add(pinId);
+                            else curSet.delete(pinId);
+                            setLog(
+                                tr(action === 'mark' ? 'page.nav.marked_direct' : 'page.nav.unmarked_direct', { name }),
+                                '#22c55e'
+                            );
+                            _sendNavMarkFeedback(action, action === 'mark' ? 'marked' : 'unmarked', name, seq, pinId);
+                            _syncStoreMarkPointList(ctx, targetMapId).finally(() => {
+                                const latestCtx = findMapContext() || ctx;
+                                const latestMid = getCurrentWebMapId();
+                                if (latestCtx && targetMapId === latestMid) {
+                                    const unmarkedSet = (action === 'unmark' && pinId) ? new Set([pinId]) : null;
+                                    _reconcileMarkedVisuals(latestCtx, {
+                                        skipSelectedPopup: false,
+                                        unmarkedIds: unmarkedSet,
+                                        forceRedraw: true
+                                    });
+                                    pushLanPinsSnapshot(latestCtx, latestMid, true);
+                                    if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+                                        pushNearbyPinsToServer(
+                                            playerLastState.lat,
+                                            playerLastState.lng,
+                                            latestMid,
+                                            playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
+                                            { force: true }
+                                        );
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                        if (apiRes.notLoggedIn) {
+                            if (isRouteStop) {
+                                setLog(tr('page.nav.route_local_login', { name }), '#38bdf8');
+                                _sendNavMarkFeedback(action, 'local_only', name, seq, pinId, '', 'not_logged_in');
+                            } else {
+                                setLog(tr('page.export.login_required'), '#f59e0b');
+                                _sendNavMarkFeedback(action, 'error', name, seq, pinId, tr('page.export.login_required'), 'not_logged_in');
+                            }
+                            return;
+                        }
+                        if (isRouteStop) {
+                            setLog(tr('page.nav.route_local_only', { name }), '#38bdf8');
+                            _sendNavMarkFeedback(
+                                action,
+                                'local_only',
+                                name,
+                                seq,
+                                pinId,
+                                '',
+                                apiRes.networkError ? 'network_error' : 'custom_or_unmarkable'
+                            );
+                        } else {
+                            setLog(tr('page.nav.pin_not_found', { name }), '#f59e0b');
+                            _sendNavMarkFeedback(action, 'not_found', name, seq, pinId);
+                        }
+                        return;
+                    }
+                    if (isRouteStop) {
+                        setLog(tr('page.nav.route_local_only', { name }), '#38bdf8');
+                        _sendNavMarkFeedback(action, 'local_only', name, seq, pinId, '', 'custom_pin');
+                    } else {
+                        setLog(tr('page.nav.pin_not_found', { name }), '#f59e0b');
+                        _sendNavMarkFeedback(action, 'not_found', name, seq, pinId);
+                    }
                     return;
                 }
                 const markerPid = found.marker && (found.marker.pointId ?? found.marker.id);

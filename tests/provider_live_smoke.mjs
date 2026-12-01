@@ -1397,6 +1397,30 @@ async function main() {
         `pin=${asPinId} status=${asFb?.status} detail="${asFb?.detail}" toastVisible=${asToast?.visible}`
       );
 
+      // Guest route stop check on live AppSample -> must report local_only (not_logged_in) instead of rolling back
+      const fbBeforeRoute = recorded.action_feedback.length;
+      pushServerEvent({
+        type: 'NAV_MARK_PIN',
+        pin_id: asPinId,
+        action: 'mark',
+        is_route_stop: true,
+        name: 'Route Chest',
+        target_provider: 'appsample',
+        owner_tab_id: asBoot.tabId
+      });
+      const asRouteFb = await waitUntil(() => {
+        const list = recorded.action_feedback.slice(fbBeforeRoute);
+        return list.find((x) => x && x.pin_id === asPinId);
+      }, 10000, 150);
+      const asRouteLocalOk = Boolean(
+        asPinId && asRouteFb && asRouteFb.status === 'local_only' && asRouteFb.reason === 'not_logged_in'
+      );
+      record(
+        'appsample_live_route_guest_local_only',
+        asRouteLocalOk,
+        `pin=${asPinId} status=${asRouteFb?.status} reason=${asRouteFb?.reason}`
+      );
+
       // GATING: 8-heading walk on AppSample
       const asWalk = await runEightHeadingWalk(asTab.page, 'appsample', -500, 1000);
       const asWalkSummary = `maxArrowErr=${asWalk.maxArrowErr.toFixed(1)}deg maxConeErr=${asWalk.maxConeErr.toFixed(1)}deg maxPosErr=${asWalk.maxPosErr.toFixed(2)}px fov=${asWalk.allFov}`;
@@ -1853,6 +1877,69 @@ async function main() {
           }
         }
         record('kongying_live_guest_mark_unmark', kyMarkOk, kyMarkDetail);
+
+        // Route stop mark + unmark on live Kongying v3 with filter OFF (selected_item_list cleared)
+        let kyFilterOffOk = false;
+        let kyFilterOffDetail = 'no pins available';
+        if (kyPinInfo) {
+          await kyTab.page.eval(`(() => {
+            const qapp = document.querySelector('#q-app');
+            const router = qapp && qapp.__vue_app__ && qapp.__vue_app__.config && qapp.__vue_app__.config.globalProperties && qapp.__vue_app__.config.globalProperties.$router;
+            const matched = router && router.currentRoute && router.currentRoute.value && router.currentRoute.value.matched;
+            for (const r of (matched || [])) {
+              const def = r && r.instances && r.instances.default;
+              if (def && def.mainStore) {
+                window.__ghSavedKyItems = def.mainStore.selected_item_list;
+                def.mainStore.selected_item_list = [];
+                break;
+              }
+            }
+            return true;
+          })()`);
+          try {
+            const fbF0 = recorded.action_feedback.length;
+            pushServerEvent({
+              type: 'NAV_MARK_PIN',
+              pin_id: kyPinInfo.id,
+              action: 'mark',
+              is_route_stop: true,
+              target_provider: 'kongying',
+              owner_tab_id: kyBoot.tabId
+            });
+            const fbFMark = await waitUntil(() => recorded.action_feedback.slice(fbF0).find((x) => x && x.pin_id === kyPinInfo.id && x.action === 'mark'), 10000, 150);
+            const hasFMark = await kyTab.page.eval(`JSON.parse(localStorage.getItem('marked_layers') || '[]').map(String).includes(${JSON.stringify(kyPinInfo.rawId)})`);
+
+            const fbF1 = recorded.action_feedback.length;
+            pushServerEvent({
+              type: 'NAV_MARK_PIN',
+              pin_id: kyPinInfo.id,
+              action: 'unmark',
+              is_route_stop: true,
+              target_provider: 'kongying',
+              owner_tab_id: kyBoot.tabId
+            });
+            const fbFUnmark = await waitUntil(() => recorded.action_feedback.slice(fbF1).find((x) => x && x.pin_id === kyPinInfo.id && x.action === 'unmark'), 10000, 150);
+            const hasFUnmark = await kyTab.page.eval(`JSON.parse(localStorage.getItem('marked_layers') || '[]').map(String).includes(${JSON.stringify(kyPinInfo.rawId)})`);
+
+            kyFilterOffOk = Boolean(hasFMark && !hasFUnmark && fbFMark?.status === 'ok' && fbFUnmark?.status === 'ok');
+            kyFilterOffDetail = `pin=${kyPinInfo.id} hasFMark=${hasFMark} hasFUnmark=${hasFUnmark} fbMark=${fbFMark?.status} fbUnmark=${fbFUnmark?.status}`;
+          } finally {
+            await kyTab.page.eval(`(() => {
+              const qapp = document.querySelector('#q-app');
+              const router = qapp && qapp.__vue_app__ && qapp.__vue_app__.config && qapp.__vue_app__.config.globalProperties && qapp.__vue_app__.config.globalProperties.$router;
+              const matched = router && router.currentRoute && router.currentRoute.value && router.currentRoute.value.matched;
+              for (const r of (matched || [])) {
+                const def = r && r.instances && r.instances.default;
+                if (def && def.mainStore && window.__ghSavedKyItems !== undefined) {
+                  def.mainStore.selected_item_list = window.__ghSavedKyItems;
+                  delete window.__ghSavedKyItems;
+                  break;
+                }
+              }
+            })()`).catch(() => {});
+          }
+        }
+        record('kongying_live_route_filter_off_mark_unmark', kyFilterOffOk, kyFilterOffDetail);
 
         // GATING: 8-heading walk on Kongying v3
         const kyWalk = await runEightHeadingWalk(kyTab.page, 'kongying', -500, 1000);

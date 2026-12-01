@@ -593,7 +593,7 @@ function buildAppSampleHtml(fixture) {
           return: null
         }
       };
-      window.__ghFixtureHandles = { map, store, catalog, adapter, mapSync, overlayCalls, renderInfoWindow };
+      window.__ghFixtureHandles = { map, store, catalog, progress, adapter, mapSync, overlayCalls, renderInfoWindow };
     })();
   </script>
   <script src="/__gh/i18n.js"></script>
@@ -1682,6 +1682,89 @@ async function main() {
     })()`);
     record('appsample_route_commands_import_export_clear', asRouteCmdRes.ok, JSON.stringify(asRouteCmdRes));
 
+    // (h4b) AppSample Route smart mark parity: guest route stop local_only, guest sync_marked skip, signed-in filter-OFF & foundPending wait
+    const asRouteMarkRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+      const tid = window.__GH_BRIDGE__.tabId;
+
+      // 1. Guest route stop -> local_only (not_logged_in) + syncActiveRouteMarkedIds must NOT emit sync_marked: []
+      window.__ghSendServerEvent({
+        type: 'ROUTE_UPDATED',
+        active: true,
+        title: 'Guest Route',
+        provider: 'appsample',
+        map_id: 2,
+        active_section: 0,
+        section_count: 1,
+        section_done: 0,
+        section_total: 1,
+        active_edges: [],
+        active_stops: [{ id: 'appsample:301', kind: 'collectible', lat: -2000, lng: 1500, collected: false }]
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const syncRouteCallsBefore = window.__ghRequests.filter((r) => r.path === '/route' && r.body?.action === 'sync_marked').length;
+      window.__ghSendServerEvent({
+        type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', is_route_stop: true,
+        name: 'Guest Chest', target_provider: 'appsample', owner_tab_id: tid, _seq: 410
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      const fbGuestRoute = window.__ghRequests.filter((r) => r.path === '/action_feedback').find((r) => r.body?.seq === 410)?.body || null;
+      const guestRouteSyncSkipped = window.__ghRequests.filter((r) => r.path === '/route' && r.body?.action === 'sync_marked').length === syncRouteCallsBefore;
+
+      // 2. Signed-in with filter OFF (types: []) + in-flight foundPending -> waits for pending, updates state.found, returns status='ok'
+      const st = h.store.getState();
+      st.user = { uid: 'u1' };
+      st.types = [];
+      st.foundPending = 'other';
+      setTimeout(() => { st.foundPending = null; }, 140);
+      window.__ghSendServerEvent({
+        type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', is_route_stop: true,
+        name: 'Signed Chest', target_provider: 'appsample', owner_tab_id: tid, _seq: 411
+      });
+      await new Promise((r) => setTimeout(r, 320));
+      const fbSignedOk = window.__ghRequests.filter((r) => r.path === '/action_feedback').find((r) => r.body?.seq === 411)?.body || null;
+      const markedOk = st.found.has('301') && fbSignedOk?.status === 'ok';
+
+      // 3. Signed-in silent cloud failure (toggleFound resolves without changing state.found)
+      //    -> local_only for route stop vs error for normal pin.
+      st.found.delete('301');
+      const origToggle = h.progress.toggleFound;
+      h.progress.toggleFound = async () => {};
+      window.__ghSendServerEvent({
+        type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', is_route_stop: true,
+        name: 'Silent Fail Route', target_provider: 'appsample', owner_tab_id: tid, _seq: 412
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      const fbSilentRoute = window.__ghRequests.filter((r) => r.path === '/action_feedback').find((r) => r.body?.seq === 412)?.body || null;
+      window.__ghSendServerEvent({
+        type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', is_route_stop: false,
+        name: 'Silent Fail Normal', target_provider: 'appsample', owner_tab_id: tid, _seq: 413
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      const fbSilentNormal = window.__ghRequests.filter((r) => r.path === '/action_feedback').find((r) => r.body?.seq === 413)?.body || null;
+
+      h.progress.toggleFound = origToggle;
+      st.found.delete('301');
+      st.user = null;
+      st.types = ['o5', 'o17'];
+      window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', active: false });
+      await new Promise((r) => setTimeout(r, 40));
+
+      return {
+        ok: fbGuestRoute?.status === 'local_only' && fbGuestRoute?.reason === 'not_logged_in' &&
+          guestRouteSyncSkipped && markedOk &&
+          fbSilentRoute?.status === 'local_only' && fbSilentRoute?.reason === 'web_sync_skipped' &&
+          fbSilentNormal?.status === 'error',
+        fbGuestRoute,
+        guestRouteSyncSkipped,
+        fbSignedOk,
+        markedOk,
+        fbSilentRoute,
+        fbSilentNormal
+      };
+    })()`);
+    record('appsample_route_smart_mark_and_filter_off', asRouteMarkRes.ok, JSON.stringify(asRouteMarkRes));
+
     // (h5) AppSample DIAGNOSTIC_CAPTURED modal: renders, tag appends, Save & Zip, Save Note
     const asDiagRes = await page.eval(`(async () => {
       const saveReqsBefore = window.__ghRequests.filter((r) => r.path === '/save_diagnostic_note').length;
@@ -2162,13 +2245,45 @@ async function main() {
 
       const markOk = afterMarkList.includes('1288') && fbMark?.body?.status === 'ok' && fbMark?.body?.action === 'mark';
       const unmarkOk = !afterUnmarkList.includes('1288') && fbUnmark?.body?.status === 'ok' && fbUnmark?.body?.action === 'unmark';
+
+      // Mark & unmark route stop with filter OFF (selected_item_list empty)
+      const h = window.__ghFixtureHandles;
+      const prevItems = h.mainStore.selected_item_list;
+      h.mainStore.selected_item_list = [];
+      window.__ghSendServerEvent({
+        type: 'NAV_MARK_PIN',
+        pin_id: 'kongying:1288',
+        action: 'mark',
+        is_route_stop: true,
+        target_provider: 'kongying',
+        owner_tab_id: window.__GH_BRIDGE__.tabId,
+        _seq: 27
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      const filterOffMarkOk = JSON.parse(localStorage.getItem('marked_layers') || '[]').map(String).includes('1288') &&
+        window.__ghRequests.filter((r) => r.path === '/action_feedback').slice(-1)[0]?.body?.status === 'ok';
+      window.__ghSendServerEvent({
+        type: 'NAV_MARK_PIN',
+        pin_id: 'kongying:1288',
+        action: 'unmark',
+        is_route_stop: true,
+        target_provider: 'kongying',
+        owner_tab_id: window.__GH_BRIDGE__.tabId,
+        _seq: 28
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      const filterOffUnmarkOk = !JSON.parse(localStorage.getItem('marked_layers') || '[]').map(String).includes('1288') &&
+        window.__ghRequests.filter((r) => r.path === '/action_feedback').slice(-1)[0]?.body?.status === 'ok';
+      h.mainStore.selected_item_list = prevItems;
+      const refreshCountAfter = h.getRefreshCount();
+
       return {
-        ok: lockedOwn && clearedForeign && ignoredOk && markOk && unmarkOk && refreshCount >= 2,
-        lockedOwn, clearedForeign, ignoredOk, markOk, unmarkOk, refreshCount,
+        ok: lockedOwn && clearedForeign && ignoredOk && markOk && unmarkOk && filterOffMarkOk && filterOffUnmarkOk && refreshCountAfter >= 4,
+        lockedOwn, clearedForeign, ignoredOk, markOk, unmarkOk, filterOffMarkOk, filterOffUnmarkOk, refreshCount: refreshCountAfter,
         afterMarkList, afterUnmarkList
       };
     })()`);
-    record('kongying_target_lock_isolation_and_mark_unmark', kyMarkAndLockRes.ok, `locked=${kyMarkAndLockRes.lockedOwn} cleared=${kyMarkAndLockRes.clearedForeign} ignored=${kyMarkAndLockRes.ignoredOk} mark=${kyMarkAndLockRes.markOk} unmark=${kyMarkAndLockRes.unmarkOk}`);
+    record('kongying_target_lock_isolation_and_mark_unmark', kyMarkAndLockRes.ok, `locked=${kyMarkAndLockRes.lockedOwn} cleared=${kyMarkAndLockRes.clearedForeign} ignored=${kyMarkAndLockRes.ignoredOk} mark=${kyMarkAndLockRes.markOk} unmark=${kyMarkAndLockRes.unmarkOk} fOffMark=${kyMarkAndLockRes.filterOffMarkOk} fOffUnmark=${kyMarkAndLockRes.filterOffUnmarkOk} refresh=${kyMarkAndLockRes.refreshCount}`);
 
     // (k0b) Kongying 4-corner target reticle overlay (bundled-Leaflet DOM fallback + move reposition)
     const kyReticleRes = await page.eval(`(async () => {

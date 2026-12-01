@@ -1112,6 +1112,23 @@ pub struct SectionCompletedEvent {
     pub route_completed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteSectionStepResult {
+    NoRoute,
+    SingleSection {
+        section_index: usize,
+        section_name: String,
+    },
+    Switched {
+        section_index: usize,
+        section_total: usize,
+        section_name: String,
+        done: usize,
+        total: usize,
+        lock_cleared: bool,
+    },
+}
+
 pub struct NavigationController {
     pub space_debounce_frames: usize,
     pending_space: Option<SpaceKey>,
@@ -1146,6 +1163,8 @@ pub struct NavigationController {
     route_index: usize,
     active_route: Option<RouteDocument>,
     active_section_idx: usize,
+    last_route_player_pos: Option<(i32, f64, f64)>,
+    manual_section_anchor: Option<(i32, f64, f64)>,
 
     history: Vec<HistoryEntry>,
     selection_ready: bool,
@@ -1217,6 +1236,8 @@ impl NavigationController {
             route_index: 0,
             active_route: None,
             active_section_idx: 0,
+            last_route_player_pos: None,
+            manual_section_anchor: None,
             history: Vec::new(),
             selection_ready: true,
             last_guidance: None,
@@ -1354,6 +1375,8 @@ impl NavigationController {
         self.protected_until.clear();
         self.active_route = None;
         self.active_section_idx = 0;
+        self.last_route_player_pos = None;
+        self.manual_section_anchor = None;
         self.route_queue = None;
         self.route_index = 0;
         self.target_lock_pin = None;
@@ -1799,6 +1822,7 @@ impl NavigationController {
                 self.passed_waypoint_ids.remove(id);
             }
             self.clear_target_lock();
+            self.manual_section_anchor = None;
             self.active_section_idx = 0;
             self.install_active_route_section(0);
             return true;
@@ -1832,6 +1856,7 @@ impl NavigationController {
     pub fn clear_route_document(&mut self) {
         self.active_route = None;
         self.active_section_idx = 0;
+        self.manual_section_anchor = None;
         self.passed_waypoint_ids.clear();
         self.clear_route_queue();
     }
@@ -1887,6 +1912,7 @@ impl NavigationController {
         initially_marked_ids: &[String],
     ) -> Option<usize> {
         self.clear_target_lock();
+        self.manual_section_anchor = None;
         for raw_id in initially_marked_ids {
             let trimmed = raw_id.trim();
             if !trimmed.is_empty() {
@@ -1924,8 +1950,77 @@ impl NavigationController {
         if section_idx >= doc.sections.len() {
             return false;
         }
+        let doc_map_id = doc.map_id;
+        let anchor = self
+            .last_route_player_pos
+            .filter(|(m, _, _)| *m == doc_map_id)
+            .or_else(|| self.manual_section_anchor.filter(|(m, _, _)| *m == doc_map_id))
+            .or_else(|| {
+                self.last_pos_by_space
+                    .iter()
+                    .find(|(sp, _)| sp.map_id == doc_map_id)
+                    .map(|(sp, &(lat, lng))| (sp.map_id, lat, lng))
+            });
+        self.clear_target_lock();
+        self.manual_section_anchor = anchor;
         self.install_active_route_section(section_idx);
         true
+    }
+
+    pub fn step_route_section(&mut self, delta: isize) -> RouteSectionStepResult {
+        let (section_total, cur_idx, single_name) = {
+            let Some(doc) = self.active_route.as_ref() else {
+                return RouteSectionStepResult::NoRoute;
+            };
+            if doc.sections.is_empty() {
+                return RouteSectionStepResult::NoRoute;
+            }
+            if doc.sections.len() == 1 {
+                return RouteSectionStepResult::SingleSection {
+                    section_index: 0,
+                    section_name: doc.sections[0].name.clone(),
+                };
+            }
+            (
+                doc.sections.len(),
+                self.active_section_idx.min(doc.sections.len() - 1),
+                String::new(),
+            )
+        };
+        let _ = single_name;
+        let next_idx = ((cur_idx as isize) + delta).rem_euclid(section_total as isize) as usize;
+        let had_lock = self.target_lock_pin.is_some();
+        self.select_route_section(next_idx);
+        let lock_cleared = had_lock && self.target_lock_pin.is_none();
+
+        let excluded = self.excluded_ids();
+        let (section_name, done, total) = self
+            .active_route
+            .as_ref()
+            .and_then(|doc| doc.sections.get(next_idx))
+            .map(|sec| {
+                let mut total = 0usize;
+                let mut done = 0usize;
+                for s in &sec.stops {
+                    if s.kind == RouteStopKind::Collectible {
+                        total += 1;
+                        if excluded.contains(&s.id) {
+                            done += 1;
+                        }
+                    }
+                }
+                (sec.name.clone(), done, total)
+            })
+            .unwrap_or_default();
+
+        RouteSectionStepResult::Switched {
+            section_index: next_idx,
+            section_total,
+            section_name,
+            done,
+            total,
+            lock_cleared,
+        }
     }
 
     fn install_active_route_section(&mut self, sec_idx: usize) {
@@ -2038,12 +2133,27 @@ impl NavigationController {
         player_lng: f64,
         player_floor_id: Option<&str>,
     ) -> Option<RouteAdvanceEvent> {
-        if !player_lat.is_finite() || !player_lng.is_finite() || self.target_lock_pin.is_some() {
+        if !player_lat.is_finite() || !player_lng.is_finite() {
+            return None;
+        }
+        self.last_route_player_pos = Some((player_map_id, player_lat, player_lng));
+        if self.target_lock_pin.is_some() {
             return None;
         }
         let doc = self.active_route.as_ref()?;
         if doc.map_id != player_map_id || doc.sections.is_empty() {
             return None;
+        }
+
+        let mut allow_out_of_order_snap = true;
+        if let Some((anchor_map, anchor_lat, anchor_lng)) = self.manual_section_anchor {
+            if anchor_map != player_map_id {
+                self.manual_section_anchor = None;
+            } else if (player_lat - anchor_lat).hypot(player_lng - anchor_lng) <= 120.0 {
+                allow_out_of_order_snap = false;
+            } else {
+                self.manual_section_anchor = None;
+            }
         }
 
         let cur_idx = self.active_section_idx.min(doc.sections.len() - 1);
@@ -2062,7 +2172,7 @@ impl NavigationController {
         };
 
         let mut snapped_from: Option<usize> = None;
-        if min_dist_cur > 300.0 {
+        if allow_out_of_order_snap && min_dist_cur > 300.0 {
             let mut best_sec: Option<(usize, f64)> = None;
             for (idx, sec) in doc.sections.iter().enumerate() {
                 if idx == cur_idx {
@@ -2192,6 +2302,7 @@ impl NavigationController {
 
         if let Some(next_idx) = next_idx_opt {
             let next_name = doc.sections[next_idx].name.clone();
+            self.manual_section_anchor = None;
             self.install_active_route_section(next_idx);
             Some(SectionCompletedEvent {
                 finished_section_index: cur_idx,
@@ -3446,6 +3557,7 @@ impl NavigationController {
             self.relock_after_jump(&space_key);
         }
         self.last_pos_by_space.insert(space_key.clone(), player_pos);
+        self.last_route_player_pos = Some((player_map_id, player_pos.0, player_pos.1));
 
         let mut eff_heading: Option<f64> = None;
         if let Some(cand_h) = view_heading_deg.filter(|h| h.is_finite()) {
@@ -5011,6 +5123,167 @@ mod tests {
         assert_eq!(
             nav.current_target().map(|p| p.id.as_str()),
             Some("appsample:103998")
+        );
+    }
+
+    #[test]
+    fn step_route_section_wraps_handles_edge_cases_and_prevents_immediate_snap_bounce() {
+        use crate::route_doc::{RouteSection, RouteStop};
+        let mut nav = NavigationController::new();
+        assert_eq!(nav.step_route_section(1), RouteSectionStepResult::NoRoute);
+        assert_eq!(nav.step_route_section(-1), RouteSectionStepResult::NoRoute);
+
+        let single_doc = RouteDocument {
+            title: "Single Section".to_owned(),
+            map_id: 2,
+            sections: vec![RouteSection {
+                index: 0,
+                name: "Only Section".to_owned(),
+                stops: vec![RouteStop {
+                    id: "c1".to_owned(),
+                    kind: RouteStopKind::Collectible,
+                    lat: 0.0,
+                    lng: 0.0,
+                    name: "Chest 1".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(nav.load_route_document(single_doc, None, &[]), Some(0));
+        assert_eq!(
+            nav.step_route_section(1),
+            RouteSectionStepResult::SingleSection {
+                section_index: 0,
+                section_name: "Only Section".to_owned(),
+            }
+        );
+
+        let multi_doc = RouteDocument {
+            title: "Three Sections".to_owned(),
+            map_id: 2,
+            sections: vec![
+                RouteSection {
+                    index: 0,
+                    name: "Mondstadt".to_owned(),
+                    stops: vec![RouteStop {
+                        id: "p1".to_owned(),
+                        kind: RouteStopKind::Collectible,
+                        lat: 0.0,
+                        lng: 0.0,
+                        name: "Chest A".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                RouteSection {
+                    index: 1,
+                    name: "Liyue".to_owned(),
+                    stops: vec![
+                        RouteStop {
+                            id: "p2a".to_owned(),
+                            kind: RouteStopKind::Collectible,
+                            lat: 1000.0,
+                            lng: 0.0,
+                            name: "Chest B1".to_owned(),
+                            ..Default::default()
+                        },
+                        RouteStop {
+                            id: "p2b".to_owned(),
+                            kind: RouteStopKind::Collectible,
+                            lat: 1020.0,
+                            lng: 0.0,
+                            name: "Chest B2".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                RouteSection {
+                    index: 2,
+                    name: "Inazuma".to_owned(),
+                    stops: vec![RouteStop {
+                        id: "p3".to_owned(),
+                        kind: RouteStopKind::Collectible,
+                        lat: 2000.0,
+                        lng: 0.0,
+                        name: "Chest C".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        nav.collected_ids.insert("p2a".to_owned());
+        assert_eq!(nav.load_route_document(multi_doc, Some(0), &[]), Some(0));
+
+        // Player is standing right on Section 1's stop (0, 0), and has an active single-pin lock.
+        let _ = nav.advance_route_on_position(2, 0.0, 0.0);
+        nav.lock_target_pin(make_pin("locked_9", "Far Locked", -500.0, 0.0));
+        assert!(nav.locked_target_pin().is_some());
+
+        // Forward: 0 -> 1 clears target lock and reports section progress (1/2).
+        assert_eq!(
+            nav.step_route_section(1),
+            RouteSectionStepResult::Switched {
+                section_index: 1,
+                section_total: 3,
+                section_name: "Liyue".to_owned(),
+                done: 1,
+                total: 2,
+                lock_cleared: true,
+            }
+        );
+        assert!(nav.locked_target_pin().is_none());
+        assert_eq!(nav.current_target().map(|p| p.id.as_str()), Some("p2b"));
+
+        // Standing still or walking slightly near (0, 0) must NOT auto-snap back to Section 1.
+        assert!(nav.advance_route_on_position(2, 10.0, 0.0).is_none());
+        assert_eq!(nav.active_route_doc().map(|(_, idx)| idx), Some(1));
+
+        // Moving/teleporting > 120u directly onto Section 3 (2000, 0) clears the manual anchor
+        // and allows normal out-of-order snapping to Section 3.
+        let snap_ev = nav
+            .advance_route_on_position(2, 2005.0, 0.0)
+            .expect("should snap after moving >120u to section 3");
+        assert_eq!(snap_ev.snapped_from_section, Some(1));
+        assert_eq!(snap_ev.section_index, 2);
+
+        // Wrap-around forward 2 -> 0, then backward 0 -> 2 -> 1.
+        assert_eq!(
+            nav.step_route_section(1),
+            RouteSectionStepResult::Switched {
+                section_index: 0,
+                section_total: 3,
+                section_name: "Mondstadt".to_owned(),
+                done: 0,
+                total: 1,
+                lock_cleared: false,
+            }
+        );
+        assert_eq!(
+            nav.step_route_section(-1),
+            RouteSectionStepResult::Switched {
+                section_index: 2,
+                section_total: 3,
+                section_name: "Inazuma".to_owned(),
+                done: 0,
+                total: 1,
+                lock_cleared: false,
+            }
+        );
+        assert_eq!(
+            nav.step_route_section(-1),
+            RouteSectionStepResult::Switched {
+                section_index: 1,
+                section_total: 3,
+                section_name: "Liyue".to_owned(),
+                done: 1,
+                total: 2,
+                lock_cleared: false,
+            }
         );
     }
 }

@@ -1915,6 +1915,8 @@ impl DiagnosticManager {
             "hotkey_nav_toggle": cfg_snap.hotkey_nav_toggle,
             "hotkey_nav_unlock": cfg_snap.hotkey_nav_unlock,
             "hotkey_radar_toggle": cfg_snap.hotkey_radar_toggle,
+            "hotkey_route_prev": cfg_snap.hotkey_route_prev,
+            "hotkey_route_next": cfg_snap.hotkey_route_next,
             "hotkey_suppress_conflicts": cfg_snap.hotkey_suppress_conflicts,
             "auto_sync_m": cfg_snap.auto_sync_m,
             "minimap_tracking": cfg_snap.minimap_tracking,
@@ -2698,6 +2700,8 @@ mod tests {
             "radar_opacity",
             "hotkey_radar_toggle",
             "hotkey_nav_unlock",
+            "hotkey_route_prev",
+            "hotkey_route_next",
         ] {
             assert!(
                 cfg_rep.get(key).is_some(),

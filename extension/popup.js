@@ -219,6 +219,8 @@ document.addEventListener('DOMContentLoaded', () => {
     nav_layout: ['alt+f7', 'Alt + F7'],
     nav_toggle: ['alt+x', 'Alt + X'],
     radar_toggle: ['alt+`', 'Alt + `'],
+    route_prev: ['alt+[', 'Alt + ['],
+    route_next: ['alt+]', 'Alt + ]'],
     nav_unlock: ['alt+f6', 'Alt + F6']
   };
   for (const [navKey, [navVal, navDisp]] of Object.entries(NAV_HOTKEY_DEFAULTS)) {
@@ -1395,15 +1397,29 @@ document.addEventListener('DOMContentLoaded', () => {
     let keyName = (e.key || '').toLowerCase();
     let keyDisplayName = (e.key || '').toUpperCase();
 
+    const CODE_PUNCT_MAP = {
+      Backquote: '`',
+      BracketLeft: '[',
+      BracketRight: ']',
+      Minus: '-',
+      Equal: '=',
+      Comma: ',',
+      Period: '.',
+      Slash: '/',
+      Semicolon: ';',
+      Quote: "'",
+      Backslash: '\\'
+    };
+
     if (e.code && e.code.startsWith('F') && !isNaN(parseInt(e.code.slice(1), 10))) {
       keyName = e.code.toLowerCase();
       keyDisplayName = e.code.toUpperCase();
     } else if (e.code === 'Space') {
       keyName = 'space';
       keyDisplayName = 'Space';
-    } else if (e.code === 'Backquote') {
-      keyName = '`';
-      keyDisplayName = '`';
+    } else if (e.code && CODE_PUNCT_MAP[e.code]) {
+      keyName = CODE_PUNCT_MAP[e.code];
+      keyDisplayName = keyName;
     } else if (e.code && e.code.startsWith('Key')) {
       keyName = e.code.slice(3).toLowerCase();
       keyDisplayName = e.code.slice(3).toUpperCase();

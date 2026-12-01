@@ -59,6 +59,7 @@ const MAX_UG_LRU: usize = 4;
 const TELEPORT_SNAP_M: f64 = 45.0;
 const POS_SPRING_OMEGA: f64 = 13.5;
 const ROT_SMOOTH_RATE: f64 = 30.0;
+const RADAR_ZOOM_WHEEL_STEP: f64 = 0.18;
 
 /// Scale of HoYoLAB 1× CSS marker geometry (`42×45 px` native) inside the compact Radar overlay.
 const RADAR_PIN_SCALE: f32 = 0.72;
@@ -2078,7 +2079,15 @@ impl LayeredHandler for RadarUiState {
                     .round()
                     / 100.0;
             } else {
-                g.zoom = ((g.zoom + step_sign * 0.12).clamp(RADAR_ZOOM_MIN, RADAR_ZOOM_MAX) * 100.0)
+                let raw_notches = (delta as f64 / 120.0).clamp(-3.0, 3.0);
+                let notches = if raw_notches.abs() < 0.25 {
+                    step_sign * 0.25
+                } else {
+                    raw_notches
+                };
+                g.zoom = ((g.zoom + notches * RADAR_ZOOM_WHEEL_STEP)
+                    .clamp(RADAR_ZOOM_MIN, RADAR_ZOOM_MAX)
+                    * 100.0)
                     .round()
                     / 100.0;
             }
@@ -3659,5 +3668,105 @@ mod tests {
             green_wing_hits >= 10,
             "expected green chevron + line pixels around clipped midpoint (331, 175), got {green_wing_hits}"
         );
+    }
+
+    #[test]
+    fn radar_renders_cleanly_at_max_zoom_surface_and_underground() {
+        let mut assets_inner = MockRadarAssets::new();
+        // Replace UG overlay bounds with a large 2000x2000 extent (~13920x13920 dst_px at z=2.8)
+        // to ensure tiny-skia scale/clip transforms work cleanly at max zoom.
+        let mut maps = (*assets_inner.db.maps.get(&2).unwrap()).clone();
+        maps.point_groups[0].floors[0].overlay = Some(FloorOverlayMeta {
+            url: "https://act-webstatic.hoyoverse.com/ug_large.png".to_owned(),
+            l_x: -1000.0,
+            l_y: -1000.0,
+            r_x: 1000.0,
+            r_y: 1000.0,
+            reflect_y: Some(true),
+            ..Default::default()
+        });
+        let mut new_maps = BTreeMap::new();
+        new_maps.insert(2, maps);
+        assets_inner.db = Arc::new(MultimapDb {
+            version: "4.0.0".to_owned(),
+            maps: new_maps,
+        });
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(assets_inner);
+
+        let (x_a, _) = world_to_radar_px(0.0, 0.0, 0.0, 0.0, RADAR_ZOOM_MAX, 210.0, 150.0);
+        let (x_b, _) = world_to_radar_px(3.0, 0.0, 0.0, 0.0, RADAR_ZOOM_MAX, 210.0, 150.0);
+        assert!(
+            (x_b - x_a).abs() >= 20.0,
+            "3.0 world units apart at RADAR_ZOOM_MAX must separate by >= 20 px, got {}",
+            (x_b - x_a).abs()
+        );
+
+        let ctrl = RadarMapController::new_with_offset(
+            Arc::clone(&assets),
+            None,
+            RADAR_ZOOM_MAX + 5.0,
+            gh_core::config::DEFAULT_RADAR_OPACITY,
+            false,
+            None,
+            crate::layered::OFFSCREEN_TEST_OFFSET,
+        );
+        assert!(
+            (ctrl.shared.lock().unwrap().zoom - RADAR_ZOOM_MAX).abs() < 1e-6,
+            "RadarMapController::new must clamp zoom above RADAR_ZOOM_MAX"
+        );
+        ctrl.close();
+
+        let mut renderer = HeadlessRadarRenderer::new(Arc::clone(&assets));
+
+        let mut scene = RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            map_id: 2,
+            world_x: 0.0,
+            world_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(0.0),
+            camera_heading: Some(0.0),
+            is_underground: false,
+            group_id: None,
+            floor_id: None,
+            floor_short: String::new(),
+            pins: Arc::new(vec![RadarPin {
+                id: "1".to_owned(),
+                lat: 0.0,
+                lng: 3.0,
+                label_id: 17,
+                floor_id: None,
+                marked: false,
+                is_underground: false,
+                icon_sign: 0,
+                z_level: 0,
+            }]),
+            excluded_ids: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+
+        let (_, _, rgba_surface) = renderer
+            .render_scene_rgba(&scene, 420, 300, RADAR_ZOOM_MAX + 5.0, false)
+            .expect("surface radar render at max zoom");
+        assert!(rgba_surface.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+        scene.is_underground = true;
+        scene.group_id = Some(10);
+        scene.floor_id = Some(501);
+        scene.floor_short = "B1".to_owned();
+        let (_, _, rgba_ug) = renderer
+            .render_scene_rgba(&scene, 420, 300, RADAR_ZOOM_MAX, false)
+            .expect("underground radar render at max zoom");
+        assert!(rgba_ug.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
     }
 }

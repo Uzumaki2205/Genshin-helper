@@ -128,6 +128,7 @@ Shift/Ctrl-free left-hand `Alt` combos — fully customizable (plus **Controller
 | **Mark / Undo HUD Target** | `Alt + F` / `Alt + T` | Marks active target on Desktop & Web Map (>25 m asks double-tap) / reverts last mark. |
 | **Guide Card / Cycle Tips** | `Alt + H` / `Alt + N` | Toggles community tips & screenshot card / cycles to next tip or photo on any map. |
 | **Next Target / Cancel Lock** | `Alt + E` / `Alt + F6` | Cycles to next nearby pin / clears manually locked target & restores auto-nearest. |
+| **Prev / Next Route Section** | `Alt + [` / `Alt + ]` | Switches to the previous or next section in the active farming route (wraps around). |
 | **Live Radar / Mini-HUD** | ``Alt + ` `` / `Alt + X` | Toggles 60 fps Floating Live Radar (default OFF) / shows or hides Mini-HUD. |
 | **Edit Layout / Switch Window** | `Alt + F7` / `Alt + Q` | Drag/resize Mini-HUD & Radar layout / switches focus Game ↔ Map tab. |
 | **Sync Map (`M`) / Bug Report** | `Alt + F11` / `Alt + F12` | Sync Map (`M`) & mark nearest (<60 m) / creates UID-blurred diagnostic `.zip`. |
