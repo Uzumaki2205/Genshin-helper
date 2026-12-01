@@ -1,7 +1,18 @@
 {
   "addons": {
     "genshin-helper@tuanminh26596.github.io": {
-      "updates": []
+      "updates": [
+        {
+          "version": "5.8.4",
+          "update_link": "https://github.com/tuanminh26596/Genshin-helper/releases/download/v5.8.4/GenshinHelper-Firefox-v5.8.4.xpi",
+          "update_hash": "sha256:eb5f2725147a41e62dd1f54d01487fa6bc4e1ab76a33b8d4ec774766bb8b801b",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "140.0"
+            }
+          }
+        }
+      ]
     }
   }
 }

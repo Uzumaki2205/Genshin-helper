@@ -208,6 +208,8 @@ jobs:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
           WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
+          $env:WEB_EXT_API_KEY = $env:WEB_EXT_API_KEY.Trim()
+          $env:WEB_EXT_API_SECRET = $env:WEB_EXT_API_SECRET.Trim()
           $Mf = Get-Content -LiteralPath "extension/manifest.json" -Raw -Encoding utf8 | ConvertFrom-Json
           $Ver = [string]$Mf.version
           python scripts/build_firefox_xpi.py --stage-dir dist/firefox-stage --out "dist/firefox-stage.zip" --lint

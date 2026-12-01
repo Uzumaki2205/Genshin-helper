@@ -227,6 +227,7 @@ SKIP_SCAN_PATHS = {
     "CLAUDE.md",
     "GEMINI.md",
     "docs/rust-migration-plan.md",
+    "installer/firefox_updates.json",
     "rust/Cargo.lock",
     "scripts/bump_version.py",
 }
