@@ -329,11 +329,37 @@ a:focus-visible,
   white-space: nowrap;
 }
 
-.header-right {
+.header-right,
+.header-actions {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
+}
+
+.header-guide-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--obs-border-strong);
+  background: var(--obs-surface-raised);
+  color: var(--obs-ink-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.header-guide-btn:hover {
+  background: var(--obs-surface-hover);
+  border-color: var(--obs-brass-soft);
+  color: var(--obs-ink);
 }
 
 .lang-toggle {
@@ -2725,21 +2751,29 @@ a:focus-visible,
   z-index: 2;
   flex-shrink: 0;
   height: 34px;
-  padding: 0 14px;
+  padding: 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   background: var(--obs-surface-head);
   border-top: 1px solid var(--obs-border);
-  font-size: 12px;
+  font-size: 11px;
   color: var(--obs-ink-secondary);
 }
 
 .footer-status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+#map-tab-status {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .footer-conn-dot {
@@ -2761,22 +2795,48 @@ a:focus-visible,
 .footer-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
-.diag-trigger {
+.discord-trigger {
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 3px 7px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--obs-border-strong);
   background: var(--obs-surface-raised);
   color: var(--obs-ink-secondary);
   font-size: 11px;
   font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.discord-trigger:hover {
+  background: rgba(114, 137, 218, 0.22);
+  border-color: rgba(142, 161, 225, 0.65);
+  color: #DDE3FF;
+}
+
+.diag-trigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--obs-border-strong);
+  background: var(--obs-surface-raised);
+  color: var(--obs-ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
@@ -2792,23 +2852,25 @@ a:focus-visible,
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  gap: 4px;
+  padding: 3px 7px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--obs-brass-soft);
-  background: var(--obs-brass-tint);
-  color: var(--obs-ink);
+  border: 1px solid #F5A39E;
+  background: linear-gradient(180deg, #E86F6A 0%, #CC4B4B 100%);
+  color: #FFF8F6;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: inset 0 1px 0 rgba(255, 240, 238, 0.42), 0 1px 4px rgba(204, 75, 75, 0.28);
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
 }
 
 .donate-trigger:hover,
 .donate-trigger.is-open {
-  background: var(--obs-brass);
-  border-color: var(--obs-brass-soft);
-  color: #1A1E28;
+  background: linear-gradient(180deg, #F07D77 0%, #D95656 100%);
+  border-color: #FFC4C0;
+  color: #FFFFFF;
 }
 
 /* Tab 3 KB vs Gamepad Mode Sub-Switch & Controller Deck */

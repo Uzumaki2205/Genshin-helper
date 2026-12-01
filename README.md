@@ -21,6 +21,8 @@
   <p>
     <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><strong>⬇ Download Setup v5.8.4 (~8.5 MB)</strong></a>
     &nbsp;·&nbsp;
+    <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=en"><strong>📖 Illustrated Encyclopedia</strong></a>
+    &nbsp;·&nbsp;
     <a href="#supported-interactive-maps">Supported Maps</a>
     &nbsp;·&nbsp;
     <a href="#quick-start">Quick Start</a>
@@ -82,6 +84,8 @@
 ---
 
 ## Quick Start
+
+> 📖 **New here or migrating from another map?** Open the **[Illustrated Web Encyclopedia](https://tuanminh26596.github.io/Genshin-helper/?lang=en)** for visual step-by-step screenshots of every feature (Control Deck, Live Radar, M-Map Routes, Underground Auto-Track, Cross-Map 6-Way Sync, Controller Combos & LAN Companion).
 
 1. **Install the Desktop App:** Download **`GenshinHelper-Setup-v5.8.4.exe`** (`~8.5 MB`, `0` external DLLs) from [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) and run it as **Administrator** *(required by Windows UIPI so hotkeys & HUD overlays work over Genshin)*. `GenshinHelper.exe` has **no main window** — it runs quietly in the **Windows System Tray** (`^` near clock) and auto-downloads public HoYoLAB map metadata (~15 MB) once on first launch (~10–20s).
 2. **Install the Browser Extension (1-Time Setup):** Setup automatically opens the **Extension Setup Guide** (`install_extension.html`) when finished *(reopen anytime via **Start Menu → Genshin Helper → Browser Extension Setup Guide**)*.

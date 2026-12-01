@@ -21,6 +21,8 @@
   <p>
     <a href="https://github.com/tuanminh26596/Genshin-helper/releases/latest"><strong>⬇ Tải Bộ cài v5.8.4 (~8.5 MB)</strong></a>
     &nbsp;·&nbsp;
+    <a href="https://tuanminh26596.github.io/Genshin-helper/?lang=vi"><strong>📖 Bách khoa Toàn thư</strong></a>
+    &nbsp;·&nbsp;
     <a href="#bản-đồ-được-hỗ-trợ">Bản đồ hỗ trợ</a>
     &nbsp;·&nbsp;
     <a href="#cài-đặt-nhanh">Cài đặt nhanh</a>
@@ -82,6 +84,8 @@
 ---
 
 ## Cài đặt nhanh
+
+> 📖 **Mới dùng lần đầu hoặc chuyển tiến độ từ map khác?** Mở **[Bách khoa Toàn thư Có Ảnh Minh Họa](https://tuanminh26596.github.io/Genshin-helper/?lang=vi)** để xem hướng dẫn trực quan từng tính năng (Control Deck, Live Radar, Tuyến Map `M`, Hang ngầm, Đồng bộ 6 chiều, Tay cầm & LAN Companion).
 
 1. **Cài Desktop App:** Tải **`GenshinHelper-Setup-v5.8.4.exe`** (`~8.5 MB`, `0` DLL ngoài) tại [**GitHub Releases**](https://github.com/tuanminh26596/Genshin-helper/releases/latest) và chạy với quyền **Administrator** *(bắt buộc do Windows UIPI để phím tắt/HUD hiện được đè lên game)*. `GenshinHelper.exe` **không có cửa sổ chính** — app chạy gọn trong **Khay hệ thống** (mũi tên `^` gần đồng hồ) và tự tải dữ liệu bản đồ công khai (~15 MB) một lần ở lần chạy đầu (~10–20 giây).
 2. **Cài Browser Extension (Chỉ làm 1 lần):** Khi cài xong, bộ cài tự mở trang **Hướng dẫn Extension** (`install_extension.html`) *(có thể mở lại bất kỳ lúc nào qua **Start Menu → Genshin Helper → Hướng dẫn cài đặt Extension trình duyệt**)*.

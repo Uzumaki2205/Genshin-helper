@@ -35,6 +35,18 @@ function getActiveLang() {
   return 'vi';
 }
 
+function openExternalTab(url) {
+  const safeUrl = (typeof url === 'string' && url.startsWith('https://')) ? url : '';
+  if (!safeUrl) return;
+  try {
+    if (typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.create === 'function') {
+      chrome.tabs.create({ url: safeUrl, active: true });
+      return;
+    }
+  } catch (e) {}
+  window.open(safeUrl, '_blank', 'noopener,noreferrer');
+}
+
 function notifyMapTabs(payload) {
   try {
     if (typeof chrome === 'undefined' || !chrome.tabs || typeof chrome.tabs.query !== 'function') {
@@ -283,7 +295,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnDiagCopyTemplate = document.getElementById('btn-diag-copy-template');
   const btnHardQuit = document.getElementById('btn-hard-quit');
 
-  // Global feedback & footer
+  // Global header, feedback & footer
+  const btnGuideOpen = document.getElementById('btn-guide-open');
+  const btnDiscordOpen = document.getElementById('btn-discord-open');
   const feedbackBar = document.getElementById('popup-feedback');
   const footerConnDot = document.getElementById('footer-conn-dot');
   const mapTabStatus = document.getElementById('map-tab-status');
@@ -3284,6 +3298,19 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  if (btnGuideOpen) {
+    btnGuideOpen.addEventListener('click', () => {
+      const lang = getActiveLang() === 'en' ? 'en' : 'vi';
+      openExternalTab(`https://tuanminh26596.github.io/Genshin-helper/?lang=${lang}`);
+    });
+  }
+
+  if (btnDiscordOpen) {
+    btnDiscordOpen.addEventListener('click', () => {
+      openExternalTab('https://discord.gg/DdA4qyvqH3');
+    });
+  }
+
   if (btnUpdateGithub) {
     btnUpdateGithub.addEventListener('click', () => {
       const rawUrl = (currentUpdateState && typeof currentUpdateState.release_url === 'string')
@@ -3292,13 +3319,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const safeUrl = rawUrl.startsWith('https://github.com/')
         ? rawUrl
         : 'https://github.com/tuanminh26596/Genshin-helper/releases';
-      try {
-        if (typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.create === 'function') {
-          chrome.tabs.create({ url: safeUrl, active: true });
-          return;
-        }
-      } catch (e) {}
-      window.open(safeUrl, '_blank', 'noopener,noreferrer');
+      openExternalTab(safeUrl);
     });
   }
 

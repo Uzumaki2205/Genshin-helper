@@ -6,135 +6,242 @@
   <title>Genshin Helper — Browser Extension Setup (v5.8.4)</title>
   <style>
     :root {
-      --bg: #0b0f19;
-      --card: #111827;
-      --border: rgba(56, 189, 248, 0.25);
-      --accent: #38bdf8;
-      --green: #22c55e;
-      --amber: #f59e0b;
-      --red: #ef4444;
-      --text: #f8fafc;
-      --muted: #94a3b8;
+      --bg: #0e1118;
+      --surface: #141822;
+      --surface-2: #1c2230;
+      --surface-3: #222836;
+      --gold: #d3bc8e;
+      --gold-hi: #e4cf9f;
+      --gold-dim: rgba(211, 188, 142, 0.22);
+      --text: #eae6dd;
+      --muted: #98a2b3;
+      --green: #2ecc71;
+      --amber: #d4891a;
+      --red: #e25555;
+      --blue: #5fa8ff;
+      --border: rgba(211, 188, 142, 0.2);
+      --border-subtle: rgba(148, 163, 184, 0.16);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 28px 16px 48px;
-      background: radial-gradient(circle at top center, rgba(56, 189, 248, 0.14), transparent 52%), var(--bg);
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background:
+        radial-gradient(ellipse 850px 420px at 82% -12%, rgba(211, 188, 142, 0.09), transparent 70%),
+        radial-gradient(ellipse 760px 380px at 14% 0%, rgba(95, 168, 255, 0.07), transparent 68%),
+        var(--bg);
       color: var(--text);
-      font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
-      line-height: 1.5;
+      line-height: 1.55;
+      padding: 24px 16px 48px;
+      min-height: 100vh;
     }
+    a { color: var(--gold-hi); }
     .wrap {
-      max-width: 840px;
+      max-width: 940px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
       gap: 16px;
     }
+
+    /* Hero Header */
     .hero {
-      background: rgba(17, 24, 39, 0.92);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 20px 24px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 16px;
       flex-wrap: wrap;
+      background: linear-gradient(180deg, rgba(28, 34, 48, 0.94), rgba(20, 24, 34, 0.96));
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 20px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     }
     .hero-left {
       display: flex;
       align-items: center;
       gap: 14px;
+      min-width: 240px;
+      flex: 1;
+    }
+    .hero-logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 10px;
+      border: 1px solid rgba(211, 188, 142, 0.32);
+      flex-shrink: 0;
+    }
+    .hero h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--gold-hi);
+      letter-spacing: -0.01em;
+    }
+    .hero p {
+      margin: 2px 0 0;
+      color: var(--muted);
+      font-size: 12.5px;
     }
     .hero-right {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .hero-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
       flex-wrap: wrap;
     }
-    .hero-logo {
-      width: 54px;
-      height: 54px;
-      border-radius: 12px;
-      object-fit: contain;
-      background: rgba(15, 23, 42, 0.9);
-      padding: 4px;
-      border: 1px solid rgba(56, 189, 248, 0.35);
+    .top-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border-radius: 999px;
+      padding: 6px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
     }
-    .hero h1 {
-      margin: 0;
-      font-size: 20px;
-      color: var(--accent);
+    .top-pill:active { transform: scale(0.97); }
+    .top-pill-discord {
+      background: rgba(88, 101, 242, 0.14);
+      border: 1px solid rgba(129, 140, 248, 0.36);
+      color: #c7d2fe;
     }
-    .hero p {
-      margin: 4px 0 0;
-      font-size: 13px;
-      color: var(--muted);
+    .top-pill-discord:hover {
+      background: rgba(88, 101, 242, 0.24);
+      color: #ffffff;
     }
+    .top-pill-support {
+      background: linear-gradient(180deg, #e86f6a 0%, #cc4b4b 100%);
+      border: 1px solid #f5a39e;
+      color: #fff8f6;
+      font-weight: 700;
+      box-shadow: inset 0 1px 0 rgba(255, 240, 238, 0.35), 0 2px 10px rgba(204, 75, 75, 0.28);
+    }
+    .top-pill-support:hover {
+      background: linear-gradient(180deg, #f07d77 0%, #d95656 100%);
+      color: #ffffff;
+    }
+
     .lang-switch {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      padding: 3px 4px 3px 8px;
+      gap: 3px;
+      background: rgba(14, 17, 24, 0.88);
+      border: 1px solid var(--border);
       border-radius: 999px;
-      background: rgba(2, 6, 23, 0.92);
-      border: 2px solid rgba(56, 189, 248, 0.65);
-      box-shadow: 0 0 16px rgba(56, 189, 248, 0.22);
+      padding: 3px;
     }
     .lang-globe {
-      font-size: 13px;
-      line-height: 1;
-      margin-right: 2px;
+      font-size: 12.5px;
+      padding: 0 4px 0 6px;
+      user-select: none;
+      opacity: 0.85;
     }
     .lang-pill {
-      padding: 5px 11px;
-      border-radius: 999px;
       border: none;
       background: transparent;
-      color: #cbd5e1;
-      font-size: 12px;
-      font-weight: 700;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
       cursor: pointer;
-      transition: background 0.15s ease, color 0.15s ease;
+      transition: all 0.15s ease;
     }
-    .lang-pill:hover { color: #ffffff; }
+    .lang-pill:hover { color: var(--text); }
     .lang-pill.is-active {
-      background: #38bdf8;
-      color: #0b1120;
+      background: rgba(211, 188, 142, 0.22);
+      color: var(--gold-hi);
+      box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.42);
     }
+
     .status-chip {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      padding: 7px 13px;
+      gap: 7px;
+      background: rgba(14, 17, 24, 0.88);
+      border: 1px solid var(--border-subtle);
       border-radius: 999px;
-      font-size: 12.5px;
+      padding: 6px 12px;
+      font-size: 12px;
       font-weight: 600;
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid rgba(148, 163, 184, 0.3);
       color: var(--text);
+      white-space: nowrap;
       cursor: pointer;
+      transition: border-color 0.15s ease;
     }
+    .status-chip:hover { border-color: var(--gold); }
     .dot {
-      width: 9px;
-      height: 9px;
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
       background: var(--amber);
+      flex-shrink: 0;
     }
-    .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
-    .dot.err { background: var(--red); box-shadow: 0 0 8px var(--red); }
+    .dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(46, 204, 113, 0.7); }
+    .dot.err { background: var(--red); box-shadow: 0 0 8px rgba(226, 85, 85, 0.7); }
+
+    /* Top Page Tabs */
+    .page-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 5px;
+    }
+    .page-tab-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .page-tab-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .page-tab-btn.is-active {
+      background: linear-gradient(180deg, rgba(211, 188, 142, 0.2), rgba(211, 188, 142, 0.09));
+      border-color: rgba(211, 188, 142, 0.45);
+      color: var(--gold-hi);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    .tab-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+    .tab-panel[hidden] { display: none !important; }
+
+    /* Cards & Controls */
     .card {
-      background: var(--card);
-      border: 1px solid rgba(51, 65, 85, 0.75);
-      border-radius: 14px;
-      padding: 18px 22px;
+      background: var(--surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 13px;
+      padding: 18px 20px;
     }
     .card h2 {
       margin: 0 0 10px;
       font-size: 15.5px;
-      color: #e2e8f0;
+      color: var(--gold-hi);
       display: flex;
       align-items: center;
       gap: 8px;
@@ -150,9 +257,9 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid rgba(148, 163, 184, 0.24);
-      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
       padding: 4px;
     }
     .mode-pill {
@@ -161,41 +268,42 @@
       color: var(--muted);
       font-size: 12.5px;
       font-weight: 600;
-      padding: 6px 14px;
+      padding: 6px 13px;
       border-radius: 8px;
       cursor: pointer;
       transition: all 0.15s ease;
     }
     .mode-pill:hover {
-      color: #f8fafc;
-      background: rgba(148, 163, 184, 0.1);
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.05);
     }
     .mode-pill.is-active {
-      background: rgba(56, 189, 248, 0.2);
-      border-color: rgba(56, 189, 248, 0.45);
-      color: #e0f2fe;
+      background: rgba(211, 188, 142, 0.18);
+      border-color: rgba(211, 188, 142, 0.45);
+      color: var(--gold-hi);
     }
     .mode-pill.is-update.is-active {
-      background: rgba(34, 197, 94, 0.2);
-      border-color: rgba(34, 197, 94, 0.48);
-      color: #bbf7d0;
+      background: rgba(46, 204, 113, 0.18);
+      border-color: rgba(46, 204, 113, 0.45);
+      color: #a7f3d0;
     }
+
     .ready-callout {
       display: flex;
       align-items: flex-start;
       gap: 10px;
-      background: rgba(34, 197, 94, 0.11);
-      border: 1px solid rgba(34, 197, 94, 0.38);
+      background: rgba(46, 204, 113, 0.1);
+      border: 1px solid rgba(46, 204, 113, 0.34);
       border-radius: 10px;
       padding: 10px 14px;
       margin-bottom: 12px;
       font-size: 13px;
-      color: #dcfce7;
+      color: #d1fae5;
     }
     .warn-callout {
       margin-top: 10px;
-      background: rgba(245, 158, 11, 0.12);
-      border: 1px solid rgba(245, 158, 11, 0.42);
+      background: rgba(212, 137, 26, 0.12);
+      border: 1px solid rgba(212, 137, 26, 0.42);
       border-radius: 8px;
       padding: 8px 10px;
       font-size: 12px;
@@ -206,8 +314,8 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      background: #020617;
-      border: 1px solid rgba(56, 189, 248, 0.4);
+      background: #090c12;
+      border: 1px solid var(--border);
       border-radius: 10px;
       padding: 10px 12px;
       flex-wrap: wrap;
@@ -215,13 +323,17 @@
     .path-code {
       flex: 1;
       min-width: 240px;
-      font-family: Consolas, 'SF Mono', monospace;
+      font-family: Consolas, "SF Mono", monospace;
       font-size: 13px;
-      color: #7dd3fc;
+      color: var(--gold-hi);
       word-break: break-all;
+      background: transparent;
+      padding: 0;
     }
+
+    /* Buttons */
     .btn {
-      border: none;
+      border: 1px solid transparent;
       border-radius: 8px;
       padding: 8px 14px;
       font-size: 12.5px;
@@ -231,33 +343,54 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      transition: transform 0.12s ease, opacity 0.15s ease;
+      transition: transform 0.12s ease, opacity 0.15s ease, background 0.15s ease;
     }
     .btn:active { transform: scale(0.97); }
-    .btn-primary { background: #0284c7; color: #fff; }
-    .btn-primary:hover { background: #0ea5e9; }
-    .btn-success { background: #16a34a; color: #fff; }
-    .btn-success:hover { background: #22c55e; }
-    .btn-amber { background: #d97706; color: #fff; }
-    .btn-amber:hover { background: #f59e0b; }
-    .btn-purple { background: #7c3aed; color: #fff; }
-    .btn-purple:hover { background: #8b5cf6; }
-    .btn-ghost {
-      background: rgba(255, 255, 255, 0.08);
-      color: #e2e8f0;
-      border: 1px solid rgba(255, 255, 255, 0.16);
+    .btn-primary {
+      background: linear-gradient(180deg, #e4cf9f 0%, #c8ad73 100%);
+      border-color: #f0dfb5;
+      color: #161410;
+      font-weight: 700;
     }
-    .btn-ghost:hover { background: rgba(255, 255, 255, 0.14); }
+    .btn-primary:hover { background: linear-gradient(180deg, #eee0ba 0%, #d3bc8e 100%); }
+    .btn-success { background: #1e8e4c; border-color: #2ecc71; color: #fff; }
+    .btn-success:hover { background: #22a056; }
+    .btn-amber { background: #b4690e; border-color: #e29832; color: #fff; }
+    .btn-amber:hover { background: #c87612; }
+    .btn-purple { background: #6d3ad6; border-color: #9b73f5; color: #fff; }
+    .btn-purple:hover { background: #7c49e5; }
+    .btn-discord {
+      background: rgba(88, 101, 242, 0.18);
+      border-color: rgba(129, 140, 248, 0.45);
+      color: #d8e0ff;
+    }
+    .btn-discord:hover { background: rgba(88, 101, 242, 0.3); color: #fff; }
+    .btn-ghost {
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text);
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+    .btn-ghost:hover {
+      background: rgba(255, 255, 255, 0.11);
+      border-color: var(--border);
+    }
+
     .steps {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
       gap: 12px;
       margin-top: 10px;
     }
+    .steps-two {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-top: 8px;
+    }
     .step {
-      background: rgba(2, 6, 23, 0.6);
-      border: 1px solid rgba(51, 65, 85, 0.7);
-      border-radius: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-subtle);
+      border-radius: 11px;
       padding: 14px;
     }
     .step-num {
@@ -267,15 +400,26 @@
       align-items: center;
       justify-content: center;
       border-radius: 50%;
-      background: rgba(56, 189, 248, 0.18);
-      border: 1px solid rgba(56, 189, 248, 0.45);
-      color: var(--accent);
+      background: rgba(211, 188, 142, 0.16);
+      border: 1px solid rgba(211, 188, 142, 0.45);
+      color: var(--gold-hi);
       font-weight: 700;
       font-size: 12px;
       margin-bottom: 8px;
     }
-    .step h3 { margin: 0 0 6px; font-size: 14px; color: #f1f5f9; }
+    .step.step-update .step-num {
+      background: rgba(46, 204, 113, 0.18);
+      border-color: rgba(46, 204, 113, 0.48);
+      color: #a7f3d0;
+    }
+    .step.step-play .step-num {
+      background: rgba(95, 168, 255, 0.18);
+      border-color: rgba(95, 168, 255, 0.48);
+      color: #bfdbfe;
+    }
+    .step h3 { margin: 0 0 6px; font-size: 13.5px; color: #f4f1ea; }
     .step p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
     .url-row {
       display: flex;
       gap: 8px;
@@ -290,84 +434,29 @@
     }
     .note-list li { margin-bottom: 7px; }
     code {
-      background: rgba(15, 23, 42, 0.9);
+      background: rgba(9, 12, 18, 0.9);
       padding: 1px 5px;
       border-radius: 4px;
-      color: #bae6fd;
-      font-family: Consolas, 'SF Mono', monospace;
+      color: var(--gold-hi);
+      font-family: Consolas, "SF Mono", monospace;
+      font-size: 12px;
     }
-    .toast {
-      position: fixed;
-      bottom: 20px;
-      right: 20px;
-      background: #16a34a;
-      color: #fff;
-      padding: 10px 16px;
-      border-radius: 10px;
-      font-size: 13px;
-      font-weight: 600;
-      box-shadow: 0 12px 28px rgba(0,0,0,0.45);
-      opacity: 0;
-      transform: translateY(10px);
-      transition: all 0.2s ease;
-      pointer-events: none;
-      z-index: 999;
-    }
-    .toast.show { opacity: 1; transform: translateY(0); }
-    .support-card {
-      background: linear-gradient(110deg, rgba(245, 158, 11, 0.12), rgba(17, 24, 39, 0.94) 55%, rgba(236, 72, 153, 0.12));
-      border: 1px solid rgba(251, 191, 36, 0.38);
-      border-radius: 14px;
-      padding: 18px 22px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 18px;
-      flex-wrap: wrap;
-    }
-    .support-copy { flex: 1; min-width: 260px; }
-    .support-copy h2 { margin: 0 0 6px; font-size: 15px; color: #fcd34d; }
-    .support-copy p { margin: 0 0 12px; font-size: 12.5px; color: #cbd5e1; }
-    .support-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .btn-kofi { background: #ff5e5b; color: #ffffff; }
-    .btn-kofi:hover { background: #ff4743; }
-    .sponsor-note { font-size: 11.5px; color: var(--muted); }
-    .momo-box {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      background: rgba(2, 6, 23, 0.78);
-      border: 1px solid rgba(244, 114, 182, 0.4);
-      border-radius: 12px;
-      padding: 12px 14px;
-    }
-    .momo-qr {
-      width: 164px;
-      height: 164px;
-      object-fit: contain;
-      border-radius: 10px;
-      background: #ffffff;
-      padding: 5px;
-      flex-shrink: 0;
-    }
-    .momo-meta { max-width: 155px; }
-    .momo-title { font-size: 12.5px; font-weight: 700; color: #f9a8d4; margin-bottom: 3px; }
-    .momo-desc { font-size: 11.5px; color: #cbd5e1; line-height: 1.35; }
+
     .update-card {
-      background: linear-gradient(125deg, rgba(22, 163, 74, 0.14), rgba(17, 24, 39, 0.96) 52%, rgba(14, 165, 233, 0.1));
-      border: 1px solid rgba(34, 197, 94, 0.42);
+      background: linear-gradient(125deg, rgba(46, 204, 113, 0.11), rgba(20, 24, 34, 0.98) 54%, rgba(211, 188, 142, 0.08));
+      border-color: rgba(46, 204, 113, 0.38);
     }
     .update-badge {
       display: inline-block;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.05em;
       text-transform: uppercase;
       padding: 3px 9px;
       border-radius: 999px;
-      background: rgba(34, 197, 94, 0.2);
-      border: 1px solid rgba(34, 197, 94, 0.45);
-      color: #86efac;
+      background: rgba(46, 204, 113, 0.18);
+      border: 1px solid rgba(46, 204, 113, 0.44);
+      color: #a7f3d0;
       margin-bottom: 8px;
     }
     .update-lead {
@@ -375,22 +464,6 @@
       font-size: 13px;
       color: #cbd5e1;
       line-height: 1.5;
-    }
-    .steps-two {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 12px;
-      margin-top: 8px;
-    }
-    .step.step-update .step-num {
-      background: rgba(34, 197, 94, 0.2);
-      border-color: rgba(34, 197, 94, 0.5);
-      color: #86efac;
-    }
-    .step.step-play .step-num {
-      background: rgba(168, 85, 247, 0.2);
-      border-color: rgba(168, 85, 247, 0.5);
-      color: #d8b4fe;
     }
     .update-footnote {
       margin-top: 12px;
@@ -400,7 +473,7 @@
     .link-btn {
       border: none;
       background: none;
-      color: var(--accent);
+      color: var(--gold-hi);
       font-weight: 600;
       font-size: inherit;
       cursor: pointer;
@@ -408,19 +481,141 @@
       text-decoration: underline;
     }
     .play-card {
-      background: linear-gradient(125deg, rgba(56, 189, 248, 0.08), rgba(17, 24, 39, 0.96) 55%, rgba(168, 85, 247, 0.09));
-      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: linear-gradient(125deg, rgba(211, 188, 142, 0.07), rgba(20, 24, 34, 0.98) 55%, rgba(95, 168, 255, 0.07));
+      border-color: rgba(211, 188, 142, 0.3);
     }
     .maps-note {
       margin: 10px 0 0;
       font-size: 12px;
       color: var(--muted);
     }
+
+    /* Support Card (right after 30s Quickstart) */
+    .support-card {
+      background: linear-gradient(112deg, rgba(232, 111, 106, 0.14), rgba(20, 24, 34, 0.96) 56%, rgba(211, 188, 142, 0.08));
+      border: 1px solid rgba(232, 111, 106, 0.48);
+      border-radius: 13px;
+      padding: 18px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+    .support-copy { flex: 1; min-width: 260px; }
+    .support-copy h2 { margin: 0 0 6px; font-size: 15.5px; color: #ffcac7; }
+    .support-copy p { margin: 0 0 12px; font-size: 12.5px; color: #d5dce7; }
+    .support-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .btn-kofi {
+      background: linear-gradient(180deg, #e86f6a 0%, #cc4b4b 100%);
+      border-color: #f5a39e;
+      color: #fff8f6;
+      font-weight: 700;
+      box-shadow: inset 0 1px 0 rgba(255, 240, 238, 0.35), 0 2px 10px rgba(204, 75, 75, 0.25);
+    }
+    .btn-kofi:hover {
+      background: linear-gradient(180deg, #f07d77 0%, #d95656 100%);
+      color: #ffffff;
+    }
+    .sponsor-note { font-size: 11.5px; color: var(--muted); }
+    .momo-box {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: rgba(9, 12, 18, 0.85);
+      border: 1px solid rgba(211, 188, 142, 0.3);
+      border-radius: 11px;
+      padding: 10px 12px;
+    }
+    .momo-qr {
+      width: 146px;
+      height: 146px;
+      object-fit: contain;
+      border-radius: 9px;
+      background: #ffffff;
+      padding: 5px;
+      flex-shrink: 0;
+    }
+    .momo-meta { max-width: 148px; }
+    .momo-title { font-size: 12.5px; font-weight: 700; color: var(--gold-hi); margin-bottom: 3px; }
+    .momo-desc { font-size: 11.5px; color: #cbd5e1; line-height: 1.38; }
+
+    /* Guide Tab Specifics */
+    .encyclopedia-banner {
+      background: linear-gradient(125deg, rgba(211, 188, 142, 0.16), rgba(20, 24, 34, 0.98) 60%, rgba(95, 168, 255, 0.08));
+      border: 1px solid rgba(211, 188, 142, 0.44);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+    .ency-copy { flex: 1; min-width: 260px; }
+    .ency-kicker {
+      display: inline-block;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--gold-hi);
+      background: rgba(211, 188, 142, 0.14);
+      border: 1px solid rgba(211, 188, 142, 0.34);
+      border-radius: 999px;
+      padding: 2px 9px;
+      margin-bottom: 8px;
+    }
+    .ency-copy h2 { margin: 0 0 6px; font-size: 17px; }
+    .ency-copy p { margin: 0; font-size: 12.8px; color: #d4dce8; }
+    .ency-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 215px;
+    }
+    .hotkey-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .hotkey-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-subtle);
+      border-radius: 9px;
+      padding: 8px 11px;
+      font-size: 12px;
+    }
+    .hotkey-item kbd {
+      background: #090c12;
+      border: 1px solid rgba(211, 188, 142, 0.34);
+      border-bottom-width: 2px;
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-family: Consolas, "SF Mono", monospace;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--gold-hi);
+      white-space: nowrap;
+    }
+    .hotkey-box {
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: #090c12;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
     details summary {
       cursor: pointer;
       font-weight: 700;
-      font-size: 14.5px;
-      color: #e2e8f0;
+      font-size: 15px;
+      color: var(--gold-hi);
       list-style: none;
       display: flex;
       align-items: center;
@@ -428,15 +623,71 @@
     }
     details summary::-webkit-details-marker { display: none; }
     details[open] summary { margin-bottom: 10px; }
-    .hotkey-box {
-      margin-top: 10px;
-      padding: 10px 12px;
-      background: rgba(2, 6, 23, 0.7);
-      border: 1px solid rgba(51, 65, 85, 0.7);
+
+    /* Modal & Toast */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(6, 8, 14, 0.78);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 1000;
+    }
+    .modal-backdrop[hidden] { display: none !important; }
+    .modal-dialog {
+      width: 100%;
+      max-width: 520px;
+      background: var(--surface);
+      border: 1px solid var(--gold);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: 0 20px 56px rgba(0, 0, 0, 0.65);
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .modal-head h3 { margin: 0; font-size: 16px; color: var(--gold-hi); }
+    .modal-close {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--border-subtle);
+      color: var(--text);
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 15px;
+    }
+    .modal-close:hover { background: rgba(255, 255, 255, 0.16); }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #1e8e4c;
+      color: #fff;
+      padding: 10px 16px;
       border-radius: 10px;
-      font-size: 12.5px;
-      color: #cbd5e1;
-      line-height: 1.6;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      transform: translateY(10px);
+      transition: all 0.2s ease;
+      pointer-events: none;
+      z-index: 1100;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 640px) {
+      .hero { padding: 14px 15px; }
+      .page-tabs { grid-template-columns: 1fr; }
+      .momo-box { width: 100%; justify-content: flex-start; }
     }
   </style>
 </head>
@@ -451,10 +702,17 @@
         </div>
       </div>
       <div class="hero-right">
-        <div class="lang-switch" role="group" aria-label="Language switcher">
-          <span class="lang-globe" aria-hidden="true">🌐</span>
-          <button id="lang-btn-vi" class="lang-pill" type="button">Tiếng Việt</button>
-          <button id="lang-btn-en" class="lang-pill" type="button">English</button>
+        <div class="hero-actions">
+          <a id="btn-top-discord" class="top-pill top-pill-discord" href="https://discord.gg/DdA4qyvqH3" target="_blank" rel="noopener noreferrer">Discord</a>
+          <button id="btn-top-support" class="top-pill top-pill-support" type="button">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 20.5s-7.5-4.7-9.6-9C.6 7.9 3.1 4.5 6.8 4.5c2 0 3.7 1.1 5.2 2.9 1.5-1.8 3.2-2.9 5.2-2.9 3.7 0 6.2 3.4 4.4 7-2.1 4.3-9.6 9-9.6 9Z"/></svg>
+            <span id="btn-top-support-label">Support</span>
+          </button>
+          <div class="lang-switch" role="group" aria-label="Language switcher">
+            <span class="lang-globe" aria-hidden="true">🌐</span>
+            <button id="lang-btn-vi" class="lang-pill" type="button">Tiếng Việt</button>
+            <button id="lang-btn-en" class="lang-pill" type="button">English</button>
+          </div>
         </div>
         <button id="server-chip" class="status-chip" type="button" title="Click to re-check Desktop Server">
           <span id="server-dot" class="dot"></span>
@@ -463,173 +721,236 @@
       </div>
     </header>
 
-    <div class="controls-row">
-      <div class="mode-bar" role="tablist" aria-label="Setup mode">
-        <button id="mode-btn-fresh" class="mode-pill is-active" type="button" role="tab" aria-selected="true">First-Time Install</button>
-        <button id="mode-btn-update" class="mode-pill is-update" type="button" role="tab" aria-selected="false">Update Extension (v5.8.4)</button>
+    <nav class="page-tabs" role="tablist" aria-label="Main sections">
+      <button id="page-tab-setup" class="page-tab-btn is-active" type="button" role="tab" aria-selected="true">1. Extension Setup</button>
+      <button id="page-tab-guide" class="page-tab-btn" type="button" role="tab" aria-selected="false">2. Quick Guide &amp; Encyclopedia</button>
+    </nav>
+
+    <div id="panel-setup" class="tab-panel" role="tabpanel" aria-labelledby="page-tab-setup">
+      <div class="controls-row">
+        <div class="mode-bar" role="tablist" aria-label="Setup mode">
+          <button id="mode-btn-fresh" class="mode-pill is-active" type="button" role="tab" aria-selected="true">First-Time Install</button>
+          <button id="mode-btn-update" class="mode-pill is-update" type="button" role="tab" aria-selected="false">Update Extension (v5.8.4)</button>
+        </div>
+        <div class="mode-bar" role="tablist" aria-label="Browser selector">
+          <button id="browser-btn-chromium" class="mode-pill is-active" type="button" role="tab" aria-selected="true">Chrome / Edge / Brave</button>
+          <button id="browser-btn-firefox" class="mode-pill" type="button" role="tab" aria-selected="false">Firefox (140+)</button>
+        </div>
       </div>
-      <div class="mode-bar" role="tablist" aria-label="Browser selector">
-        <button id="browser-btn-chromium" class="mode-pill is-active" type="button" role="tab" aria-selected="true">Chrome / Edge / Brave</button>
-        <button id="browser-btn-firefox" class="mode-pill" type="button" role="tab" aria-selected="false">Firefox (140+)</button>
-      </div>
+
+      <section id="path-card" class="card">
+        <div id="ready-callout" class="ready-callout">
+          <span aria-hidden="true">✅</span>
+          <span id="ready-callout-text">Desktop App is installed and the Browser Extension is already inside the folder below — nothing else to download!</span>
+        </div>
+        <div id="path-box-wrap">
+          <h2 id="path-heading">Extension folder path on this PC</h2>
+          <div class="path-box">
+            <code id="ext-path" class="path-code">C:\Program Files\Genshin Helper\extension</code>
+            <button id="btn-copy-path" class="btn btn-primary" type="button">Copy path</button>
+          </div>
+        </div>
+        <div id="chromium-url-wrap">
+          <div id="quick-url-heading" class="update-footnote" style="margin-top: 0; margin-bottom: 6px; display: none;"></div>
+          <div class="url-row">
+            <button class="btn btn-ghost copy-url" data-url="chrome://extensions" type="button">Copy chrome://extensions</button>
+            <button class="btn btn-ghost copy-url" data-url="edge://extensions" type="button">Copy edge://extensions</button>
+            <button class="btn btn-ghost copy-url" data-url="brave://extensions" type="button">Copy brave://extensions</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="update-card" class="card update-card" hidden>
+        <span id="update-badge" class="update-badge">UPDATE COMPLETE</span>
+        <h2 id="update-heading">Updated to v5.8.4 — Reload Extension in 5 Seconds</h2>
+        <p id="update-lead" class="update-lead"></p>
+        <div class="steps-two">
+          <div class="step step-update">
+            <div class="step-num">1</div>
+            <h3 id="u1-title">1. Open Extensions Page</h3>
+            <p id="u1-body"></p>
+          </div>
+          <div class="step step-update">
+            <div class="step-num">2</div>
+            <h3 id="u2-title">2. Click Reload (↻) or Restart Browser</h3>
+            <p id="u2-body"></p>
+          </div>
+        </div>
+        <div class="update-footnote">
+          <span id="update-foot-prefix"></span>
+          <button id="btn-switch-fresh" class="link-btn" type="button"></button>
+        </div>
+      </section>
+
+      <section id="fresh-steps-card" class="card">
+        <h2 id="steps-heading">Install Extension in Chrome / Edge / Brave (~20 seconds)</h2>
+        <div class="steps">
+          <div class="step">
+            <div class="step-num">1</div>
+            <h3 id="s1-title">Open Extensions Page</h3>
+            <p id="s1-body"></p>
+          </div>
+          <div class="step">
+            <div class="step-num">2</div>
+            <h3 id="s2-title">Enable Developer Mode</h3>
+            <p id="s2-body"></p>
+          </div>
+          <div class="step">
+            <div class="step-num">3</div>
+            <h3 id="s3-title">Load Unpacked Folder</h3>
+            <p id="s3-body"></p>
+            <div id="s3-warn" class="warn-callout"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="firefox-card" class="card" hidden>
+        <h2 id="ff-heading">Firefox Setup (Signed .xpi or Temporary Load)</h2>
+        <p id="ff-lead" class="update-lead"></p>
+        <div class="url-row" style="margin-bottom: 12px;">
+          <a id="btn-ff-releases" class="btn btn-primary" href="https://github.com/tuanminh26596/Genshin-helper/releases/latest" target="_blank" rel="noopener noreferrer">Download Signed .xpi (Releases)</a>
+          <button class="btn btn-ghost copy-url" data-url="about:addons" type="button">Copy about:addons</button>
+          <button class="btn btn-ghost copy-url" data-url="about:debugging#/runtime/this-firefox" type="button">Copy about:debugging</button>
+        </div>
+        <div class="steps-two">
+          <div class="step">
+            <div class="step-num">1</div>
+            <h3 id="ff1-title">Permanent Install / Update (.xpi)</h3>
+            <p id="ff1-body"></p>
+          </div>
+          <div class="step">
+            <div class="step-num">2</div>
+            <h3 id="ff2-title">Temporary Fallback (about:debugging)</h3>
+            <p id="ff2-body"></p>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 id="maps-heading">Open Any Supported Interactive Map</h2>
+        <div class="url-row" style="margin-top: 4px;">
+          <a id="btn-open-map" class="btn btn-success" href="https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer">Open HoYoLAB Interactive Map</a>
+          <a id="btn-open-appsample" class="btn btn-amber" href="https://genshin-impact-map.appsample.com/#/" target="_blank" rel="noopener noreferrer">Open AppSample Map</a>
+          <a id="btn-open-kongying" class="btn btn-purple" href="https://v3.yuanshen.site/#/" target="_blank" rel="noopener noreferrer">Open Kongying Tavern v3</a>
+        </div>
+        <p id="maps-note" class="maps-note"></p>
+      </section>
+
+      <section class="card play-card">
+        <h2 id="play-heading">Start Using Genshin-Helper (30 Seconds)</h2>
+        <div class="steps">
+          <div class="step step-play">
+            <div class="step-num">1</div>
+            <h3 id="p1-title">Pin &amp; Check ON</h3>
+            <p id="p1-body"></p>
+          </div>
+          <div class="step step-play">
+            <div class="step-num">2</div>
+            <h3 id="p2-title">Borderless Mode</h3>
+            <p id="p2-body"></p>
+          </div>
+          <div class="step step-play">
+            <div class="step-num">3</div>
+            <h3 id="p3-title">Press M to Sync</h3>
+            <p id="p3-body"></p>
+          </div>
+        </div>
+      </section>
+
+      <section class="support-card" aria-labelledby="support-heading">
+        <div class="support-copy">
+          <h2 id="support-heading">Enjoying Genshin-Helper? Buy the author a coffee!</h2>
+          <p id="support-body">100% free, open-source, and ad-free. Any voluntary support helps keep this project going.</p>
+          <div class="support-actions">
+            <a id="btn-kofi" class="btn btn-kofi" href="https://ko-fi.com/minmories" target="_blank" rel="noopener noreferrer">Buy me a coffee on Ko-fi</a>
+            <button id="btn-switch-guide-inline" class="btn btn-ghost" type="button">Open Quick Guide &amp; Hotkeys</button>
+            <span id="sponsor-note" class="sponsor-note">GitHub Sponsors (@tuanminh26596): Pending review</span>
+          </div>
+        </div>
+        <div class="momo-box">
+          <img class="momo-qr" src="extension/icons/momo_qr.jpg" alt="MoMo / VietQR Support QR" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='../assets/donate/momo_qr.jpg';}else{this.closest('.momo-box').style.display='none';}">
+          <div class="momo-meta">
+            <div class="momo-title">MoMo / VietQR</div>
+            <div id="momo-desc" class="momo-desc">Scan with MoMo or any VN banking app</div>
+          </div>
+        </div>
+      </section>
     </div>
 
-    <section id="path-card" class="card">
-      <div id="ready-callout" class="ready-callout">
-        <span aria-hidden="true">✅</span>
-        <span id="ready-callout-text">Desktop App is installed and the Browser Extension is already inside the folder below — nothing else to download!</span>
-      </div>
-      <div id="path-box-wrap">
-        <h2 id="path-heading">Extension folder path on this PC</h2>
-        <div class="path-box">
-          <code id="ext-path" class="path-code">C:\Program Files\Genshin Helper\extension</code>
-          <button id="btn-copy-path" class="btn btn-primary" type="button">Copy path</button>
+    <div id="panel-guide" class="tab-panel" role="tabpanel" aria-labelledby="page-tab-guide" hidden>
+      <section class="card encyclopedia-banner">
+        <div class="ency-copy">
+          <span id="ency-kicker" class="ency-kicker">WEB ENCYCLOPEDIA</span>
+          <h2 id="ency-heading">Complete Illustrated Encyclopedia (GitHub Pages)</h2>
+          <p id="ency-body">Full visual manual with screenshots of the Control Deck, Live Radar &amp; Mini-HUD, M-Map Route Engine, Underground/Oculi Auto-Track, Cross-Map 6-Way Sync, Controller Combos, and LAN Companion.</p>
         </div>
-      </div>
-      <div id="chromium-url-wrap">
-        <div id="quick-url-heading" class="update-footnote" style="margin-top: 0; margin-bottom: 6px; display: none;"></div>
-        <div class="url-row">
-          <button class="btn btn-ghost copy-url" data-url="chrome://extensions" type="button">Copy chrome://extensions</button>
-          <button class="btn btn-ghost copy-url" data-url="edge://extensions" type="button">Copy edge://extensions</button>
-          <button class="btn btn-ghost copy-url" data-url="brave://extensions" type="button">Copy brave://extensions</button>
+        <div class="ency-actions">
+          <a id="btn-open-encyclopedia" class="btn btn-primary" href="https://tuanminh26596.github.io/Genshin-helper/" target="_blank" rel="noopener noreferrer">Open Illustrated Encyclopedia</a>
+          <a id="btn-open-github-repo" class="btn btn-ghost" href="https://github.com/tuanminh26596/Genshin-helper" target="_blank" rel="noopener noreferrer">View GitHub Repository</a>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section id="update-card" class="card update-card" hidden>
-      <span id="update-badge" class="update-badge">UPDATE COMPLETE</span>
-      <h2 id="update-heading">Updated to v5.8.4 — Reload Extension in 5 Seconds</h2>
-      <p id="update-lead" class="update-lead"></p>
-      <div class="steps-two">
-        <div class="step step-update">
-          <div class="step-num">1</div>
-          <h3 id="u1-title">1. Open Extensions Page</h3>
-          <p id="u1-body"></p>
-        </div>
-        <div class="step step-update">
-          <div class="step-num">2</div>
-          <h3 id="u2-title">2. Click Reload (↻) or Restart Browser</h3>
-          <p id="u2-body"></p>
-        </div>
-      </div>
-      <div class="update-footnote">
-        <span id="update-foot-prefix"></span>
-        <button id="btn-switch-fresh" class="link-btn" type="button"></button>
-      </div>
-    </section>
-
-    <section id="fresh-steps-card" class="card">
-      <h2 id="steps-heading">Install Extension in Chrome / Edge / Brave (~20 seconds)</h2>
-      <div class="steps">
-        <div class="step">
-          <div class="step-num">1</div>
-          <h3 id="s1-title">Open Extensions Page</h3>
-          <p id="s1-body"></p>
-        </div>
-        <div class="step">
-          <div class="step-num">2</div>
-          <h3 id="s2-title">Enable Developer Mode</h3>
-          <p id="s2-body"></p>
-        </div>
-        <div class="step">
-          <div class="step-num">3</div>
-          <h3 id="s3-title">Load Unpacked Folder</h3>
-          <p id="s3-body"></p>
-          <div id="s3-warn" class="warn-callout"></div>
-        </div>
-      </div>
-    </section>
-
-    <section id="firefox-card" class="card" hidden>
-      <h2 id="ff-heading">Firefox Setup (Signed .xpi or Temporary Load)</h2>
-      <p id="ff-lead" class="update-lead"></p>
-      <div class="url-row" style="margin-bottom: 12px;">
-        <a id="btn-ff-releases" class="btn btn-primary" href="https://github.com/tuanminh26596/Genshin-helper/releases/latest" target="_blank" rel="noopener noreferrer">Download Signed .xpi (Releases)</a>
-        <button class="btn btn-ghost copy-url" data-url="about:addons" type="button">Copy about:addons</button>
-        <button class="btn btn-ghost copy-url" data-url="about:debugging#/runtime/this-firefox" type="button">Copy about:debugging</button>
-      </div>
-      <div class="steps-two">
-        <div class="step">
-          <div class="step-num">1</div>
-          <h3 id="ff1-title">Permanent Install / Update (.xpi)</h3>
-          <p id="ff1-body"></p>
-        </div>
-        <div class="step">
-          <div class="step-num">2</div>
-          <h3 id="ff2-title">Temporary Fallback (about:debugging)</h3>
-          <p id="ff2-body"></p>
-        </div>
-      </div>
-    </section>
-
-    <section class="card">
-      <h2 id="maps-heading">Open Any Supported Interactive Map</h2>
-      <div class="url-row" style="margin-top: 4px;">
-        <a id="btn-open-map" class="btn btn-success" href="https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer">Open HoYoLAB Interactive Map</a>
-        <a id="btn-open-appsample" class="btn btn-amber" href="https://genshin-impact-map.appsample.com/#/" target="_blank" rel="noopener noreferrer">Open AppSample Map</a>
-        <a id="btn-open-kongying" class="btn btn-purple" href="https://v3.yuanshen.site/#/" target="_blank" rel="noopener noreferrer">Open Kongying Tavern v3</a>
-      </div>
-      <p id="maps-note" class="maps-note"></p>
-    </section>
-
-    <section class="card play-card">
-      <h2 id="play-heading">Start Using Genshin-Helper (30 Seconds)</h2>
-      <div class="steps">
-        <div class="step step-play">
-          <div class="step-num">1</div>
-          <h3 id="p1-title">Pin &amp; Check Green ON Badge</h3>
-          <p id="p1-body"></p>
-        </div>
-        <div class="step step-play">
-          <div class="step-num">2</div>
-          <h3 id="p2-title">Set Genshin to Borderless</h3>
-          <p id="p2-body"></p>
-        </div>
-        <div class="step step-play">
-          <div class="step-num">3</div>
-          <h3 id="p3-title">Press M Once to Sync</h3>
-          <p id="p3-body"></p>
-        </div>
-      </div>
-    </section>
-
-    <section class="card">
-      <details id="faq-details" open>
-        <summary>
-          <span id="notes-heading">Quick Tips, Hotkeys &amp; Troubleshooting</span>
-          <span id="notes-toggle-hint" style="font-size: 12px; color: var(--muted); font-weight: 500;">▾</span>
-        </summary>
-        <ul class="note-list">
-          <li id="n1"></li>
-          <li id="n2"></li>
-          <li id="n3"></li>
-          <li id="n4"></li>
-          <li id="n5"></li>
-        </ul>
+      <section class="card">
+        <h2 id="guide-hotkeys-head">Default Left-Hand Alt Hotkeys (14 Shortcuts)</h2>
+        <div id="hotkey-grid" class="hotkey-grid"></div>
         <div id="hotkey-box" class="hotkey-box"></div>
-        <div class="url-row" style="margin-top: 10px;">
-          <a id="btn-discord" class="btn btn-ghost" href="https://discord.gg/DdA4qyvqH3" target="_blank" rel="noopener noreferrer">Join Discord Support</a>
-        </div>
-      </details>
-    </section>
+      </section>
 
-    <section class="support-card">
-      <div class="support-copy">
-        <h2 id="support-heading">☕ Enjoying Genshin-Helper? Buy the author a coffee!</h2>
-        <p id="support-body">100% free, open-source, and ad-free. Any voluntary support helps keep this project going.</p>
-        <div class="support-actions">
-          <a id="btn-kofi" class="btn btn-kofi" href="https://ko-fi.com/minmories" target="_blank" rel="noopener noreferrer">☕ Buy me a coffee on Ko-fi</a>
-          <span id="sponsor-note" class="sponsor-note">GitHub Sponsors (@tuanminh26596): Pending review</span>
+      <section class="card">
+        <h2 id="crossmap-head">6-Way Cross-Map Progress Sync &amp; Underground Auto-Track</h2>
+        <div class="steps-two">
+          <div class="step">
+            <h3 id="cm1-title">HoYoLAB ↔ AppSample ↔ Kongying v3</h3>
+            <p id="cm1-body"></p>
+          </div>
+          <div class="step">
+            <h3 id="cm2-title">Live Radar, M-Map &amp; LAN Companion</h3>
+            <p id="cm2-body"></p>
+          </div>
         </div>
+      </section>
+
+      <section class="card">
+        <details id="faq-details" open>
+          <summary>
+            <span id="notes-heading">Quick Tips, Hotkeys &amp; Troubleshooting</span>
+            <span aria-hidden="true">▾</span>
+          </summary>
+          <ul class="note-list">
+            <li id="n1"></li>
+            <li id="n2"></li>
+            <li id="n3"></li>
+            <li id="n4"></li>
+            <li id="n5"></li>
+          </ul>
+          <div class="url-row" style="margin-top: 14px;">
+            <a id="btn-discord" class="btn btn-discord" href="https://discord.gg/DdA4qyvqH3" target="_blank" rel="noopener noreferrer">Need Help? Join Discord Support</a>
+            <button id="btn-guide-support" class="btn btn-kofi" type="button">Buy Author a Coffee</button>
+          </div>
+        </details>
+      </section>
+    </div>
+  </div>
+
+  <div id="support-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-support-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h3 id="modal-support-title">Support Genshin-Helper</h3>
+        <button id="modal-support-close" class="modal-close" type="button" aria-label="Close">×</button>
       </div>
-      <div class="momo-box">
-        <img class="momo-qr" src="extension/icons/momo_qr.jpg" alt="MoMo VietQR" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='../assets/donate/momo_qr.jpg';}else{var box=this.closest('.momo-box');if(box)box.style.display='none';else this.style.display='none';}">
-        <div class="momo-meta">
+      <p id="modal-support-body" class="update-lead" style="margin-top: 0;"></p>
+      <div class="momo-box" style="margin-bottom: 14px;">
+        <img class="momo-qr" src="extension/icons/momo_qr.jpg" alt="MoMo / VietQR Support QR" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='../assets/donate/momo_qr.jpg';}else{this.closest('.momo-box').style.display='none';}">
+        <div class="momo-meta" style="max-width: none;">
           <div class="momo-title">MoMo / VietQR</div>
-          <div id="momo-desc" class="momo-desc">Scan with MoMo or any VN banking app</div>
+          <div id="modal-momo-desc" class="momo-desc">Scan with MoMo or any VN banking app</div>
         </div>
       </div>
-    </section>
+      <div class="url-row" style="margin-top: 0;">
+        <a id="modal-btn-kofi" class="btn btn-kofi" href="https://ko-fi.com/minmories" target="_blank" rel="noopener noreferrer">Buy me a coffee on Ko-fi</a>
+        <a id="modal-btn-discord" class="btn btn-discord" href="https://discord.gg/DdA4qyvqH3" target="_blank" rel="noopener noreferrer">Discord Community</a>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast"></div>
@@ -637,6 +958,7 @@
   <script src="extension_path.js" onerror="void(0)"></script>
   <script>
     (function () {
+      var ENCYCLOPEDIA_BASE = 'https://tuanminh26596.github.io/Genshin-helper/';
       var STR = {
         en: {
           title: 'Genshin Helper — Browser Extension Setup (v5.8.4)',
@@ -645,6 +967,9 @@
           checking: 'Checking Desktop App...',
           running: 'Desktop App: Running',
           offline: 'Desktop App: Not running (or first-run downloading map data)',
+          topSupport: 'Support',
+          tabSetup: '1. Extension Setup',
+          tabGuide: '2. Quick Guide & Encyclopedia',
           modeFresh: 'First-Time Install',
           modeUpdate: 'Update Extension (v5.8.4)',
           browserChromium: 'Chrome / Edge / Brave',
@@ -675,7 +1000,7 @@
           ffHead: 'Firefox Setup (Signed .xpi or Temporary Load)',
           ffLead: 'Firefox Native Messaging host (com.genshinhelper.host) is already registered by Setup so the Power button works automatically after installing the extension.',
           ffReleasesBtn: 'Download Signed .xpi (Releases)',
-          ff1t: '1. Permanent Install / Update (Signed .xpi — Firefox 140+)',
+          ff1t: '1. Permanent Install / Update (.xpi — Firefox 140+)',
           ff1b: 'Download GenshinHelper-Firefox-v5.8.4.xpi from GitHub Releases, then drag it onto Firefox (or open about:addons → gear icon → Install Add-on From File... and pick the .xpi).',
           ff2t: '2. Temporary Dev Fallback (about:debugging)',
           ff2b: 'If you prefer loading directly from disk without the .xpi, open about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... and pick manifest.json inside the Extension folder path above.',
@@ -697,15 +1022,46 @@
           n3: 'Do not move or delete the extension folder — its fixed ID keeps Native Messaging linked so the Power button works anytime.',
           n4: 'Overlay not showing? Verify Borderless Windowed mode, check Alt + X (Mini-HUD toggle) and Alt + ` (Live Radar, default OFF), and ensure the app launched as Administrator.',
           n5: 'Controller / Gamepad: Xbox (XInput) & PlayStation / Switch (HID) automatically detect controller HUD scaling. Customize button combos in Extension Popup → Tab 3 → Controller.',
-          hotkeyBox: 'Default left-hand Alt hotkeys: Alt + F (Mark pin) · Alt + T (Undo) · Alt + H (Guide card) · Alt + N (Next guide tip) · Alt + E (Next target) · Alt + ` (Live Radar, default OFF) · Alt + X (Mini-HUD) · Alt + F6 (Cancel lock) · Alt + F7 (Edit layout) · Alt + Q (Switch Game ↔ Map) · Alt + F11 (Sync M-Map & mark) · Alt + F12 (1-click Bug Report .zip).',
+          hotkeyBox: 'Summary: 14 left-hand Alt hotkeys cover marking (Alt+F / Alt+T), targeting & routes (Alt+E / Alt+[ / Alt+]), guides (Alt+H / Alt+N), overlays (Alt+X / Alt+` / Alt+F6 / Alt+F7), window toggle (Alt+Q), M-Map sync (Alt+F11), and Bug Report .zip (Alt+F12).',
           discordBtn: 'Need Help? Join Discord Support',
-          supportHead: '☕ Enjoying Genshin-Helper? Buy the author a coffee!',
+          supportHead: 'Enjoying Genshin-Helper? Buy the author a coffee!',
           supportBody: '100% free, open-source, and ad-free. Any voluntary support helps keep this project going.',
-          kofiBtn: '☕ Buy me a coffee on Ko-fi',
+          kofiBtn: 'Buy me a coffee on Ko-fi',
           sponsorNote: 'GitHub Sponsors (@tuanminh26596): Pending review',
           momoDesc: 'Scan with MoMo or any VN banking app',
+          btnSwitchGuideInline: 'Quick Guide & Hotkeys →',
+          encyKicker: 'FULL ILLUSTRATED WEB MANUAL',
+          encyHead: 'Open the Complete Illustrated Encyclopedia (GitHub Pages)',
+          encyBody: 'Browse detailed visual chapters with screenshots of the Control Deck, Mini-HUD, Live Radar, M-Map Route Overlay, Underground Layers, Cross-Map 6-Way Sync, Controller Combos, and LAN Companion.',
+          btnEncy: 'Open Illustrated Encyclopedia',
+          btnRepo: 'View GitHub Repository',
+          guideHotkeysHead: 'Default Left-Hand Alt Hotkeys (14 Shortcuts)',
+          crossmapHead: 'Key Capabilities Beyond Basic Tracking',
+          cm1t: 'Cross-Map 6-Way Progress Sync',
+          cm1b: 'Open Popup → Tools → Cross-Map Progress Sync to transfer collected pins across HoYoLAB ↔ AppSample ↔ Kongying v3 with live preview, confidence tiers, and 1-click Undo Rollback.',
+          cm2t: 'Live Radar, M-Map Routes & LAN Companion',
+          cm2b: 'Press Alt + ` for the rotatable Live Radar, M for real-time M-Map route/icon overlay, or scan the QR code in Popup to turn a phone/tablet into a live second-screen map.',
+          btnGuideSupport: 'Support the Project',
+          modalTitle: 'Support Genshin-Helper',
+          modalBody: 'Genshin-Helper is 100% free, open-source, and ad-free. If it saves you time while exploring Teyvat, a voluntary coffee means a lot!',
           copiedPath: 'Extension path copied to clipboard!',
-          copiedUrl: 'Copied URL — paste into the address bar and press Enter!'
+          copiedUrl: 'Copied URL — paste into the address bar and press Enter!',
+          hotkeys: [
+            ['Alt + F', 'Mark nearest pin'],
+            ['Alt + T', 'Undo last mark'],
+            ['Alt + H', 'Toggle Guide card'],
+            ['Alt + N', 'Next Guide tip / image'],
+            ['Alt + E', 'Target next pin'],
+            ['Alt + `', 'Toggle Live Radar (default OFF)'],
+            ['Alt + X', 'Toggle Mini-HUD'],
+            ['Alt + [', 'Previous Route segment'],
+            ['Alt + ]', 'Next Route segment'],
+            ['Alt + F6', 'Cancel active target lock'],
+            ['Alt + F7', 'Edit HUD / Radar layout'],
+            ['Alt + Q', 'Switch Game ↔ Web Map'],
+            ['Alt + F11', 'Sync M-Map & mark at cursor'],
+            ['Alt + F12', '1-click Bug Report .zip']
+          ]
         },
         vi: {
           title: 'Genshin Helper — Cài đặt Browser Extension (v5.8.4)',
@@ -714,6 +1070,9 @@
           checking: 'Đang kiểm tra Desktop App...',
           running: 'Desktop App: Đang chạy',
           offline: 'Desktop App: Chưa khởi động (hoặc đang tải dữ liệu map lần đầu)',
+          topSupport: 'Ủng hộ',
+          tabSetup: '1. Cài đặt Extension',
+          tabGuide: '2. Hướng dẫn & Bách khoa',
           modeFresh: 'Cài mới lần đầu',
           modeUpdate: 'Cập nhật Extension (v5.8.4)',
           browserChromium: 'Chrome / Edge / Brave',
@@ -766,15 +1125,46 @@
           n3: 'Không xóa hay di chuyển thư mục extension — ID cố định giúp Native Messaging giữ kết nối cho nút Bật/Tắt Server trong Popup.',
           n4: 'Không thấy HUD / Radar? Kiểm tra game đang ở chế độ Borderless Windowed, thử Alt + X (bật/tắt Mini-HUD) và Alt + ` (bật/tắt Live Radar, mặc định TẮT), và đảm bảo app chạy quyền Administrator.',
           n5: 'Tay cầm (Controller / Gamepad): Xbox (XInput) & PlayStation / Switch (HID) tự động nhận diện HUD thu gọn của tay cầm. Tùy chỉnh tổ hợp phím tại Extension Popup → Tab 3 → Tay cầm.',
-          hotkeyBox: 'Phím tắt Alt tay trái mặc định: Alt + F (Ghim mục tiêu) · Alt + T (Hoàn tác) · Alt + H (Thẻ hướng dẫn) · Alt + N (Đổi mẹo/ảnh hướng dẫn) · Alt + E (Mục tiêu kế) · Alt + ` (Live Radar, mặc định TẮT) · Alt + X (Mini-HUD) · Alt + F6 (Hủy khóa) · Alt + F7 (Sửa bố cục) · Alt + Q (Đảo Game ↔ Map) · Alt + F11 (Sync Map M & ghim) · Alt + F12 (Gói báo lỗi .zip).',
+          hotkeyBox: 'Tóm tắt: 14 phím tắt Alt tay trái mặc định gồm ghim/hoàn tác (Alt+F / Alt+T), mục tiêu & tuyến đường (Alt+E / Alt+[ / Alt+]), hướng dẫn (Alt+H / Alt+N), lớp phủ (Alt+X / Alt+` / Alt+F6 / Alt+F7), đảo cửa sổ (Alt+Q), Sync Map M (Alt+F11) và Báo lỗi .zip (Alt+F12).',
           discordBtn: 'Cần hỗ trợ? Tham gia Discord',
-          supportHead: '☕ Công cụ giúp ích cho bạn? Mời tác giả một ly cà phê!',
+          supportHead: 'Công cụ giúp ích cho bạn? Mời tác giả một ly cà phê!',
           supportBody: 'Hoàn toàn miễn phí, mã nguồn mở và không quảng cáo. Mọi sự ủng hộ tự nguyện đều là động lực để mình tiếp tục duy trì dự án.',
-          kofiBtn: '☕ Ủng hộ qua Ko-fi',
+          kofiBtn: 'Ủng hộ qua Ko-fi',
           sponsorNote: 'GitHub Sponsors (@tuanminh26596): Đang chờ duyệt',
           momoDesc: 'Quét bằng MoMo hoặc app ngân hàng (VietQR)',
+          btnSwitchGuideInline: 'Xem Hướng dẫn & Phím tắt →',
+          encyKicker: 'BÁCH KHOA TOÀN THƯ TRỰC QUAN',
+          encyHead: 'Mở Bộ Bách Khoa Toàn Thư Có Ảnh Minh Họa (GitHub Pages)',
+          encyBody: 'Xem hướng dẫn đầy đủ từng bước kèm ảnh chụp giao diện Control Deck, Mini-HUD, Live Radar, M-Map Route Overlay, Tầng Ngầm, Đồng Bộ 6 Chiều, Tay Cầm và LAN Companion.',
+          btnEncy: 'Mở Bách Khoa Toàn Thư',
+          btnRepo: 'Xem GitHub Repository',
+          guideHotkeysHead: 'Bảng 14 Phím Tắt Alt Tay Trái Mặc Định',
+          crossmapHead: 'Tính năng nâng cao ngoài đồng bộ cơ bản',
+          cm1t: 'Đồng bộ tiến độ 6 chiều (Cross-Map Sync)',
+          cm1b: 'Mở Popup → Công cụ → Đồng bộ tiến độ đa bản đồ để chuyển ghim đã nhặt giữa HoYoLAB ↔ AppSample ↔ Kongying v3 kèm xem trước, phân tầng độ tin cậy và Hoàn tác 1-click.',
+          cm2t: 'Live Radar, Tuyến đường M-Map & LAN Companion',
+          cm2b: 'Nhấn Alt + ` bật Live Radar xoay theo góc nhìn, mở Map M xem tuyến đường/ghim tức thì, hoặc quét mã QR trong Popup để biến điện thoại/iPad thành bản đồ phụ thời gian thực.',
+          btnGuideSupport: 'Ủng hộ tác giả',
+          modalTitle: 'Ủng hộ Genshin-Helper',
+          modalBody: 'Genshin-Helper hoàn toàn miễn phí, mã nguồn mở và không quảng cáo. Nếu công cụ giúp bạn thám hiểm Teyvat nhàn hơn, một ly cà phê nhỏ là nguồn động lực rất lớn!',
           copiedPath: 'Đã copy đường dẫn thư mục Extension!',
-          copiedUrl: 'Đã copy địa chỉ — dán vào thanh địa chỉ và nhấn Enter!'
+          copiedUrl: 'Đã copy địa chỉ — dán vào thanh địa chỉ và nhấn Enter!',
+          hotkeys: [
+            ['Alt + F', 'Ghim mục tiêu gần nhất'],
+            ['Alt + T', 'Hoàn tác ghim vừa đánh'],
+            ['Alt + H', 'Bật/tắt Thẻ hướng dẫn'],
+            ['Alt + N', 'Đổi mẹo / ảnh hướng dẫn'],
+            ['Alt + E', 'Chuyển mục tiêu kế tiếp'],
+            ['Alt + `', 'Bật/tắt Live Radar (mặc định TẮT)'],
+            ['Alt + X', 'Bật/tắt Mini-HUD'],
+            ['Alt + [', 'Đoạn đường Route trước'],
+            ['Alt + ]', 'Đoạn đường Route kế tiếp'],
+            ['Alt + F6', 'Hủy khóa mục tiêu'],
+            ['Alt + F7', 'Chỉnh vị trí HUD / Radar'],
+            ['Alt + Q', 'Đảo cửa sổ Game ↔ Web Map'],
+            ['Alt + F11', 'Sync Map M & ghim tại tâm'],
+            ['Alt + F12', 'Gói Báo lỗi .zip 1-click']
+          ]
         }
       };
 
@@ -789,6 +1179,8 @@
       var browserMode = (rawBrowser === 'firefox' || rawBrowser === 'chromium')
         ? rawBrowser
         : (/firefox/i.test(navigator.userAgent || '') ? 'firefox' : 'chromium');
+      var rawTab = String(params.get('tab') || '').toLowerCase();
+      var activeTab = rawTab === 'guide' ? 'guide' : 'setup';
       var prevVersion = String(params.get('prev') || window.__GH_PREV_VERSION || '').trim();
       var pathEl = document.getElementById('ext-path');
       var resolved = params.get('path') || window.__GH_EXT_PATH;
@@ -797,6 +1189,24 @@
         resolved = dir.replace(/\//g, '\\') + '\\extension';
       }
       if (resolved) pathEl.textContent = resolved;
+
+      function applyTab() {
+        var isGuide = activeTab === 'guide';
+        var setupBtn = document.getElementById('page-tab-setup');
+        var guideBtn = document.getElementById('page-tab-guide');
+        var setupPanel = document.getElementById('panel-setup');
+        var guidePanel = document.getElementById('panel-guide');
+        if (setupBtn) {
+          setupBtn.classList.toggle('is-active', !isGuide);
+          setupBtn.setAttribute('aria-selected', !isGuide ? 'true' : 'false');
+        }
+        if (guideBtn) {
+          guideBtn.classList.toggle('is-active', isGuide);
+          guideBtn.setAttribute('aria-selected', isGuide ? 'true' : 'false');
+        }
+        if (setupPanel) setupPanel.hidden = isGuide;
+        if (guidePanel) guidePanel.hidden = !isGuide;
+      }
 
       function applyMode() {
         var isUpd = installMode === 'update';
@@ -855,6 +1265,23 @@
         }
       }
 
+      function renderHotkeys(L) {
+        var grid = document.getElementById('hotkey-grid');
+        if (!grid) return;
+        grid.textContent = '';
+        L.hotkeys.forEach(function (pair) {
+          var item = document.createElement('div');
+          item.className = 'hotkey-item';
+          var label = document.createElement('span');
+          label.textContent = pair[1];
+          var kbd = document.createElement('kbd');
+          kbd.textContent = pair[0];
+          item.appendChild(label);
+          item.appendChild(kbd);
+          grid.appendChild(item);
+        });
+      }
+
       function applyLang() {
         var L = STR[lang];
         document.documentElement.lang = lang;
@@ -862,6 +1289,9 @@
         document.getElementById('hero-title').textContent = L.title;
         document.getElementById('hero-sub').textContent = L.sub;
         document.getElementById('server-chip').title = L.chipTitle;
+        document.getElementById('btn-top-support-label').textContent = L.topSupport;
+        document.getElementById('page-tab-setup').textContent = L.tabSetup;
+        document.getElementById('page-tab-guide').textContent = L.tabGuide;
         document.getElementById('mode-btn-fresh').textContent = L.modeFresh;
         document.getElementById('mode-btn-update').textContent = L.modeUpdate;
         document.getElementById('browser-btn-chromium').textContent = L.browserChromium;
@@ -920,12 +1350,47 @@
         document.getElementById('btn-kofi').textContent = L.kofiBtn;
         document.getElementById('sponsor-note').textContent = L.sponsorNote;
         document.getElementById('momo-desc').textContent = L.momoDesc;
+        document.getElementById('btn-switch-guide-inline').textContent = L.btnSwitchGuideInline;
+        document.getElementById('ency-kicker').textContent = L.encyKicker;
+        document.getElementById('ency-heading').textContent = L.encyHead;
+        document.getElementById('ency-body').textContent = L.encyBody;
+        var encyBtn = document.getElementById('btn-open-encyclopedia');
+        encyBtn.textContent = L.btnEncy;
+        encyBtn.href = ENCYCLOPEDIA_BASE + '?lang=' + lang;
+        document.getElementById('btn-open-github-repo').textContent = L.btnRepo;
+        document.getElementById('guide-hotkeys-head').textContent = L.guideHotkeysHead;
+        document.getElementById('crossmap-head').textContent = L.crossmapHead;
+        document.getElementById('cm1-title').textContent = L.cm1t;
+        document.getElementById('cm1-body').textContent = L.cm1b;
+        document.getElementById('cm2-title').textContent = L.cm2t;
+        document.getElementById('cm2-body').textContent = L.cm2b;
+        document.getElementById('btn-guide-support').textContent = L.btnGuideSupport;
+        document.getElementById('modal-support-title').textContent = L.modalTitle;
+        document.getElementById('modal-support-body').textContent = L.modalBody;
+        document.getElementById('modal-momo-desc').textContent = L.momoDesc;
+        document.getElementById('modal-btn-kofi').textContent = L.kofiBtn;
+        renderHotkeys(L);
         var btnVi = document.getElementById('lang-btn-vi');
         var btnEn = document.getElementById('lang-btn-en');
         if (btnVi) btnVi.classList.toggle('is-active', lang === 'vi');
         if (btnEn) btnEn.classList.toggle('is-active', lang === 'en');
         applyMode();
+        applyTab();
       }
+
+      document.getElementById('page-tab-setup').addEventListener('click', function () {
+        activeTab = 'setup';
+        applyTab();
+      });
+      document.getElementById('page-tab-guide').addEventListener('click', function () {
+        activeTab = 'guide';
+        applyTab();
+      });
+      document.getElementById('btn-switch-guide-inline').addEventListener('click', function () {
+        activeTab = 'guide';
+        applyTab();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
 
       document.getElementById('mode-btn-update').addEventListener('click', function () {
         installMode = 'update';
@@ -961,6 +1426,19 @@
         checkServer();
       });
 
+      var modal = document.getElementById('support-modal');
+      function openModal() { if (modal) modal.hidden = false; }
+      function closeModal() { if (modal) modal.hidden = true; }
+      document.getElementById('btn-top-support').addEventListener('click', openModal);
+      document.getElementById('btn-guide-support').addEventListener('click', openModal);
+      document.getElementById('modal-support-close').addEventListener('click', closeModal);
+      modal.addEventListener('click', function (ev) {
+        if (ev.target === modal) closeModal();
+      });
+      document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && modal && !modal.hidden) closeModal();
+      });
+
       var toastTimer = null;
       function showToast(msg) {
         var t = document.getElementById('toast');
@@ -983,41 +1461,43 @@
           ta.style.opacity = '0';
           document.body.appendChild(ta);
           ta.select();
-          try { document.execCommand('copy'); showToast(okMsg); } catch (e) {}
-          ta.remove();
+          try { document.execCommand('copy'); } catch (e) {}
+          document.body.removeChild(ta);
+          showToast(okMsg);
         }
       }
 
       document.getElementById('btn-copy-path').addEventListener('click', function () {
         copyText(pathEl.textContent.trim(), STR[lang].copiedPath);
       });
-
       document.querySelectorAll('.copy-url').forEach(function (btn) {
         btn.addEventListener('click', function () {
-          var u = btn.getAttribute('data-url');
-          copyText(u, u + ' — ' + STR[lang].copiedUrl);
+          copyText(btn.getAttribute('data-url'), STR[lang].copiedUrl);
         });
       });
 
       function checkServer() {
+        var L = STR[lang];
         var dot = document.getElementById('server-dot');
-        var lbl = document.getElementById('server-label');
+        var label = document.getElementById('server-label');
+        dot.className = 'dot';
+        label.textContent = L.checking;
         fetch('http://127.0.0.1:8765/status', { cache: 'no-store' })
-          .then(function (r) { return r.json(); })
+          .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
           .then(function (data) {
             dot.className = 'dot ok';
-            var mode = data.engine_active === false ? 'Standby' : 'Active';
-            lbl.textContent = STR[lang].running + ' (' + mode + ' • v' + (data.version || '5.8.4') + ')';
+            label.textContent = L.running + ' (v' + (data.version || '5.8.4') + ')';
           })
           .catch(function () {
             dot.className = 'dot err';
-            lbl.textContent = STR[lang].offline;
+            label.textContent = L.offline;
           });
       }
+
       document.getElementById('server-chip').addEventListener('click', checkServer);
       applyLang();
       checkServer();
-      setInterval(checkServer, 3000);
+      setInterval(checkServer, 4000);
     })();
   </script>
 </body>

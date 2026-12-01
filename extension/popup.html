@@ -49,10 +49,18 @@
         </button>
       </div>
 
-      <button id="btn-lang-toggle" type="button" class="lang-toggle" data-lang="vi" data-i18n-title="popup.lang.toggle_title" data-i18n-aria-label="popup.lang.toggle_title" title="Đổi ngôn ngữ giao diện (Tiếng Việt / English)">
-        <span class="lang-opt is-active" data-lang-opt="vi">VI</span>
-        <span class="lang-opt" data-lang-opt="en">EN</span>
-      </button>
+      <div class="header-actions">
+        <button id="btn-guide-open" type="button" class="header-guide-btn" data-i18n-title="popup.header.guide_title" title="Mở Bách khoa toàn thư &amp; Hướng dẫn chi tiết">
+          <svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M4.2 5.2H10.6C11.4 5.2 12.0 5.8 12.0 6.6V19.2C11.3 18.7 10.4 18.4 9.5 18.4H4.2C3.5 18.4 3.0 17.9 3.0 17.2V6.4C3.0 5.7 3.5 5.2 4.2 5.2ZM19.8 5.2H13.4C12.6 5.2 12.0 5.8 12.0 6.6V19.2C12.7 18.7 13.6 18.4 14.5 18.4H19.8C20.5 18.4 21.0 17.9 21.0 17.2V6.4C21.0 5.7 20.5 5.2 19.8 5.2Z"/>
+          </svg>
+          <span class="btn-label" data-i18n="popup.header.guide_btn">Hướng dẫn</span>
+        </button>
+        <button id="btn-lang-toggle" type="button" class="lang-toggle" data-lang="vi" data-i18n-title="popup.lang.toggle_title" data-i18n-aria-label="popup.lang.toggle_title" title="Đổi ngôn ngữ giao diện (Tiếng Việt / English)">
+          <span class="lang-opt is-active" data-lang-opt="vi">VI</span>
+          <span class="lang-opt" data-lang-opt="en">EN</span>
+        </button>
+      </div>
     </header>
 
     <!-- Session Band: Unified Status, Telemetry, Engine Power & Primary Capsule CTAs -->
@@ -1209,6 +1217,12 @@
         <span id="map-tab-status" title="127.0.0.1:8765">Tab Map đang kết nối: 0</span>
       </div>
       <div class="footer-actions">
+        <button id="btn-discord-open" type="button" class="discord-trigger" data-i18n-title="popup.footer.discord_title" data-i18n-aria-label="popup.footer.discord_aria" title="Tham gia cộng đồng Discord hỗ trợ" aria-label="Mở máy chủ Discord hỗ trợ">
+          <svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M19.8 5.4A16.5 16.5 0 0 0 15.7 4.1L15.1 5.3A15.2 15.2 0 0 0 8.9 5.3L8.3 4.1A16.5 16.5 0 0 0 4.2 5.4C1.6 9.3 0.9 13.1 1.2 16.9A16.7 16.7 0 0 0 6.2 19.4L7.2 17.8A10.8 10.8 0 0 1 5.6 17.0L6.0 16.7A11.8 11.8 0 0 0 18.0 16.7L18.4 17.0A10.8 10.8 0 0 1 16.8 17.8L17.8 19.4A16.7 16.7 0 0 0 22.8 16.9C23.2 12.5 22.1 8.8 19.8 5.4ZM8.6 14.5C7.6 14.5 6.8 13.6 6.8 12.5C6.8 11.4 7.6 10.5 8.6 10.5C9.6 10.5 10.4 11.4 10.4 12.5C10.4 13.6 9.6 14.5 8.6 14.5ZM15.4 14.5C14.4 14.5 13.6 13.6 13.6 12.5C13.6 11.4 14.4 10.5 15.4 10.5C16.4 10.5 17.2 11.4 17.2 12.5C17.2 13.6 16.4 14.5 15.4 14.5Z"/>
+          </svg>
+          <span class="btn-label" data-i18n="popup.footer.discord_btn">Discord</span>
+        </button>
         <button id="btn-diag-toggle" type="button" class="diag-trigger" aria-expanded="false" data-i18n-title="popup.diag.footer_title" title="Chụp chẩn đoán &amp; gửi báo lỗi Discord">
           <svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path fill-rule="evenodd" d="M5.2 3.4H18.8L17.4 5.6V20.6L12 17.3L6.6 20.6V5.6ZM11.1 7.1V12.2H12.9V7.1ZM11.1 13.7V15.5H12.9V13.7Z"/>
@@ -1217,7 +1231,7 @@
         </button>
         <button id="btn-donate-toggle" type="button" class="donate-trigger" aria-expanded="false" data-i18n-title="popup.donate.footer_title" title="Ủng hộ tác giả (Ko-fi / MoMo QR — 100% tự nguyện)">
           <svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path fill-rule="evenodd" d="M9.4 2.9H14.6L13.7 5.4H10.3ZM7.2 6.9H16.8C19.1 9.1 20.2 12.1 19.8 15.4C19.3 18.8 16.5 21.1 12 21.1C7.5 21.1 4.7 18.8 4.2 15.4C3.8 12.1 4.9 9.1 7.2 6.9ZM12 9.5L13.2 12.5L16.2 13.7L13.2 14.9L12 17.9L10.8 14.9L7.8 13.7L10.8 12.5Z"/>
+            <path d="M12 20.5s-7.5-4.7-9.6-9C.6 7.9 3.1 4.5 6.8 4.5c2 0 3.7 1.1 5.2 2.9 1.5-1.8 3.2-2.9 5.2-2.9 3.7 0 6.2 3.4 4.4 7-2.1 4.3-9.6 9-9.6 9Z"/>
           </svg>
           <span class="btn-label" data-i18n="popup.donate.footer_btn">Ủng hộ</span>
         </button>

@@ -1,0 +1,1849 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Genshin Helper — Bách khoa toàn thư &amp; Hướng dẫn sử dụng</title>
+  <meta name="description" content="Hướng dẫn chi tiết cài đặt, Mini-HUD, Live Radar 60 fps, Tuyến đường Route và Đồng bộ tiến trình đa bản đồ (HoYoLAB, AppSample, Kongying Tavern).">
+  <link rel="icon" type="image/png" href="media/guide/icon128.png">
+  <style>
+    :root {
+      --bg: #141822;
+      --bg-nebula: #1A1E28;
+      --surface: rgba(34, 40, 54, 0.90);
+      --surface-solid: #222836;
+      --surface-inset: #151923;
+      --surface-raised: #2B3244;
+      --surface-hover: #333B50;
+      --border: rgba(211, 188, 142, 0.22);
+      --border-strong: rgba(211, 188, 142, 0.44);
+      --ink: #F2ECE0;
+      --ink-2: #C2BAAB;
+      --ink-muted: #9E9689;
+      --gold: #D3BC8E;
+      --gold-bright: #E4CF9F;
+      --cyan: #7EE8FF;
+      --emerald: #52C4A0;
+      --amber: #E0AB58;
+      --crimson: #EE827D;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --radius-pill: 999px;
+      --topbar-h: 58px;
+      --sidebar-w: 278px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: calc(var(--topbar-h) + 18px); }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 18% -8%, rgba(211, 188, 142, 0.14), transparent 46%),
+        radial-gradient(circle at 86% 10%, rgba(126, 232, 255, 0.08), transparent 40%),
+        var(--bg);
+      font-family: 'Be Vietnam Pro', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+      font-size: 14.5px;
+      line-height: 1.62;
+      font-variant-numeric: lining-nums tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      background: url("media/guide/backdrop_nebula_dark.webp") center / cover no-repeat;
+      opacity: 0.26;
+      pointer-events: none;
+      z-index: -1;
+    }
+
+    a { color: var(--gold-bright); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    code, kbd {
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      font-size: 0.88em;
+    }
+
+    kbd {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--surface-inset);
+      border: 1px solid var(--border-strong);
+      box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.55);
+      color: var(--gold-bright);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    code {
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(126, 232, 255, 0.10);
+      border: 1px solid rgba(126, 232, 255, 0.22);
+      color: var(--cyan);
+      word-break: break-word;
+    }
+
+    /* Sticky Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      height: var(--topbar-h);
+      background: rgba(22, 26, 36, 0.94);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1380px;
+      height: 100%;
+      margin: 0 auto;
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      text-decoration: none;
+      color: var(--ink);
+    }
+
+    .brand:hover { text-decoration: none; }
+
+    .brand img {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      object-fit: contain;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-size: 15.5px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .brand-sub {
+      font-size: 11.5px;
+      color: var(--gold);
+      white-space: nowrap;
+    }
+
+    .topbar-search {
+      flex: 1;
+      max-width: 360px;
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .topbar-search svg {
+      position: absolute;
+      left: 11px;
+      color: var(--ink-muted);
+      pointer-events: none;
+    }
+
+    .search-input {
+      width: 100%;
+      height: 34px;
+      padding: 0 12px 0 34px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-inset);
+      color: var(--ink);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 140ms ease;
+    }
+
+    .search-input:focus { border-color: var(--gold); }
+    .search-input::placeholder { color: var(--ink-muted); }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--surface-inset);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+      white-space: nowrap;
+    }
+
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ink-muted);
+    }
+    .live-dot.is-on { background: var(--emerald); box-shadow: 0 0 8px rgba(82, 196, 160, 0.7); }
+
+    .btn-pill {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-raised);
+      color: var(--ink);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      text-decoration: none;
+      transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+    }
+
+    .btn-pill:hover {
+      background: var(--surface-hover);
+      border-color: var(--gold);
+      text-decoration: none;
+    }
+
+    .btn-pill--gold {
+      background: linear-gradient(180deg, #DFC99B 0%, #C8AE7B 100%);
+      border-color: #EAD8AC;
+      color: #1A1E28;
+      font-weight: 700;
+      box-shadow: inset 0 1px 0 rgba(255, 250, 232, 0.45);
+    }
+
+    .btn-pill--gold:hover {
+      background: linear-gradient(180deg, #EAD8AC 0%, #D3BC8E 100%);
+      color: #1A1E28;
+    }
+
+    .btn-pill--support {
+      background: linear-gradient(180deg, #E86F6A 0%, #CC4B4B 100%);
+      border-color: #F5A39E;
+      color: #FFF8F6;
+      font-weight: 700;
+      box-shadow: inset 0 1px 0 rgba(255, 240, 238, 0.36), 0 2px 10px rgba(204, 75, 75, 0.28);
+    }
+
+    .btn-pill--support:hover {
+      background: linear-gradient(180deg, #F07D77 0%, #D95656 100%);
+      border-color: #FFC4C0;
+      color: #FFFFFF;
+    }
+
+    .btn-pill--discord:hover {
+      background: rgba(114, 137, 218, 0.22);
+      border-color: rgba(142, 161, 225, 0.68);
+      color: #DDE3FF;
+    }
+
+    .lang-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-inset);
+    }
+
+    .lang-opt {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--ink-2);
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .lang-opt.is-active {
+      background: var(--gold);
+      color: #1A1E28;
+    }
+
+    /* Two-column Workspace */
+    .layout {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 22px 20px 64px;
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+      gap: 26px;
+      align-items: start;
+    }
+
+    .sidebar {
+      position: sticky;
+      top: calc(var(--topbar-h) + 18px);
+      height: calc(100vh - var(--topbar-h) - 36px);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .toc-panel {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 12px;
+      border-radius: var(--radius);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: inset 0 0 0 3px rgba(26, 30, 40, 0.45), inset 0 0 0 4px rgba(211, 188, 142, 0.12);
+    }
+
+    .toc-heading {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--gold);
+      margin: 0 0 10px 8px;
+    }
+
+    .toc-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .toc-link {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      color: var(--ink-2);
+      font-size: 13px;
+      font-weight: 500;
+      border: 1px solid transparent;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+
+    .toc-link:hover {
+      background: rgba(211, 188, 142, 0.10);
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .toc-link.is-active {
+      background: rgba(211, 188, 142, 0.16);
+      border-color: rgba(211, 188, 142, 0.42);
+      color: var(--gold-bright);
+      font-weight: 700;
+    }
+
+    .toc-num {
+      width: 21px;
+      height: 21px;
+      border-radius: 6px;
+      background: var(--surface-inset);
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--gold);
+      flex-shrink: 0;
+    }
+
+    .toc-link.is-active .toc-num {
+      background: var(--gold);
+      color: #1A1E28;
+      border-color: var(--gold-bright);
+    }
+
+    /* Passive Sticky Sidebar Support Card */
+    .sidebar-support {
+      padding: 13px 14px;
+      border-radius: var(--radius);
+      background: radial-gradient(circle at 12% 10%, rgba(232, 111, 106, 0.14), transparent 62%), var(--surface);
+      border: 1px solid rgba(232, 111, 106, 0.48);
+      box-shadow: inset 0 0 0 3px rgba(26, 30, 40, 0.48), inset 0 0 0 4px rgba(232, 111, 106, 0.12);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .sidebar-support-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #FFCAC7;
+    }
+
+    .sidebar-support-desc {
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--ink-2);
+    }
+
+    /* Main Content */
+    .content {
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      min-width: 0;
+    }
+
+    .hero {
+      padding: 24px 26px;
+      border-radius: var(--radius);
+      background: linear-gradient(135deg, rgba(34, 40, 54, 0.96), rgba(24, 29, 41, 0.94));
+      border: 1px solid var(--border-strong);
+      box-shadow: inset 0 0 0 3px rgba(26, 30, 40, 0.48), inset 0 0 0 4px rgba(211, 188, 142, 0.15);
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 10px;
+      border-radius: var(--radius-pill);
+      background: rgba(126, 232, 255, 0.10);
+      border: 1px solid rgba(126, 232, 255, 0.32);
+      color: var(--cyan);
+      font-size: 11.5px;
+      font-weight: 700;
+      margin-bottom: 10px;
+    }
+
+    .hero h1 {
+      margin: 0 0 8px;
+      font-size: 27px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .hero p {
+      margin: 0 0 16px;
+      color: var(--ink-2);
+      max-width: 820px;
+    }
+
+    .hero-cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    /* Chapters */
+    .chapter {
+      padding: 24px 26px;
+      border-radius: var(--radius);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: inset 0 0 0 3px rgba(26, 30, 40, 0.48), inset 0 0 0 4px rgba(211, 188, 142, 0.12);
+      scroll-margin-top: 76px;
+      transition: border-color 200ms ease, box-shadow 200ms ease;
+    }
+
+    [data-anchor-box] {
+      scroll-margin-top: 76px;
+      border-radius: 10px;
+      transition: border-color 200ms ease, box-shadow 200ms ease;
+    }
+
+    .chapter[hidden] { display: none; }
+
+    .chapter-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .chapter-badge {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: linear-gradient(180deg, #DFC99B 0%, #C8AE7B 100%);
+      color: #1A1E28;
+      font-weight: 800;
+      font-size: 15px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .chapter-head h2 {
+      margin: 0;
+      font-size: 20px;
+      color: var(--gold-bright);
+      letter-spacing: -0.015em;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .copy-link-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-inset);
+      color: var(--ink-2);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+    }
+
+    .copy-link-btn:hover {
+      border-color: var(--gold);
+      background: var(--surface-hover);
+      color: var(--gold-bright);
+    }
+
+    .copy-link-btn.is-copied {
+      border-color: var(--emerald);
+      background: rgba(82, 196, 160, 0.16);
+      color: #9EEFD5;
+    }
+
+    .copy-link-btn--sm {
+      height: 24px;
+      padding: 0 8px;
+      font-size: 11px;
+    }
+
+    .sub-anchor-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .sub-anchor-head h3 {
+      margin: 0;
+    }
+
+    @keyframes hashSpotlight {
+      0% {
+        box-shadow: 0 0 0 3px rgba(242, 217, 155, 0.72), 0 0 30px rgba(211, 188, 142, 0.45);
+      }
+      100% {
+        box-shadow: 0 0 0 1px rgba(211, 188, 142, 0.16);
+      }
+    }
+
+    .is-hash-target {
+      border-color: var(--gold-bright) !important;
+      animation: hashSpotlight 2.6s ease-out;
+    }
+
+    .chapter-lead {
+      margin: 0 0 16px;
+      color: var(--ink-2);
+    }
+
+    .figure {
+      margin: 16px 0;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background: #11151F;
+    }
+
+    .media-player {
+      position: relative;
+      background: #0d1018;
+      aspect-ratio: 16 / 9;
+      overflow: hidden;
+    }
+
+    .guide-video {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+      cursor: pointer;
+    }
+
+    .media-toolbar {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      display: inline-flex;
+      gap: 6px;
+      z-index: 4;
+    }
+
+    .media-ctrl-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(211, 188, 142, 0.42);
+      background: rgba(14, 17, 24, 0.82);
+      backdrop-filter: blur(6px);
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease;
+    }
+
+    .media-ctrl-btn:hover {
+      background: rgba(211, 188, 142, 0.25);
+      border-color: var(--gold-bright);
+    }
+
+    .where-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 12px;
+      margin: -4px 0 14px;
+      border-radius: 9px;
+      background: rgba(211, 188, 142, 0.08);
+      border: 1px solid rgba(211, 188, 142, 0.28);
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    .where-label {
+      font-weight: 700;
+      color: var(--gold-bright);
+      margin-right: 2px;
+    }
+
+    .where-step {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--surface-inset);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .where-step--cta {
+      border-color: rgba(211, 188, 142, 0.55);
+      color: var(--gold-bright);
+      background: rgba(211, 188, 142, 0.14);
+    }
+
+    .copy-chip {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid rgba(211, 188, 142, 0.38);
+      background: #0e121b;
+      color: var(--gold-bright);
+      font-family: Consolas, "SF Mono", monospace;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 130ms ease, background-color 130ms ease, transform 100ms ease;
+    }
+
+    .copy-chip:hover {
+      background: rgba(211, 188, 142, 0.16);
+      border-color: var(--gold-bright);
+    }
+
+    .copy-chip:active { transform: scale(0.97); }
+    .copy-chip.is-copied {
+      background: rgba(82, 196, 160, 0.2);
+      border-color: var(--emerald);
+      color: #a7f3d0;
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 8px;
+    }
+
+    .toast-popup {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 95;
+      padding: 10px 15px;
+      border-radius: 10px;
+      background: #1a4738;
+      border: 1px solid var(--emerald);
+      color: #e6fff5;
+      font-size: 12.8px;
+      font-weight: 600;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.52);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 160ms ease, transform 160ms ease;
+    }
+
+    .toast-popup.show { opacity: 1; transform: translateY(0); }
+
+    .figure figcaption {
+      padding: 9px 14px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+      background: rgba(21, 25, 35, 0.94);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .zoom-hint {
+      font-size: 11px;
+      color: var(--gold);
+      white-space: nowrap;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin: 14px 0;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin: 14px 0;
+    }
+
+    .info-box {
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: var(--surface-inset);
+      border: 1px solid var(--border);
+    }
+
+    .info-box h3 {
+      margin: 0 0 6px;
+      font-size: 14.5px;
+      color: var(--gold-bright);
+    }
+
+    .info-box p, .info-box ul {
+      margin: 0;
+      font-size: 13.2px;
+      color: var(--ink-2);
+    }
+
+    .info-box ul {
+      padding-left: 18px;
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .callout {
+      margin: 14px 0;
+      padding: 12px 15px;
+      border-radius: 10px;
+      border-left: 3px solid var(--gold);
+      background: rgba(211, 188, 142, 0.08);
+      font-size: 13.5px;
+      color: var(--ink);
+    }
+
+    .callout--cyan {
+      border-left-color: var(--cyan);
+      background: rgba(126, 232, 255, 0.08);
+    }
+
+    .callout--green {
+      border-left-color: var(--emerald);
+      background: rgba(82, 196, 160, 0.09);
+    }
+
+    /* Value-Moment Thank-You Strip */
+    .nudge-strip {
+      margin-top: 16px;
+      padding: 11px 15px;
+      border-radius: 10px;
+      background: linear-gradient(95deg, rgba(232, 111, 106, 0.11), rgba(21, 25, 35, 0.94) 65%);
+      border: 1px solid rgba(232, 111, 106, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+
+    .nudge-strip strong { color: #FFCAC7; }
+
+    /* Tables */
+    table.hk-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0;
+      font-size: 13.2px;
+      background: var(--surface-inset);
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    table.hk-table th, table.hk-table td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    table.hk-table th {
+      background: rgba(43, 50, 68, 0.8);
+      color: var(--gold-bright);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    table.hk-table tr:last-child td { border-bottom: none; }
+
+    /* Empty search notice */
+    .search-empty {
+      padding: 36px 24px;
+      text-align: center;
+      border-radius: var(--radius);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--ink-2);
+    }
+
+    /* Modals (Support + Lightbox) */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(9, 12, 18, 0.84);
+      backdrop-filter: blur(6px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+    }
+
+    .modal-backdrop[hidden] { display: none; }
+
+    .modal-card {
+      width: 100%;
+      max-width: 540px;
+      padding: 20px 22px;
+      border-radius: 14px;
+      background: var(--surface-solid);
+      border: 1.5px solid var(--border-strong);
+      box-shadow: 0 24px 54px rgba(0, 0, 0, 0.68);
+      position: relative;
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .modal-title {
+      margin: 0;
+      font-size: 17px;
+      color: var(--gold-bright);
+    }
+
+    .modal-close {
+      appearance: none;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 1px solid var(--border);
+      background: var(--surface-inset);
+      color: var(--ink-2);
+      font-size: 18px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .modal-close:hover { border-color: var(--gold); color: var(--ink); }
+
+    .support-options {
+      display: grid;
+      grid-template-columns: 1fr 196px;
+      gap: 16px;
+      align-items: center;
+    }
+
+    .momo-panel {
+      text-align: center;
+      padding: 10px;
+      border-radius: 10px;
+      background: var(--surface-inset);
+      border: 1px solid var(--border);
+    }
+
+    .momo-panel img {
+      width: 164px;
+      height: 164px;
+      border-radius: 8px;
+      object-fit: cover;
+      background: #ffffff;
+      display: block;
+      margin: 0 auto 7px;
+    }
+
+    .lightbox-video {
+      width: min(92vw, 1180px);
+      max-height: 86vh;
+      border-radius: 12px;
+      border: 1.5px solid var(--border-strong);
+      background: #0d1018;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.78);
+    }
+
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+      .sidebar { position: static; height: auto; }
+      .toc-panel { max-height: 260px; }
+      .live-pill { display: none; }
+    }
+
+    @media (max-width: 720px) {
+      .grid-2, .grid-3, .support-options { grid-template-columns: 1fr; }
+      .topbar { height: auto; }
+      .topbar-inner { flex-wrap: wrap; height: auto; padding: 10px 14px; gap: 10px; }
+      .brand { flex: 1; min-width: 0; overflow: hidden; }
+      .brand-title { font-size: 14px; overflow: hidden; text-overflow: ellipsis; }
+      .brand-sub { display: none; }
+      .topbar-actions { gap: 6px; }
+      .topbar-actions .btn-pill { padding: 0 9px; height: 28px; font-size: 12px; }
+      .topbar-search { order: 3; flex: 1 0 100%; max-width: 100%; }
+      .chapter { padding: 18px 16px; }
+      .copy-link-txt { display: none; }
+      .copy-link-btn { padding: 0 8px; }
+    }
+
+    @media (max-width: 460px) {
+      .topbar-actions .btn-pill--discord span { display: none; }
+      .topbar-actions .btn-pill--discord { padding: 0 8px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <img src="media/guide/icon128.png" alt="Genshin Helper Logo">
+        <div>
+          <div class="brand-title">Genshin Helper</div>
+          <div class="brand-sub" data-i18n="brand.sub">Bách khoa toàn thư &amp; Hướng dẫn</div>
+        </div>
+      </a>
+
+      <div class="topbar-search">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
+        </svg>
+        <input id="guide-search" class="search-input" type="search" data-i18n-placeholder="search.placeholder" placeholder="Tìm nhanh (Radar, Alt+F, Kongying...)">
+      </div>
+
+      <div class="topbar-actions">
+        <span class="live-pill" id="live-pill" title="127.0.0.1:8765">
+          <span id="live-dot" class="live-dot"></span>
+          <span id="live-text" data-i18n="live.checking">Local App</span>
+        </span>
+        <a class="btn-pill btn-pill--discord" href="https://discord.gg/DdA4qyvqH3" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M19.8 5.4A16.5 16.5 0 0 0 15.7 4.1L15.1 5.3A15.2 15.2 0 0 0 8.9 5.3L8.3 4.1A16.5 16.5 0 0 0 4.2 5.4C1.6 9.3 0.9 13.1 1.2 16.9A16.7 16.7 0 0 0 6.2 19.4L7.2 17.8A10.8 10.8 0 0 1 5.6 17.0L6.0 16.7A11.8 11.8 0 0 0 18.0 16.7L18.4 17.0A10.8 10.8 0 0 1 16.8 17.8L17.8 19.4A16.7 16.7 0 0 0 22.8 16.9C23.2 12.5 22.1 8.8 19.8 5.4ZM8.6 14.5C7.6 14.5 6.8 13.6 6.8 12.5C6.8 11.4 7.6 10.5 8.6 10.5C9.6 10.5 10.4 11.4 10.4 12.5C10.4 13.6 9.6 14.5 8.6 14.5ZM15.4 14.5C14.4 14.5 13.6 13.6 13.6 12.5C13.6 11.4 14.4 10.5 15.4 10.5C16.4 10.5 17.2 11.4 17.2 12.5C17.2 13.6 16.4 14.5 15.4 14.5Z"/>
+          </svg>
+          <span>Discord</span>
+        </a>
+        <button id="btn-open-support-top" type="button" class="btn-pill btn-pill--support">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 20.5s-7.5-4.7-9.6-9C.6 7.9 3.1 4.5 6.8 4.5c2 0 3.7 1.1 5.2 2.9 1.5-1.8 3.2-2.9 5.2-2.9 3.7 0 6.2 3.4 4.4 7-2.1 4.3-9.6 9-9.6 9Z"/>
+          </svg>
+          <span data-i18n="support.btn">Ủng hộ</span>
+        </button>
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button id="lang-vi" type="button" class="lang-opt is-active">VI</button>
+          <button id="lang-en" type="button" class="lang-opt">EN</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="layout" id="top">
+    <aside class="sidebar">
+      <nav class="toc-panel" aria-label="Table of contents">
+        <div class="toc-heading" data-i18n="toc.heading">Mục lục Bách khoa</div>
+        <ul class="toc-list">
+          <li><a class="toc-link is-active" href="#sec-install"><span class="toc-num">1</span><span data-i18n="toc.s1">Cài đặt &amp; Kết nối đầu</span></a></li>
+          <li><a class="toc-link" href="#sec-popup"><span class="toc-num">2</span><span data-i18n="toc.s2">Control Center Popup</span></a></li>
+          <li><a class="toc-link" href="#sec-sync"><span class="toc-num">3</span><span data-i18n="toc.s3">Đồng bộ 360° &amp; Tầng</span></a></li>
+          <li><a class="toc-link" href="#sec-hud-radar"><span class="toc-num">4</span><span data-i18n="toc.s4">Mini-HUD &amp; Live Radar</span></a></li>
+          <li><a class="toc-link" href="#sec-underground"><span class="toc-num">5</span><span data-i18n="toc.s5">Hang động &amp; Khóa tầng</span></a></li>
+          <li><a class="toc-link" href="#sec-routes"><span class="toc-num">6</span><span data-i18n="toc.s6">Tuyến Route &amp; Alt+F</span></a></li>
+          <li><a class="toc-link" href="#sec-crossmap"><span class="toc-num">7</span><span data-i18n="toc.s7">Đồng bộ liên Bản đồ</span></a></li>
+          <li><a class="toc-link" href="#sec-hotkeys"><span class="toc-num">8</span><span data-i18n="toc.s8">Phím tắt &amp; Tay cầm</span></a></li>
+          <li><a class="toc-link" href="#sec-lan-diag"><span class="toc-num">9</span><span data-i18n="toc.s9">LAN Mobile &amp; Báo lỗi</span></a></li>
+        </ul>
+      </nav>
+
+      <div class="sidebar-support">
+        <div class="sidebar-support-title" data-i18n="support.side_title">Dự án 100% miễn phí</div>
+        <div class="sidebar-support-desc" data-i18n="support.side_desc">Không quảng cáo, mã nguồn mở thuần Rust. Ủng hộ ly cà phê giúp duy trì cập nhật bản đồ mỗi mùa!</div>
+        <button id="btn-open-support-side" type="button" class="btn-pill btn-pill--support" style="justify-content:center;width:100%;">
+          <span data-i18n="support.side_btn">Mời cà phê · Ko-fi / MoMo</span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section class="hero">
+        <div class="hero-eyebrow" data-i18n="hero.eyebrow">HoYoLAB · Kongying Tavern · AppSample — An toàn tài khoản 100%</div>
+        <h1 data-i18n="hero.title">Bách khoa toàn thư Genshin Helper</h1>
+        <p data-i18n="hero.desc">Hướng dẫn trực quan từng tính năng từ A–Z: cài đặt lần đầu, bám Minimap 360° không đụng bộ nhớ game, Live Radar phóng cận, chạy Tuyến đường mượt ngay cả khi tắt filter, và đồng bộ toàn bộ ghim giữa HoYoLAB, AppSample &amp; Kongying Tavern.</p>
+        <div class="hero-cta-row">
+          <a class="btn-pill btn-pill--gold" href="https://github.com/tuanminh26596/Genshin-helper/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="hero.dl_btn">Tải bộ cài mới nhất (GitHub Releases)</a>
+          <a class="btn-pill" href="#sec-crossmap" data-i18n="hero.crossmap_btn">Xem cách đồng bộ tiến trình liên Map</a>
+          <a class="btn-pill" href="https://github.com/tuanminh26596/Genshin-helper" target="_blank" rel="noopener noreferrer" data-i18n="hero.repo_btn">Mã nguồn GitHub</a>
+        </div>
+      </section>
+
+      <div id="search-empty" class="search-empty" hidden data-i18n="search.empty">Không tìm thấy mục nào khớp từ khóa. Hãy thử xóa bộ lọc tìm kiếm.</div>
+
+      <!-- 1. INSTALL -->
+      <section id="sec-install" class="chapter" data-search="cài đặt setup install chrome edge brave firefox xpi borderless admin uipi đường dẫn thư mục extension">
+        <div class="chapter-head"><span class="chapter-badge">1</span><h2 data-i18n="s1.title">Cài đặt &amp; Kết nối lần đầu (30 giây)</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-install" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <p class="chapter-lead" data-i18n="s1.lead">Genshin Helper gồm 2 thành phần chạy đồng bộ: <b>Desktop App</b> khay hệ thống (~8.5 MB, thuần Rust, không cần Python) và <b>Browser Extension</b> gắn lên trình duyệt.</p>
+        <div class="callout" data-i18n="s1.install_path_note"><b>💡 Nhắc quan trọng khi cài Desktop App:</b> Tải <code>GenshinHelper-Setup-*.exe</code> từ GitHub Releases và chạy bằng quyền <b>Administrator</b> (tránh Windows UIPI chặn phím tắt &amp; HUD). Trong lúc bấm Next hãy <b>nhớ đường dẫn thư mục cài</b> (mặc định <code>C:\Program Files\Genshin Helper</code>) — vì <b>thư mục <code>extension</code> nằm SẴN ngay bên trong đó</b>, bạn <u>không</u> cần tải thêm file Chrome nào khác! Lần mở đầu app tự tải ~15 MB dữ liệu bản đồ công khai.</div>
+        <div class="grid-3">
+          <div class="info-box">
+            <h3 data-i18n="s1.b1_t">Bước 1 — Cài Desktop App</h3>
+            <p data-i18n="s1.b1_p">Chạy <code>GenshinHelper-Setup-*.exe</code> với quyền <b>Administrator</b> → nhớ thư mục đích (VD: <code>C:\Program Files\Genshin Helper</code>) → đợi biểu tượng Paimon xanh xuất hiện ở khay góc phải.</p>
+          </div>
+          <div class="info-box">
+            <h3 data-i18n="s1.b_ext_t">Bước 2 — Nạp Extension</h3>
+            <p data-i18n="s1.b_ext_p"><b>Chrome / Edge / Brave:</b> mở trang tiện ích → bật <b>Developer mode</b> → <b>Load unpacked</b> → chọn đúng thư mục <code>extension</code> trong thư mục cài.<br><b>Firefox 140+:</b> tải file <code>GenshinHelper-Firefox-*.xpi</code> từ Releases → kéo thả thẳng vào <code>about:addons</code> → bấm <b>Thêm</b>.</p>
+          </div>
+          <div class="info-box">
+            <h3 data-i18n="s1.b2_t">Bước 3 — Borderless &amp; Mở Map</h3>
+            <p data-i18n="s1.b2_p">Đặt Genshin ở <b>Cửa sổ Không viền (Borderless)</b> (hoặc bấm <b>Mở Borderless</b> trong Tab Công cụ) để HUD/Radar nổi lên mượt mà. Mở nhanh Web Map bằng danh sách chọn ngay đầu Popup.</p>
+          </div>
+        </div>
+        <div id="sec-install-ext" data-anchor-box class="info-box" style="margin-top:12px;">
+          <div class="sub-anchor-head">
+            <h3 data-i18n="s1.tools_t">Lối tắt thực hành nhanh: Copy địa chỉ trình duyệt &amp; Mở Web Map</h3>
+            <button type="button" class="copy-link-btn copy-link-btn--sm" data-copy-anchor="sec-install-ext" aria-label="Copy link"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button>
+          </div>
+          <p data-i18n="s1.tools_hint">Vì lý do bảo mật, mọi trình duyệt web đều chặn bấm thẳng link nội bộ như <code>chrome://extensions</code> từ một trang web. Bấm nút bên dưới để <b>Copy 1-click</b> → mở tab mới (<kbd>Ctrl+T</kbd>) → dán (<kbd>Ctrl+V</kbd>) → <kbd>Enter</kbd>:</p>
+          <div class="chip-row">
+            <button type="button" class="copy-chip" data-copy="chrome://extensions"><span>📋</span> chrome://extensions</button>
+            <button type="button" class="copy-chip" data-copy="edge://extensions"><span>📋</span> edge://extensions</button>
+            <button type="button" class="copy-chip" data-copy="brave://extensions"><span>📋</span> brave://extensions</button>
+            <button type="button" class="copy-chip" data-copy="about:addons"><span>📋</span> about:addons (Firefox)</button>
+            <button type="button" class="copy-chip" data-copy="about:debugging#/runtime/this-firefox"><span>📋</span> about:debugging (Firefox)</button>
+          </div>
+          <div class="chip-row" style="margin-top:10px;">
+            <a class="btn-pill btn-pill--gold" href="https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer" data-i18n="s1.open_hoyolab">Mở HoYoLAB Map ↗</a>
+            <a class="btn-pill" href="https://genshin-impact-map.appsample.com/#/" target="_blank" rel="noopener noreferrer" data-i18n="s1.open_appsample">Mở AppSample Map ↗</a>
+            <a class="btn-pill" href="https://v3.yuanshen.site/#/" target="_blank" rel="noopener noreferrer" data-i18n="s1.open_kongying">Mở Kongying Tavern v3 ↗</a>
+          </div>
+        </div>
+        <figure class="figure">
+          <div class="media-player">
+            <video class="guide-video" data-video-base="setup-install" autoplay loop muted playsinline preload="metadata" poster="media/guide/setup-install-vi.webp">
+              <source src="media/guide/setup-install-vi.mp4" type="video/mp4">
+            </video>
+            <div class="media-toolbar">
+              <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+              <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+            </div>
+          </div>
+          <figcaption><span data-i18n="s1.fig_cap">Video thao tác trọn vẹn: Xem thư mục cài đặt chứa "extension" → Copy → Ctrl+V vào trình duyệt → chọn thư mục extension → Ghim &amp; cài file .xpi trên Firefox.</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+        </figure>
+        <div class="callout callout--green" data-i18n="s1.tip">Sau khi cài xong, ghim icon Genshin Helper lên thanh trình duyệt, mở HoYoLAB / Kongying / AppSample (F5 nếu tab mở sẵn) và vào game nhấn <b>M</b> một lần để khớp vị trí đầu tiên.</div>
+        <div class="nudge-strip">
+          <span data-i18n="s1.nudge">Cài xong rồi? Chúc bạn farm thật nhàn! Nếu thấy hữu ích, cân nhắc ủng hộ giữ dự án sống khỏe nhé.</span>
+          <button type="button" class="btn-pill btn-pill--support js-open-support" data-i18n="support.btn">Ủng hộ</button>
+        </div>
+      </section>
+
+      <!-- 2. POPUP -->
+      <section id="sec-popup" class="chapter" data-search="popup điều khiển công cụ bật nghỉ tắt hẳn 0% cpu borderless hoyolab gọn dropdown mở map discord">
+        <div class="chapter-head"><span class="chapter-badge">2</span><h2 data-i18n="s2.title">Trung tâm điều khiển (Control Center Popup)</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-popup" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <p class="chapter-lead" data-i18n="s2.lead">Popup 520×580px là bảng điều khiển hằng ngày cho mọi tính năng, mở nhanh mọi Web Map và chuyển đổi mượt không cần Alt+Tab thủ công.</p>
+        <figure class="figure">
+          <div class="media-player">
+            <video class="guide-video" data-video-base="popup-deck" autoplay loop muted playsinline preload="metadata" poster="media/guide/popup-deck-vi.webp">
+              <source src="media/guide/popup-deck-vi.mp4" type="video/mp4">
+            </video>
+            <div class="media-toolbar">
+              <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+              <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+            </div>
+          </div>
+          <figcaption><span data-i18n="s2.fig_cap">Video thao tác thực tế: Chọn Map ở Dropdown + bấm Mở Map → Bật/Nghỉ 0% → Radar &amp; Map gọn → Tab Công cụ → Discord &amp; Ủng hộ QR.</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+        </figure>
+        <div class="grid-3">
+          <div class="info-box"><h3 data-i18n="s2.c1_t">Nguồn 3 chế độ (0% CPU)</h3><p data-i18n="s2.c1_p"><b>Bật</b> chạy theo dõi thời gian thực; <b>Nghỉ 0%</b> đưa app về chế độ ngủ tiêu tốn 0% CPU/GPU để bật lại tức thì; <b>Tắt hẳn</b> thoát hoàn toàn.</p></div>
+          <div class="info-box"><h3 data-i18n="s2.c2_t">Dropdown chọn &amp; mở nhanh Map</h3><p data-i18n="s2.c2_p">Chọn trực tiếp <b>HoYoLAB</b>, <b>Kongying (OS)</b> hoặc <b>AppSample</b> ở ô Dropdown góc trên-phải rồi bấm nút <b>Mở Map</b> để bật hoặc nhảy thẳng sang tab map tương ứng; mỗi tab được cô lập độc lập.</p></div>
+          <div class="info-box"><h3 data-i18n="s2.c3_t">HoYoLAB gọn &amp; Thanh đáy</h3><p data-i18n="s2.c3_p">Gạt bật <b>Giao diện HoYoLAB gọn</b> để giấu banner quảng cáo; thanh đáy có sẵn 3 nút <b>Discord</b>, <b>Báo lỗi</b> (kèm .zip sạch UID) và nút đỏ <b>Ủng hộ</b>.</p></div>
+        </div>
+      </section>
+
+      <!-- 3. SYNC & MINIMAP 360 -->
+      <section id="sec-sync" class="chapter" data-search="minimap 360 camera auto sync ocr computer vision hdr an toàn ban">
+        <div class="chapter-head"><span class="chapter-badge">3</span><h2 data-i18n="s3.title">Tự đồng bộ Map (M) &amp; Bám Minimap 360°</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-sync" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <p class="chapter-lead" data-i18n="s3.lead">Công nghệ Computer Vision thuần đọc pixel màn hình — không can thiệp bộ nhớ game, không SendInput giả lập phím, an toàn tuyệt đối.</p>
+        <figure class="figure">
+          <div class="media-player">
+            <video class="guide-video" data-video-base="ingame-sync-mark" autoplay loop muted playsinline preload="metadata" poster="media/guide/ingame-sync-mark-vi.webp">
+              <source src="media/guide/ingame-sync-mark-vi.mp4" type="video/mp4">
+            </video>
+            <div class="media-toolbar">
+              <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+              <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+            </div>
+          </div>
+          <figcaption><span data-i18n="s3.fig_cap">Minh họa thực tế trong game: bám Minimap 360° mượt mà → nhấn Alt+F đánh dấu rương → Web Map tự đánh dấu tức thì (chạy cả trên video).</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+        </figure>
+        <div class="grid-2">
+          <div class="info-box">
+            <h3 data-i18n="s3.c1_t">Tự đồng bộ khi mở Map (M)</h3>
+            <p data-i18n="s3.c1_p">Ngay khi bạn mở bản đồ trong game (hoặc bấm <kbd>Alt+F11</kbd>), app khớp điểm dịch chuyển và tên vùng trên mọi tỷ lệ khung hình (16:9, 21:9, 16:10), tự động canh giữa Web Map đúng vùng đang xem.</p>
+          </div>
+          <div class="info-box">
+            <h3 data-i18n="s3.c2_t">Bám Minimap &amp; Góc Camera 360°</h3>
+            <p data-i18n="s3.c2_p">Sau khi có vị trí gốc, app theo dõi liên tục vòng tròn Minimap góc trên-trái + tia sáng góc quay camera (Polar ZNCC + SIFT), hoạt động mượt ngay cả trên màn hình HDR 10-bit (WGC tonemapping).</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. MINI HUD + RADAR -->
+      <section id="sec-hud-radar" class="chapter" data-search="mini hud thẻ điểm ảnh hướng dẫn live radar zoom 2.8 cuộn chuột obs quay màn hình">
+        <div class="chapter-head"><span class="chapter-badge">4</span><h2 data-i18n="s4.title">Mini-HUD, Thẻ ảnh hướng dẫn &amp; Live Radar 60 fps</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-hud-radar" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <div class="where-bar" data-i18n="s4.where"><span class="where-label">📍 Vị trí bật:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab Điều khiển</span> → <span class="where-step--cta where-step">Mini-HUD / Live Radar</span> <span>(hoặc phím <kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span></div>
+        <p class="chapter-lead" data-i18n="s4.lead">Chơi game trên 1 màn hình duy nhất: không cần liếc trình duyệt mà vẫn thấy hướng đi, khoảng cách, ảnh chụp điểm giấu rương và bản đồ Live Radar nổi góc dưới phải.</p>
+        <figure class="figure">
+          <div class="media-player">
+            <video class="guide-video" data-video-base="ingame-hud-radar" autoplay loop muted playsinline preload="metadata" poster="media/guide/ingame-hud-radar-vi.webp">
+              <source src="media/guide/ingame-hud-radar-vi.mp4" type="video/mp4">
+            </video>
+            <div class="media-toolbar">
+              <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+              <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+            </div>
+          </div>
+          <figcaption><span data-i18n="s4.fig_cap">Video thực tế trong game: Live Radar xoay 360° phóng tới +2.8 bằng con lăn chuột, kéo chỉnh vị trí (Alt+F7) và lướt ảnh gợi ý (Alt+H / Alt+N).</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+        </figure>
+        <div class="grid-2">
+          <div class="info-box">
+            <h3 data-i18n="s4.c1_t">Mini-HUD &amp; Thẻ ảnh cộng đồng</h3>
+            <ul>
+              <li data-i18n="s4.l1">Xoay vòng <kbd>Alt+H</kbd>: mở thẻ gọn → phóng to toàn ảnh → đóng.</li>
+              <li data-i18n="s4.l2">Nhấn <kbd>Alt+N</kbd>: chuyển sang ảnh/gợi ý tiếp theo từ cộng đồng HoYoLAB (hoặc AppSample/Kongying).</li>
+              <li data-i18n="s4.l3">Nhấn <kbd>Alt+F7</kbd>: kéo thả đặt vị trí HUD và kích cỡ Radar bất kỳ đâu, nhấn lại để lưu.</li>
+            </ul>
+          </div>
+          <div class="info-box">
+            <h3 data-i18n="s4.c2_t">Live Radar Map 60 fps (Mặc định Tắt = 0% tải)</h3>
+            <ul>
+              <li data-i18n="s4.r1">Bấm <kbd>Alt+`</kbd> để bật/tắt nhanh bản đồ nổi góc dưới phải (tự đè che dải UID gọn gàng).</li>
+              <li data-i18n="s4.r2">Đưa chuột vào khung Radar và <b>cuộn con lăn</b> để zoom từ toàn cảnh tới cận cảnh <b>+2.8</b> (rất tiện khi nhiều ghim sát nhau).</li>
+              <li data-i18n="s4.r3">Tùy chọn <b>Hiện HUD khi chụp / quay</b> trong Popup cho phép OBS/Win+Shift+S quay được HUD mà tự ẩn khi bạn Alt+Tab.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. UNDERGROUND -->
+      <section id="sec-underground" class="chapter" data-search="tầng ngầm underground shift chuột phải khóa tầng manual location b1 b2 chasm enkanomiya">
+        <div class="chapter-head"><span class="chapter-badge">5</span><h2 data-i18n="s5.title">Hang động đa tầng &amp; Đặt vị trí thủ công</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-underground" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <div class="where-bar" data-i18n="s5.where"><span class="where-label">📍 Thao tác nhanh:</span> <span class="where-step">Mở tab Web Map bất kỳ</span> → <span class="where-step--cta where-step">Giữ Shift + Chuột phải</span> → <span class="where-step">Chọn Đặt vị trí / Khóa tầng B1–B2</span></div>
+        <p class="chapter-lead" data-i18n="s5.lead">App đối chiếu ảnh ghép nhiều tầng hang động để tự chuyển giữa Mặt đất (G) và các tầng ngầm B1/B2/B3. Khi cần ép thủ công, chỉ mất 1 giây:</p>
+        <figure class="figure">
+          <div class="media-player">
+            <video class="guide-video" data-video-base="ingame-underground" autoplay loop muted playsinline preload="metadata" poster="media/guide/ingame-underground-vi.webp">
+              <source src="media/guide/ingame-underground-vi.mp4" type="video/mp4">
+            </video>
+            <div class="media-toolbar">
+              <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+              <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+            </div>
+          </div>
+          <figcaption><span data-i18n="s5.fig_cap">Minh họa thao tác Shift + Chuột phải trực tiếp trên Web Map để nhảy đúng tọa độ và khóa tầng hang ngầm.</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+        </figure>
+        <div class="callout callout--cyan" data-i18n="s5.tip"><b>Mẹo nhanh:</b> Giữ <kbd>Shift</kbd> + <b>Chuột phải</b> lên bất kỳ điểm nào trên Web Map (HoYoLAB, AppSample hoặc Kongying) để đặt lại vị trí nhân vật ngay lập tức hoặc khóa cứng tầng <code>B1/B2</code> trong các hang tối phức tạp; bấm <b>Mở tự động</b> bất cứ lúc nào để nhả khóa.</div>
+      </section>
+
+      <!-- 6. ROUTES -->
+      <section id="sec-routes" class="chapter" data-search="tuyến đường route mmap alt+f tắt filter alt+[ alt+] đoạn route trước sau share_id ghroute">
+        <div class="chapter-head"><span class="chapter-badge">6</span><h2 data-i18n="s6.title">Chạy Tuyến đường (Route) &amp; Đánh dấu khi tắt Filter</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-routes" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <div class="where-bar" data-i18n="s6.where"><span class="where-label">📍 Vị trí mở:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab Công cụ</span> → <span class="where-step--cta where-step">Tuyến đường Web Map → Nạp tuyến</span></div>
+        <p class="chapter-lead" data-i18n="s6.lead">Chế độ Route vẽ thẳng đường đi nối tiếp giữa các điểm thu thập, cổng dịch chuyển và hang động lên cả Live Radar lẫn bản đồ Map (M).</p>
+        <figure class="figure">
+          <div class="media-player">
+            <video class="guide-video" data-video-base="ingame-mmap-route" autoplay loop muted playsinline preload="metadata" poster="media/guide/ingame-mmap-route-vi.webp">
+              <source src="media/guide/ingame-mmap-route-vi.mp4" type="video/mp4">
+            </video>
+            <div class="media-toolbar">
+              <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+              <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+            </div>
+          </div>
+          <figcaption><span data-i18n="s6.fig_cap">Video thực tế: Phủ tuyến đường ngay lên bản đồ M trong game, đổi đoạn (Alt+[ / ]) và ghim điểm kể cả khi tắt filter (Alt+F).</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+        </figure>
+        <div class="grid-3">
+          <div class="info-box"><h3 data-i18n="s6.c1_t">Nạp tuyến 1-Click</h3><p data-i18n="s6.c1_p">Bấm chọn tuyến có sẵn trên HoYoLAB Map hoặc dán link <code>share_id=...</code> / nạp file <code>.ghroute.json</code> trong Tab Công cụ của Popup.</p></div>
+          <div class="info-box"><h3 data-i18n="s6.c2_t">Đánh dấu thông minh (<kbd>Alt+F</kbd>)</h3><p data-i18n="s6.c2_p">Khi bật Route dù bạn <b>tắt filter</b> trên Web Map hoặc chưa mở popup ghim, bấm <kbd>Alt+F</kbd> sẽ tự đánh dấu thẳng qua API của HoYoLAB / store của AppSample / localStorage Kongying. Nếu đang là tài khoản khách, điểm tuyến vẫn lưu cục bộ để đi tiếp không bị quay ngược!</p></div>
+          <div class="info-box"><h3 data-i18n="s6.c3_t">Đổi đoạn nhanh (<kbd>Alt+[</kbd> / <kbd>Alt+]</kbd>)</h3><p data-i18n="s6.c3_p">Bấm <kbd>Alt+[</kbd> (đoạn trước) hoặc <kbd>Alt+]</kbd> (đoạn sau) ngay trong game để nhảy giữa các chặng Route — tự giữ ổn định không bị giật ngược về đoạn cũ.</p></div>
+        </div>
+      </section>
+
+      <!-- 7. CROSS-MAP -->
+      <section id="sec-crossmap" class="chapter" data-search="đồng bộ liên bản đồ cross map appsample kongying hoyolab 6 chiều undo rollback batch mark">
+        <div class="chapter-head"><span class="chapter-badge">7</span><h2 data-i18n="s7.title">Đồng bộ tiến trình từ Map này sang Map khác</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-crossmap" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <div class="where-bar" data-i18n="s7.where"><span class="where-label">📍 Nút mở nằm ở đâu?</span> <span class="where-step">Icon Extension (Popup)</span> → <span class="where-step">Tab 2: Công cụ</span> → <span class="where-step">Ô bên phải: Đồng bộ liên bản đồ</span> → <span class="where-step where-step--cta">Nút vàng “Mở Đồng bộ đa chiều”</span></div>
+        <p class="chapter-lead" data-i18n="s7.lead">Đang farm dở trên AppSample hoặc Kongying Tavern và muốn chuyển sang HoYoLAB (hoặc ngược lại) không cần đánh dấu lại hàng nghìn ghim? Công cụ <b>Đồng bộ liên bản đồ</b> hỗ trợ cả 6 chiều linh hoạt trong vài giây.</p>
+        <div class="callout callout--cyan" data-i18n="s7.prereq"><b>✓ Kiểm tra trước khi bấm Đồng bộ:</b> (1) Đảm bảo <b>Desktop App đang bật</b> (chấm xanh <code>Active</code> ở Popup / thanh trạng thái trên cùng); (2) <b>Mở sẵn tab cả Web Map Nguồn lẫn Web Map Đích</b> (đã đăng nhập) trong trình duyệt để Extension đọc &amp; ghi trực tiếp.</div>
+        <figure class="figure">
+          <div class="media-player">
+            <video class="guide-video" data-video-base="crossmap-sync" autoplay loop muted playsinline preload="metadata" poster="media/guide/crossmap-sync-vi.webp">
+              <source src="media/guide/crossmap-sync-vi.mp4" type="video/mp4">
+            </video>
+            <div class="media-toolbar">
+              <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+              <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+            </div>
+          </div>
+          <figcaption><span data-i18n="s7.fig_cap">Video thao tác đầy đủ: Kiểm tra tab Nguồn/Đích &amp; Desktop App đang chạy → chọn linh hoạt 6 chiều Nguồn ↔ Đích (hoặc bấm ⇄) → đối chiếu &amp; Hoàn tác 1-Click.</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+        </figure>
+        <div class="grid-2">
+          <div class="info-box">
+            <h3 data-i18n="s7.s1_t">Cách thực hiện (4 bước)</h3>
+            <ul>
+              <li data-i18n="s7.l1">Mở sẵn tab Web Map <b>Nguồn</b> &amp; <b>Đích</b> + kiểm tra Desktop App đang chạy <b>Active</b>.</li>
+              <li data-i18n="s7.l2">Mở Popup → bấm Tab <b>Công cụ</b> → ở ô bên phải bấm nút vàng <b>Mở Đồng bộ đa chiều</b>.</li>
+              <li data-i18n="s7.l3">Tự do chọn chiều <b>Từ (Nguồn) ↔ Sang (Đích)</b> giữa HoYoLAB / AppSample / Kongying (hoặc bấm <code>⇄</code> để đảo chiều nhanh), rồi bấm nút đọc tab đang mở (hoặc nạp file JSON).</li>
+              <li data-i18n="s7.l4">Xem bảng <b>Chuẩn xác / Tin cậy cao</b> + <b>Tin cậy trung bình</b> (giữ tắt <b>Mơ hồ</b> để tránh tick nhầm), bỏ tick map không muốn chép rồi bấm <b>Đồng bộ sang đích</b>.</li>
+            </ul>
+            <div class="chip-row" style="margin-top:10px;">
+              <a class="btn-pill" href="https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer">HoYoLAB ↗</a>
+              <a class="btn-pill" href="https://genshin-impact-map.appsample.com/#/" target="_blank" rel="noopener noreferrer">AppSample ↗</a>
+              <a class="btn-pill" href="https://v3.yuanshen.site/#/" target="_blank" rel="noopener noreferrer">Kongying v3 ↗</a>
+            </div>
+          </div>
+          <div class="info-box">
+            <h3 data-i18n="s7.s2_t">An toàn &amp; Hoàn tác 1-Click</h3>
+            <p data-i18n="s7.s2_p">Trước khi ghi hàng loạt (tối đa 100 ghim mỗi đợt), app tự chụp lại <b>ảnh delta</b> các ghim mới vừa thêm. Nếu không ưng ý, bấm <b>Hoàn tác lần đồng bộ gần nhất</b> để rút lại chỉ đúng những ghim vừa đồng bộ, giữ nguyên dữ liệu cũ của bạn.</p>
+          </div>
+        </div>
+        <div class="nudge-strip">
+          <span data-i18n="s7.nudge">Vừa chuyển xong hàng trăm ghim chỉ bằng 1 click? Nếu công cụ giúp bạn tiết kiệm cả buổi tối đánh dấu tay, mời mình một ly cà phê nhé!</span>
+          <button type="button" class="btn-pill btn-pill--support js-open-support" data-i18n="support.btn">Ủng hộ</button>
+        </div>
+      </section>
+
+      <!-- 8. HOTKEYS & GAMEPAD -->
+      <section id="sec-hotkeys" class="chapter" data-search="phím tắt hotkey tay cầm gamepad xbox playstation nvidia amd xung đột r3 l3 dpad">
+        <div class="chapter-head"><span class="chapter-badge">8</span><h2 data-i18n="s8.title">Bảng 14 Phím tắt, Tay cầm &amp; Chống xung đột NVIDIA</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-hotkeys" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <div class="where-bar" data-i18n="s8.where"><span class="where-label">📍 Vị trí đổi phím:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 3: Phím tắt</span> → <span class="where-step where-step--cta">Chọn Bàn phím / Tay cầm</span></div>
+        <p class="chapter-lead" data-i18n="s8.lead">Bộ phím mặc định dùng phím Alt tay trái thuần (không dùng Shift nên không đụng Chạy nhanh, không đụng 22 phím mở menu của Genshin). Nếu dùng bộ gõ tiếng Việt (Telex/VNI), Popup vẫn ghi chuẩn phím vật lý <code>[</code> / <code>]</code>.</p>
+        <figure class="figure">
+          <div class="media-player">
+            <video class="guide-video" data-video-base="hotkeys-gamepad" autoplay loop muted playsinline preload="metadata" poster="media/guide/hotkeys-gamepad-vi.webp">
+              <source src="media/guide/hotkeys-gamepad-vi.mp4" type="video/mp4">
+            </video>
+            <div class="media-toolbar">
+              <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+              <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+            </div>
+          </div>
+          <figcaption><span data-i18n="s8.fig_cap">Video thao tác thực tế: Bấm ô đổi phím (Alt+F → Alt+G) → bấm Lưu → chuyển sang Tab Tay cầm (Xbox / PS / Switch).</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+        </figure>
+        <table class="hk-table">
+          <thead>
+            <tr><th data-i18n="s8.th1">Chức năng</th><th data-i18n="s8.th2">Bàn phím mặc định</th><th data-i18n="s8.th3">Tay cầm (Bộ an toàn)</th><th data-i18n="s8.th4">Mô tả ngắn</th></tr>
+          </thead>
+          <tbody>
+            <tr><td data-i18n="hk.mark_n">Đánh dấu mục tiêu</td><td><kbd>Alt + F</kbd></td><td><kbd>R3 + X</kbd></td><td data-i18n="hk.mark_d">Ghim điểm HUD / điểm Route (xa &gt;25m hỏi xác nhận lần 2)</td></tr>
+            <tr><td data-i18n="hk.undo_n">Hoàn tác ghim</td><td><kbd>Alt + T</kbd></td><td><kbd>R3 + B</kbd></td><td data-i18n="hk.undo_d">Hủy đánh dấu ghim vừa bấm nhầm gần nhất</td></tr>
+            <tr><td data-i18n="hk.next_n">Mục tiêu kế</td><td><kbd>Alt + E</kbd></td><td><kbd>R3 + RB</kbd></td><td data-i18n="hk.next_d">Chuyển khóa sang ghim kế tiếp gần đó</td></tr>
+            <tr><td data-i18n="hk.unlock_n">Hủy khóa ghim</td><td><kbd>Alt + F6</kbd></td><td><kbd>R3 + L3</kbd></td><td data-i18n="hk.unlock_d">Nhả ghim đang khóa để quay về tự tìm điểm gần nhất</td></tr>
+            <tr><td data-i18n="hk.rprev_n">Đoạn Route trước</td><td><kbd>Alt + [</kbd></td><td><kbd>R3 + D-Pad Left</kbd></td><td data-i18n="hk.rprev_d">Lùi về đoạn trước trong tuyến đang chạy</td></tr>
+            <tr><td data-i18n="hk.rnext_n">Đoạn Route sau</td><td><kbd>Alt + ]</kbd></td><td><kbd>R3 + D-Pad Right</kbd></td><td data-i18n="hk.rnext_d">Nhảy sang đoạn tiếp theo trong tuyến đang chạy</td></tr>
+            <tr><td data-i18n="hk.guide_n">Thẻ hướng dẫn</td><td><kbd>Alt + H</kbd></td><td><kbd>R3 + Y</kbd></td><td data-i18n="hk.guide_d">Mở/phóng to/đóng Thẻ ảnh hướng dẫn</td></tr>
+            <tr><td data-i18n="hk.gn_n">Gợi ý ảnh khác</td><td><kbd>Alt + N</kbd></td><td><kbd>R3 + A</kbd></td><td data-i18n="hk.gn_d">Xoay sang ảnh/mô tả cộng đồng khác của ghim</td></tr>
+            <tr><td data-i18n="hk.radar_n">Bật/Tắt Live Radar</td><td><kbd>Alt + `</kbd></td><td><kbd>R3 + LB</kbd></td><td data-i18n="hk.radar_d">Ẩn/hiện Live Radar 60 fps góc dưới phải</td></tr>
+            <tr><td data-i18n="hk.tog_n">Ẩn/Hiện Mini-HUD</td><td><kbd>Alt + X</kbd></td><td><kbd>L3 + LB</kbd></td><td data-i18n="hk.tog_d">Ẩn hoặc hiện lại cụm Mini-HUD</td></tr>
+            <tr><td data-i18n="hk.lay_n">Kéo bố cục HUD</td><td><kbd>Alt + F7</kbd></td><td>—</td><td data-i18n="hk.lay_d">Bật chế độ kéo thả Mini-HUD &amp; Radar (bấm lại để lưu)</td></tr>
+            <tr><td data-i18n="hk.sw_n">Đổi Game ↔ Map</td><td><kbd>Alt + Q</kbd></td><td><kbd>R3 + View</kbd></td><td data-i18n="hk.sw_d">Chuyển nhanh cửa sổ giữa Genshin và tab Web Map</td></tr>
+            <tr><td data-i18n="hk.sy_n">Sync Map (M)</td><td><kbd>Alt + F11</kbd></td><td><kbd>L3 + View</kbd></td><td data-i18n="hk.sy_d">Chụp Map (M) thủ công &amp; ghim điểm sát cạnh (&lt;60m)</td></tr>
+            <tr><td data-i18n="hk.dbg_n">Chụp báo lỗi (.zip)</td><td><kbd>Alt + F12</kbd></td><td>—</td><td data-i18n="hk.dbg_d">Lưu ảnh tự che UID + log sạch để gửi hỗ trợ Discord</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- 9. LAN & DIAGNOSTICS -->
+      <section id="sec-lan-diag" class="chapter" data-search="lan companion điện thoại mobile qr báo lỗi diagnostic zip bảo mật uid discord alt+f12 lệch vị trí">
+        <div class="chapter-head"><span class="chapter-badge">9</span><h2 data-i18n="s9.title">LAN Companion (Điện thoại) &amp; Báo lỗi chuẩn (Alt+F12 vs Báo lỗi)</h2><button type="button" class="copy-link-btn" data-copy-anchor="sec-lan-diag" aria-label="Copy link"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+        <div class="where-bar" data-i18n="s9.where"><span class="where-label">📍 Vị trí mở:</span> <span class="where-step">Popup → Tab Công cụ → LAN Companion (Quét QR)</span> &amp; <span class="where-step where-step--cta"><kbd>Alt+F12</kbd> trong game / Nút Báo lỗi thanh đáy</span></div>
+        <p class="chapter-lead" data-i18n="s9.lead">Muốn màn hình game sạch 100% và xem bản đồ trên điện thoại đặt cạnh bàn phím? Bật LAN Companion ngay trong Tab Công cụ. Khi gặp lỗi tracking, hãy làm đúng quy trình 1-Click sạch UID bên dưới:</p>
+        <div class="grid-2">
+          <div id="sec-lan-mobile" data-anchor-box>
+            <figure class="figure" style="margin-top:0;">
+              <div class="media-player">
+                <video class="guide-video" data-video-base="lan-companion" autoplay loop muted playsinline preload="metadata" poster="media/guide/lan-companion-vi.webp">
+                  <source src="media/guide/lan-companion-vi.mp4" type="video/mp4">
+                </video>
+                <div class="media-toolbar">
+                  <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+                  <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+                </div>
+              </div>
+              <figcaption><span data-i18n="s9.fig_cap">LAN Companion: Quét QR → xem bản đồ 60 fps &amp; chạm ghim từ điện thoại.</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+            </figure>
+            <div class="info-box"><div class="sub-anchor-head"><h3 data-i18n="s9.c1_t">LAN Companion (Wi-Fi nội bộ)</h3><button type="button" class="copy-link-btn copy-link-btn--sm" data-copy-anchor="sec-lan-mobile" aria-label="Copy link"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div><p data-i18n="s9.c1_p">Kết nối thẳng qua mạng Wi-Fi bằng mã PIN 6 số. Không tốn dữ liệu Internet, hỗ trợ zoom chạm, lọc loại ghim, xem ảnh hướng dẫn và bấm ghim trực tiếp trên điện thoại/máy tính bảng.</p></div>
+          </div>
+          <div id="sec-bug-report" data-anchor-box>
+            <figure class="figure" style="margin-top:0;">
+              <div class="media-player">
+                <video class="guide-video" data-video-base="bug-report" autoplay loop muted playsinline preload="metadata" poster="media/guide/bug-report-vi.webp">
+                  <source src="media/guide/bug-report-vi.mp4" type="video/mp4">
+                </video>
+                <div class="media-toolbar">
+                  <button type="button" class="media-ctrl-btn js-video-toggle" data-i18n="common.pause">Tạm dừng</button>
+                  <button type="button" class="media-ctrl-btn js-video-zoom" data-i18n="common.zoom">Phóng to</button>
+                </div>
+              </div>
+              <figcaption><span data-i18n="s9.fig_bug_cap">Báo lỗi chuẩn: Đứng yên bấm Alt+F12 khi thấy lệch → mở nút Báo lỗi xuất .zip gửi Discord.</span><span class="zoom-hint" data-i18n="common.zoom_hint">Bấm video để phóng to</span></figcaption>
+            </figure>
+            <div class="info-box">
+              <div class="sub-anchor-head"><h3 data-i18n="s9.c2_t">Khi nào dùng <kbd>Alt+F12</kbd> vs Nút Báo lỗi?</h3><button type="button" class="copy-link-btn copy-link-btn--sm" data-copy-anchor="sec-bug-report" aria-label="Copy link"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54 .54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="copy-link-txt" data-i18n="common.copy_link">Copy link</span></button></div>
+              <ul>
+                <li data-i18n="s9.b_f12"><b>Dùng <kbd>Alt+F12</kbd> NGAY TRONG GAME:</b> Đúng khoảnh khắc thấy lệch vị trí, sai tầng hang hay mất bám — <b>hãy đứng yên tại chỗ (đừng di chuyển hay Alt+Tab trước)</b> rồi bấm <kbd>Alt+F12</kbd> để lưu nguyên khung hình hiện tại + chuỗi khung Minimap trước khi bị lạc.</li>
+                <li data-i18n="s9.b_btn"><b>Dùng nút Báo lỗi ở thanh đáy Popup:</b> Để chọn nhóm lỗi, gõ mô tả ngắn rồi bấm <b>Tạo .zip &amp; Mở thư mục</b>.</li>
+                <li data-i18n="s9.b_priv"><b>An toàn UID 100%:</b> Tự động làm mờ góc UID, ẩn thanh tài khoản web, xóa tên user/cookie trước khi bạn kéo <code>.zip</code> + dán <kbd>Ctrl+V</kbd> vào kênh <b>#support-and-bugs</b> trên Discord.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Support Modal -->
+  <div id="support-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="sup-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="sup-modal-title" class="modal-title" data-i18n="sup.m_title">Ủng hộ Genshin Helper</h3>
+          <div style="font-size:13px;color:var(--ink-2);margin-top:4px;" data-i18n="sup.m_sub">100% miễn phí, mã nguồn mở &amp; không quảng cáo. Cảm ơn bạn đã tiếp lửa cho dự án!</div>
+        </div>
+        <button id="btn-sup-close" type="button" class="modal-close" aria-label="Close">×</button>
+      </div>
+      <div class="support-options">
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <a class="btn-pill btn-pill--support" style="justify-content:center;height:38px;" href="https://ko-fi.com/minmories" target="_blank" rel="noopener noreferrer" data-i18n="sup.kofi">Mời cà phê qua Ko-fi (Quốc tế)</a>
+          <a class="btn-pill btn-pill--discord" style="justify-content:center;height:36px;" href="https://discord.gg/DdA4qyvqH3" target="_blank" rel="noopener noreferrer" data-i18n="sup.discord">Tham gia Discord Cộng đồng</a>
+          <div style="font-size:12px;color:var(--ink-muted);line-height:1.45;" data-i18n="sup.note">Hoặc ủng hộ hoàn toàn miễn phí bằng cách bấm Star ⭐ kho GitHub và giới thiệu bạn bè cùng dùng!</div>
+        </div>
+        <div class="momo-panel">
+          <img src="media/guide/momo_qr.jpg" alt="MoMo VietQR">
+          <div style="font-size:12.5px;font-weight:700;color:var(--gold-bright);">MoMo / VietQR</div>
+          <div style="font-size:11px;color:var(--ink-2);" data-i18n="sup.qr_hint">Quét bằng MoMo hoặc app ngân hàng VN</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Video Lightbox Modal -->
+  <div id="video-lightbox" class="modal-backdrop" hidden>
+    <video id="lightbox-video" class="lightbox-video" controls autoplay loop muted playsinline></video>
+  </div>
+
+  <div id="copy-toast" class="toast-popup" role="status" aria-live="polite"></div>
+
+  <script>
+  (() => {
+    const I18N = {
+      vi: {},
+      en: {
+        'brand.sub': 'Complete Encyclopedia & User Guide',
+        'search.placeholder': 'Quick search (Radar, Alt+F, Kongying...)',
+        'live.checking': 'Local App',
+        'live.online': 'App Online',
+        'live.offline': 'App Offline',
+        'support.btn': 'Support',
+        'toc.heading': 'Encyclopedia Chapters',
+        'toc.s1': 'Install & First Sync',
+        'toc.s2': 'Control Center Popup',
+        'toc.s3': 'Auto-Sync 360° & Floors',
+        'toc.s4': 'Mini-HUD & Live Radar',
+        'toc.s5': 'Underground & Manual Lock',
+        'toc.s6': 'Farming Routes & Alt+F',
+        'toc.s7': 'Cross-Map Progress Sync',
+        'toc.s8': '14 Hotkeys & Gamepad',
+        'toc.s9': 'LAN Mobile & Bug Report',
+        'support.side_title': '100% Free & Open Source',
+        'support.side_desc': 'Zero ads, pure Rust desktop companion. Buy me a coffee to keep map datasets updated every patch!',
+        'support.side_btn': 'Buy a Coffee · Ko-fi / MoMo',
+        'hero.eyebrow': 'HoYoLAB · Kongying Tavern · AppSample — 100% Read-Only Account Safe',
+        'hero.title': 'Genshin Helper Encyclopedia',
+        'hero.desc': 'Complete illustrated guide from first install to power features: zero-injection 360° Minimap tracking, high-zoom Live Radar, smart filter-free Route marking, and 6-way Cross-Map Progress Sync.',
+        'hero.dl_btn': 'Download Latest Setup (GitHub Releases)',
+        'hero.crossmap_btn': 'How Cross-Map Progress Sync Works',
+        'hero.repo_btn': 'GitHub Repository',
+        'search.empty': 'No matching chapter found. Try clearing your search query.',
+        'common.pause': 'Pause',
+        'common.play': 'Play',
+        'common.zoom': 'Zoom',
+        'common.zoom_hint': 'Click video to zoom',
+        'common.copy_link': 'Copy link',
+        's1.title': '1. Install & First Connection (30 Seconds)',
+        's1.lead': 'Genshin Helper pairs a lightweight pure-Rust Windows tray app (~8.5 MB, no Python required) with a Chromium/Firefox browser extension.',
+        's1.install_path_note': '<b>💡 Important Install Path Tip:</b> Download <code>GenshinHelper-Setup-*.exe</code> from GitHub Releases and run as <b>Administrator</b> (prevents Windows UIPI from blocking hotkeys &amp; overlays). During Setup, <b>remember your install folder</b> (default: <code>C:\\Program Files\\Genshin Helper</code>) — the Chromium <code>extension</code> folder is <u>already inside it</u> (nothing extra to download)! First launch auto-downloads ~15 MB public map metadata.',
+        's1.b1_t': 'Step 1 — Install Desktop App',
+        's1.b1_p': 'Run <code>GenshinHelper-Setup-*.exe</code> as <b>Administrator</b> → remember your chosen install directory (e.g. <code>C:\\Program Files\\Genshin Helper</code>) → confirm Paimon icon appears in your system tray.',
+        's1.b_ext_t': 'Step 2 — Load Browser Extension',
+        's1.b_ext_p': '<b>Chrome / Edge / Brave:</b> open Extensions page → enable <b>Developer mode</b> → <b>Load unpacked</b> → pick the <code>extension</code> folder inside your install directory.<br><b>Firefox 140+:</b> download signed <code>GenshinHelper-Firefox-*.xpi</code> from Releases → drag it onto <code>about:addons</code> → click <b>Add</b>.',
+        's1.b2_t': 'Step 3 — Borderless & Open Map',
+        's1.b2_p': 'Set Genshin to <b>Borderless Windowed</b> (or click <b>Launch Borderless</b> inside Popup Tab 2) so overlays float cleanly. Quick-open any map using the Provider dropdown right inside the Popup.',
+        's1.tools_t': 'Practical Shortcuts: Copy Browser Pages & Open Web Maps',
+        's1.tools_hint': 'For security, browsers block direct clicks to internal links like <code>chrome://extensions</code> from web pages. Click any button below to <b>1-Click Copy</b> → open a new tab (<kbd>Ctrl+T</kbd>) → paste (<kbd>Ctrl+V</kbd>) → <kbd>Enter</kbd>:',
+        's1.open_hoyolab': 'Open HoYoLAB Map ↗',
+        's1.open_appsample': 'Open AppSample Map ↗',
+        's1.open_kongying': 'Open Kongying Tavern v3 ↗',
+        's1.fig_cap': 'Full setup walkthrough: Remember install folder containing "extension" → Copy → Ctrl+V in Chrome → Load unpacked "extension" → Pin toolbar & Firefox .xpi drop.',
+        's1.tip': 'Pin Genshin Helper on your browser toolbar, open HoYoLAB / Kongying / AppSample (press F5 once if already open), and press <b>M</b> once in-game for your initial fix.',
+        's1.nudge': 'Setup all done? Enjoy smoother farming! Consider buying the dev a coffee if it saves you time.',
+        's2.title': 'Control Center Popup Overview',
+        's2.lead': 'The 520×580px Extension Popup controls every feature, quick-launches any Web Map, and switches modes without manual Alt+Tabbing.',
+        's2.fig_cap': 'Interactive tour: Pick a map in the Provider Dropdown + click Open Map → Power modes → Radar & Compact UI → Tools Tab → Discord & Coral Support triggers.',
+        's2.c1_t': '3-State Power (0% CPU)',
+        's2.c1_p': '<b>ON</b> tracks live gameplay; <b>Idle 0%</b> pauses everything at 0% CPU/GPU for instant resume; <b>Quit</b> closes the tray app completely.',
+        's2.c2_t': 'Quick Map Dropdown & Launch',
+        's2.c2_p': 'Choose <b>HoYoLAB</b>, <b>Kongying (OS)</b>, or <b>AppSample</b> directly from the top-right dropdown and click <b>Open Map</b> to launch or focus that tab instantly — each tab stays strictly isolated.',
+        's2.c3_t': 'Compact HoYoLAB & Footer Bar',
+        's2.c3_p': 'Toggle <b>Compact HoYoLAB UI</b> to hide headers/banners, and access <b>Discord</b>, <b>Report Bug</b> (.zip), and Coral <b>Support</b> right from the footer.',
+        's3.title': 'Auto-Sync Map (M) & 360° Minimap Tracking',
+        's3.lead': 'Pure read-only Computer Vision on screen pixels — zero game memory access, zero SendInput automation, 100% account safe.',
+        's3.fig_cap': 'Real gameplay clip: 360° Minimap tracking → press Alt+F at chest → Web Map checks off automatically (even works on recorded video).',
+        's3.c1_t': 'Auto-Sync on Map (M)',
+        's3.c1_p': 'Whenever you open the in-game Map (or press <kbd>Alt+F11</kbd>), the engine matches landmarks and region names across 16:9, 21:9, and 16:10 displays.',
+        's3.c2_t': '360° Minimap & Camera Cone',
+        's3.c2_p': 'Continuous SIFT + phase correlation tracks both your position and camera facing angle, supporting Windows 11 HDR 10-bit displays via WGC tonemapping.',
+        's4.title': 'Mini-HUD, Photo Guide Cards & Live Radar (60 fps)',
+        's4.where': '<span class="where-label">📍 Where to enable:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Control Tab</span> → <span class="where-step where-step--cta">Mini-HUD / Live Radar</span> <span>(or <kbd>Alt+X</kbd> / <kbd>Alt+`</kbd>)</span>',
+        's4.lead': 'Play cleanly on a single monitor: see target direction, distance, community screenshots, and a 60 fps Live Radar right inside the game.',
+        's4.fig_cap': 'Real gameplay clip: Live Radar scrolling zoom up to +2.8, Alt+F7 drag positioning, and Alt+H / Alt+N community guide tips.',
+        's4.c1_t': 'Mini-HUD & Guide Cards',
+        's4.l1': 'Press <kbd>Alt+H</kbd> to cycle compact card → large screenshot → hidden.',
+        's4.l2': 'Press <kbd>Alt+N</kbd> to cycle community tips and guide photos.',
+        's4.l3': 'Press <kbd>Alt+F7</kbd> to drag/resize Mini-HUD & Radar freely, then press again to save.',
+        's4.c2_t': 'Live Radar Map (Default OFF = 0% Load)',
+        's4.r1': 'Press <kbd>Alt+`</kbd> to toggle the bottom-right Radar overlay (automatically keeps UID covered).',
+        's4.r2': 'Hover over Radar and scroll the <b>mouse wheel</b> to zoom smoothly up to <b>+2.8</b> for dense pin clusters.',
+        's4.r3': 'Enable <b>Show HUD in capture &amp; video</b> in Popup to include overlays in OBS / screenshots while auto-hiding when Alt+Tabbing.',
+        's5.title': 'Multi-Floor Underground Caves & Manual Lock',
+        's5.where': '<span class="where-label">📍 Quick Action:</span> <span class="where-step">Any open Web Map tab</span> → <span class="where-step where-step--cta">Hold Shift + Right-Click</span> → <span class="where-step">Set Position / Lock B1–B2</span>',
+        's5.lead': 'Layered cave matching automatically transitions between Surface (G) and underground B1/B2/B3 floors. Need instant manual override?',
+        's5.fig_cap': 'Motion walkthrough of Shift + Right-Click on Web Map to teleport position & lock underground B1/B2 floor.',
+        's5.tip': '<b>Pro Tip:</b> Hold <kbd>Shift</kbd> + <b>Right-Click</b> anywhere on HoYoLAB, AppSample, or Kongying Web Map to snap your character immediately or lock an underground floor (<code>B1/B2</code>); click <b>Resume Auto</b> anytime.',
+        's6.title': 'Farming Routes & Filter-Off Smart Marking',
+        's6.where': '<span class="where-label">📍 Where to open:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tools Tab</span> → <span class="where-step where-step--cta">Web Map Routes → Load Route</span>',
+        's6.lead': 'Route mode draws continuous farming paths across collectibles, teleports, and cave entrances directly onto M-Map and Live Radar.',
+        's6.fig_cap': 'Real gameplay clip: Fullscreen M-Map route lines, Alt+[ / Alt+] section switching, and Alt+F marking with filters turned OFF.',
+        's6.c1_t': '1-Click Route Loading',
+        's6.c1_p': 'Select any route on HoYoLAB Map, paste a <code>share_id=...</code> URL, or load a <code>.ghroute.json</code> file in Popup Tab 2.',
+        's6.c2_t': 'Smart Route Mark (<kbd>Alt+F</kbd>)',
+        's6.c2_p': 'Even when web filters are OFF or a route detail drawer intercepts clicks, <kbd>Alt+F</kbd> marks directly via HoYoLAB API, AppSample store, or Kongying localStorage — and degrades safely to local tracking if unauthenticated!',
+        's6.c3_t': 'Section Hotkeys (<kbd>Alt+[</kbd> / <kbd>Alt+]</kbd>)',
+        's6.c3_p': 'Press <kbd>Alt+[</kbd> (prev section) or <kbd>Alt+]</kbd> (next section) in-game without bouncing back to the previous nearby section.',
+        's7.title': 'Cross-Map Progress Sync (6-Way Importer)',
+        's7.where': '<span class="where-label">📍 Where is the button?</span> <span class="where-step">Extension Icon (Popup)</span> → <span class="where-step">Tab 2: Tools</span> → <span class="where-step">Right Card: Cross-Map Sync</span> → <span class="where-step where-step--cta">Gold Button “Open Cross-Map Sync”</span>',
+        's7.lead': 'Switching between AppSample, Kongying Tavern, and HoYoLAB without losing thousands of marked pins? Migrate flexibly across all 6 directions in seconds.',
+        's7.prereq': '<b>✓ Prerequisites before syncing:</b> (1) Make sure the <b>Desktop App is running</b> (green <code>Active</code> dot in Popup / top bar); (2) Keep <b>both Source &amp; Target web map tabs open</b> (and signed in) inside your browser.',
+        's7.fig_cap': 'Full walkthrough: Verify open Map tabs &amp; active Desktop App → pick any Source ↔ Target direction (or ⇄ Swap) → Preview &amp; 1-Click Undo.',
+        's7.s1_t': 'How to Sync in 4 Steps',
+        's7.l1': 'Keep your signed-in <b>Source</b> &amp; <b>Target</b> web map tabs open and verify Desktop App status is <b>Active</b>.',
+        's7.l2': 'Open Popup → click <b>Tools</b> Tab → in the right-hand card, click <b>Open Cross-Map Sync</b>.',
+        's7.l3': 'Pick any <b>From ↔ To</b> direction between HoYoLAB / AppSample / Kongying (or click <code>⇄</code> to swap) and read from your open tab or JSON backup.',
+        's7.l4': 'Review <b>Exact / High</b> + <b>Medium</b> matches (keep <b>Ambiguous</b> unchecked to prevent false marks) and click <b>Start Sync</b>.',
+        's7.s2_t': 'Delta-Safe 1-Click Rollback',
+        's7.s2_p': 'Before batch-marking (up to 100 pins per batch), the importer records a delta snapshot of newly added pins only so you can undo cleanly without affecting pre-existing marks.',
+        's7.nudge': 'Just migrated hundreds of pins in seconds? Buying the dev a coffee helps keep every provider synced!',
+        's8.title': 'All 14 Hotkeys, Controller & Conflict Advisor',
+        's8.where': '<span class="where-label">📍 Where to customize:</span> <span class="where-step">Extension Popup</span> → <span class="where-step">Tab 3: Hotkeys</span> → <span class="where-step where-step--cta">Keyboard / Controller Toggle</span>',
+        's8.lead': 'Defaults use left-hand Alt combos (zero Shift Sprint conflicts and zero overlap with Genshin’s 22 always-triggered menu keys). Vietnamese Telex/VNI IME physical keys record cleanly too.',
+        's8.fig_cap': 'Live key rebinding (Alt+F → Alt+G) → click Save Hotkeys → switch to Xbox / PlayStation / Switch Gamepad preset.',
+        's8.th1': 'Action', 's8.th2': 'Keyboard Default', 's8.th3': 'Gamepad Safe Preset', 's8.th4': 'Description',
+        'hk.mark_n': 'Mark Target', 'hk.mark_d': 'Marks HUD / Route target (>25m asks confirmation tap)',
+        'hk.undo_n': 'Undo Mark', 'hk.undo_d': 'Unmarks the last collected pin',
+        'hk.next_n': 'Next Target', 'hk.next_d': 'Cycles lock to the next nearby pin',
+        'hk.unlock_n': 'Cancel Target Lock', 'hk.unlock_d': 'Clears manual lock and resumes nearest targeting',
+        'hk.rprev_n': 'Prev Route Section', 'hk.rprev_d': 'Steps backward to the previous section in active route',
+        'hk.rnext_n': 'Next Route Section', 'hk.rnext_d': 'Advances to the next section in active route',
+        'hk.guide_n': 'Guide Card', 'hk.guide_d': 'Cycles Photo Guide Card compact → large → closed',
+        'hk.gn_n': 'Next Guide Tip', 'hk.gn_d': 'Cycles community tips & guide screenshots',
+        'hk.radar_n': 'Toggle Live Radar', 'hk.radar_d': 'Shows or hides 60 fps Live Radar Map',
+        'hk.tog_n': 'Show/Hide Mini-HUD', 'hk.tog_d': 'Toggles the floating Mini-HUD overlay',
+        'hk.lay_n': 'Edit HUD Layout', 'hk.lay_d': 'Drag/resize Mini-HUD & Radar (press again to save)',
+        'hk.sw_n': 'Switch Game ↔ Map', 'hk.sw_d': 'Toggles focus between Genshin and active map browser',
+        'hk.sy_n': 'Sync Map (M)', 'hk.sy_d': 'Manual Map (M) sync + mark closest pin (<60m)',
+        'hk.dbg_n': 'Save Diagnostic (.zip)', 'hk.dbg_d': 'Captures UID-redacted bundle for Discord support',
+        's9.title': 'LAN Companion (Mobile Map) & Bug Reporting (Alt+F12 vs Report Button)',
+        's9.where': '<span class="where-label">📍 Where to open:</span> <span class="where-step">Popup → Tools → LAN Companion (QR)</span> &amp; <span class="where-step where-step--cta"><kbd>Alt+F12</kbd> In-Game / Footer Report Bug</span>',
+        's9.lead': 'Keep your monitor completely overlay-free while viewing the 60 fps map on your phone. If you ever hit a tracking glitch, use the 1-Click UID-safe workflow below:',
+        's9.fig_cap': 'LAN Companion: Scan QR → view 60 fps HD map &amp; tap pins right from your phone.',
+        's9.fig_bug_cap': 'Bug Reporting Flow: Stand still and press Alt+F12 on drift → use Popup Report Bug to export clean .zip for Discord.',
+        's9.c1_t': 'LAN Companion (Local Wi-Fi)',
+        's9.c1_p': 'Runs purely on local Wi-Fi protected by a 6-digit PIN: pinch zoom, category filters, community guide photos, and 1-tap marking.',
+        's9.c2_t': 'When to use <kbd>Alt+F12</kbd> vs Report Bug button?',
+        's9.b_f12': '<b>Use <kbd>Alt+F12</kbd> IMMEDIATELY IN-GAME:</b> The exact second you see position drift, wrong cave floor, or lost tracking — <b>stand still (do not move or Alt+Tab away first)</b> and press <kbd>Alt+F12</kbd> to snapshot the live frame + pre-lost minimap ring buffer.',
+        's9.b_btn': '<b>Use Footer “Report Bug” in Popup:</b> Pick a category, write a short note, and click <b>Create .zip &amp; Open Folder</b>.',
+        's9.b_priv': '<b>100% UID-Safe:</b> Automatically blurs UID corners, hides web accounts, and scrubs OS usernames/cookies before you drop <code>.zip</code> + <kbd>Ctrl+V</kbd> into Discord <b>#support-and-bugs</b>.',
+        'sup.m_title': 'Support Genshin Helper',
+        'sup.m_sub': '100% free, open-source, and ad-free. Thank you for keeping this project alive!',
+        'sup.kofi': 'Buy me a coffee on Ko-fi',
+        'sup.discord': 'Join Discord Community',
+        'sup.note': 'You can also support for free by starring ⭐ our GitHub repository and sharing with friends!',
+        'sup.qr_hint': 'Scan with MoMo or any VN banking app',
+      },
+    };
+
+    const viDefaults = {};
+    const viHtmlDefaults = {};
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const k = el.getAttribute('data-i18n');
+      viDefaults[k] = el.textContent;
+      viHtmlDefaults[k] = el.innerHTML;
+    });
+    document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+      const k = el.getAttribute('data-i18n-placeholder');
+      viDefaults[k] = el.getAttribute('placeholder') || '';
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    const qLang = (params.get('lang') || '').toLowerCase();
+    let curLang = (qLang === 'en' || qLang === 'vi')
+      ? qLang
+      : ((localStorage.getItem('gh_wiki_lang') === 'en') ? 'en' : 'vi');
+
+    function syncVideoToggleText(video) {
+      const player = video.closest('.media-player');
+      const btn = player ? player.querySelector('.js-video-toggle') : null;
+      if (!btn) return;
+      const k = video.paused ? 'common.play' : 'common.pause';
+      const fallback = video.paused ? 'Phát' : 'Tạm dừng';
+      btn.textContent = curLang === 'vi' ? fallback : ((I18N.en && I18N.en[k]) || fallback);
+    }
+
+    const PUBLIC_DOCS_URL = 'https://tuanminh26596.github.io/Genshin-helper/';
+
+    function buildShareUrl(anchorId) {
+      const isLocal = window.location.protocol === 'file:'
+        || window.location.hostname === 'localhost'
+        || window.location.hostname === '127.0.0.1';
+      const base = isLocal ? PUBLIC_DOCS_URL : (window.location.origin + window.location.pathname);
+      return `${base}?lang=${curLang}#${anchorId}`;
+    }
+
+    function copyTextValue(val) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(val).catch(() => {});
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+      }
+    }
+
+    function updateUrlHashState(hashStr) {
+      try {
+        const h = hashStr ? (hashStr.startsWith('#') ? hashStr : `#${hashStr}`) : '';
+        window.history.replaceState(null, '', `?lang=${curLang}${h}`);
+      } catch (e) {}
+    }
+
+    function setLang(next) {
+      curLang = next === 'en' ? 'en' : 'vi';
+      localStorage.setItem('gh_wiki_lang', curLang);
+      document.documentElement.lang = curLang;
+      document.getElementById('lang-vi').classList.toggle('is-active', curLang === 'vi');
+      document.getElementById('lang-en').classList.toggle('is-active', curLang === 'en');
+
+      const dict = I18N[curLang] || {};
+      document.querySelectorAll('[data-i18n]').forEach((el) => {
+        const k = el.getAttribute('data-i18n');
+        const val = curLang === 'vi' ? viHtmlDefaults[k] : (dict[k] || viHtmlDefaults[k]);
+        if (val !== undefined) el.innerHTML = val;
+      });
+      document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+        const k = el.getAttribute('data-i18n-placeholder');
+        const val = curLang === 'vi' ? viDefaults[k] : (dict[k] || viDefaults[k]);
+        if (val !== undefined) el.setAttribute('placeholder', val);
+      });
+      document.querySelectorAll('video.guide-video[data-video-base]').forEach((vid) => {
+        const base = vid.getAttribute('data-video-base');
+        const poster = `media/guide/${base}-${curLang}.webp`;
+        const srcUrl = `media/guide/${base}-${curLang}.mp4`;
+        const srcEl = vid.querySelector('source');
+        vid.setAttribute('poster', poster);
+        if (srcEl && srcEl.getAttribute('src') !== srcUrl) {
+          srcEl.setAttribute('src', srcUrl);
+          vid.load();
+          vid.play().catch(() => {});
+        }
+        syncVideoToggleText(vid);
+      });
+      if (window.location.search || window.location.hash) {
+        updateUrlHashState(window.location.hash);
+      }
+    }
+
+    document.getElementById('lang-vi').addEventListener('click', () => setLang('vi'));
+    document.getElementById('lang-en').addEventListener('click', () => setLang('en'));
+
+    // 1-Click Copy Chips & Section Deep-Link Copy
+    let toastTimer = null;
+    const toastEl = document.getElementById('copy-toast');
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2800);
+    }
+    document.querySelectorAll('.copy-chip[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = btn.getAttribute('data-copy');
+        const msg = curLang === 'en'
+          ? `Copied "${val}"! Open a new tab (Ctrl+T) → Paste (Ctrl+V) → Enter`
+          : `Đã copy "${val}"! Mở tab mới (Ctrl+T) → dán Ctrl+V → Enter`;
+        copyTextValue(val);
+        btn.classList.add('is-copied');
+        setTimeout(() => btn.classList.remove('is-copied'), 1200);
+        showToast(msg);
+      });
+    });
+
+    document.querySelectorAll('.copy-link-btn[data-copy-anchor]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-copy-anchor');
+        const url = buildShareUrl(id);
+        copyTextValue(url);
+        updateUrlHashState(id);
+        btn.classList.add('is-copied');
+        const txtEl = btn.querySelector('.copy-link-txt');
+        const origTxt = txtEl ? txtEl.textContent : '';
+        if (txtEl) txtEl.textContent = curLang === 'en' ? 'Copied!' : 'Đã copy!';
+        setTimeout(() => {
+          btn.classList.remove('is-copied');
+          if (txtEl) txtEl.textContent = curLang === 'vi' ? 'Copy link' : (I18N.en['common.copy_link'] || origTxt);
+        }, 1400);
+        showToast((curLang === 'en' ? 'Copied link: ' : 'Đã copy link: ') + url);
+      });
+    });
+
+    // Search filter across chapters
+    const searchInput = document.getElementById('guide-search');
+    const chapters = Array.from(document.querySelectorAll('section.chapter'));
+    const emptyBox = document.getElementById('search-empty');
+    searchInput.addEventListener('input', () => {
+      const q = searchInput.value.trim().toLowerCase();
+      let shown = 0;
+      for (const ch of chapters) {
+        if (!q) {
+          ch.hidden = false;
+          shown++;
+          continue;
+        }
+        const hay = ((ch.getAttribute('data-search') || '') + ' ' + ch.textContent).toLowerCase();
+        const match = hay.includes(q);
+        ch.hidden = !match;
+        if (match) shown++;
+      }
+      emptyBox.hidden = shown > 0;
+    });
+
+    // Scroll-spy & anchor navigation for sticky TOC
+    const tocLinks = Array.from(document.querySelectorAll('.toc-link'));
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (e.isIntersecting) {
+          const id = e.target.id;
+          tocLinks.forEach((a) => a.classList.toggle('is-active', a.getAttribute('href') === `#${id}`));
+        }
+      }
+    }, { rootMargin: '-20% 0px -65% 0px', threshold: 0 });
+    chapters.forEach((c) => io.observe(c));
+
+    let spotlightTimer = null;
+    function jumpToHash(rawHash, smooth) {
+      const id = (rawHash || '').replace(/^#/, '').trim();
+      if (!id) return;
+      const el = document.getElementById(id);
+      if (!el) return;
+      if (searchInput && searchInput.value) {
+        searchInput.value = '';
+        chapters.forEach((ch) => { ch.hidden = false; });
+        emptyBox.hidden = true;
+      }
+      el.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+      const parentChapter = el.closest('section.chapter');
+      if (parentChapter && parentChapter.id) {
+        tocLinks.forEach((a) => a.classList.toggle('is-active', a.getAttribute('href') === `#${parentChapter.id}`));
+      }
+      document.querySelectorAll('.is-hash-target').forEach((n) => n.classList.remove('is-hash-target'));
+      void el.offsetWidth;
+      el.classList.add('is-hash-target');
+      clearTimeout(spotlightTimer);
+      spotlightTimer = setTimeout(() => el.classList.remove('is-hash-target'), 2600);
+    }
+
+    tocLinks.forEach((a) => {
+      a.addEventListener('click', (e) => {
+        const href = a.getAttribute('href') || '';
+        if (href.startsWith('#')) {
+          e.preventDefault();
+          updateUrlHashState(href);
+          jumpToHash(href, true);
+        }
+      });
+    });
+
+    window.addEventListener('hashchange', () => jumpToHash(window.location.hash, true));
+
+    // Support modal
+    const supModal = document.getElementById('support-modal');
+    const openSupport = () => { supModal.hidden = false; };
+    const closeSupport = () => { supModal.hidden = true; };
+    document.getElementById('btn-open-support-top').addEventListener('click', openSupport);
+    document.getElementById('btn-open-support-side').addEventListener('click', openSupport);
+    document.querySelectorAll('.js-open-support').forEach((b) => b.addEventListener('click', openSupport));
+    document.getElementById('btn-sup-close').addEventListener('click', closeSupport);
+    supModal.addEventListener('click', (e) => { if (e.target === supModal) closeSupport(); });
+
+    // Video Play/Pause + Zoom Lightbox
+    const lb = document.getElementById('video-lightbox');
+    const lbVid = document.getElementById('lightbox-video');
+    function openVideoLightbox(src, poster) {
+      lbVid.setAttribute('poster', poster || '');
+      lbVid.src = src;
+      lb.hidden = false;
+      lbVid.play().catch(() => {});
+    }
+    function closeLightbox() {
+      lb.hidden = true;
+      lbVid.pause();
+      lbVid.removeAttribute('src');
+      lbVid.load();
+    }
+    document.querySelectorAll('.media-player').forEach((player) => {
+      const vid = player.querySelector('video.guide-video');
+      const toggleBtn = player.querySelector('.js-video-toggle');
+      const zoomBtn = player.querySelector('.js-video-zoom');
+      const openMe = () => {
+        const base = vid.getAttribute('data-video-base');
+        openVideoLightbox(`media/guide/${base}-${curLang}.mp4`, `media/guide/${base}-${curLang}.webp`);
+      };
+      vid.addEventListener('click', openMe);
+      if (zoomBtn) zoomBtn.addEventListener('click', (e) => { e.stopPropagation(); openMe(); });
+      if (toggleBtn) {
+        toggleBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (vid.paused) vid.play().catch(() => {});
+          else vid.pause();
+          syncVideoToggleText(vid);
+        });
+      }
+      vid.addEventListener('play', () => syncVideoToggleText(vid));
+      vid.addEventListener('pause', () => syncVideoToggleText(vid));
+    });
+    lb.addEventListener('click', (e) => { if (e.target === lb) closeLightbox(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        supModal.hidden = true;
+        closeLightbox();
+      }
+    });
+
+    // Optional live Desktop App ping (only when open locally on 127.0.0.1:8765)
+    fetch('http://127.0.0.1:8765/status', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d) => {
+        document.getElementById('live-dot').classList.add('is-on');
+        document.getElementById('live-text').textContent = (curLang === 'en' ? 'Online v' : 'Đang bật v') + (d.version || '');
+      })
+      .catch(() => {
+        document.getElementById('live-text').textContent = curLang === 'en' ? I18N.en['live.offline'] : 'Chưa bật App';
+      });
+
+    setLang(curLang);
+    if (window.location.hash) {
+      jumpToHash(window.location.hash, false);
+      setTimeout(() => jumpToHash(window.location.hash, false), 120);
+    }
+  })();
+  </script>
+</body>
+</html>
