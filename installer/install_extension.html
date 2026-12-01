@@ -26,17 +26,17 @@
       line-height: 1.5;
     }
     .wrap {
-      max-width: 820px;
+      max-width: 840px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
-      gap: 18px;
+      gap: 16px;
     }
     .hero {
       background: rgba(17, 24, 39, 0.92);
       border: 1px solid var(--border);
       border-radius: 16px;
-      padding: 22px 24px;
+      padding: 20px 24px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -99,9 +99,7 @@
       cursor: pointer;
       transition: background 0.15s ease, color 0.15s ease;
     }
-    .lang-pill:hover {
-      color: #ffffff;
-    }
+    .lang-pill:hover { color: #ffffff; }
     .lang-pill.is-active {
       background: #38bdf8;
       color: #0b1120;
@@ -141,6 +139,69 @@
       align-items: center;
       gap: 8px;
     }
+    .controls-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .mode-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      border-radius: 12px;
+      padding: 4px;
+    }
+    .mode-pill {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .mode-pill:hover {
+      color: #f8fafc;
+      background: rgba(148, 163, 184, 0.1);
+    }
+    .mode-pill.is-active {
+      background: rgba(56, 189, 248, 0.2);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #e0f2fe;
+    }
+    .mode-pill.is-update.is-active {
+      background: rgba(34, 197, 94, 0.2);
+      border-color: rgba(34, 197, 94, 0.48);
+      color: #bbf7d0;
+    }
+    .ready-callout {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      background: rgba(34, 197, 94, 0.11);
+      border: 1px solid rgba(34, 197, 94, 0.38);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+      font-size: 13px;
+      color: #dcfce7;
+    }
+    .warn-callout {
+      margin-top: 10px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.42);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      color: #fde68a;
+      line-height: 1.45;
+    }
     .path-box {
       display: flex;
       align-items: center;
@@ -177,11 +238,16 @@
     .btn-primary:hover { background: #0ea5e9; }
     .btn-success { background: #16a34a; color: #fff; }
     .btn-success:hover { background: #22c55e; }
+    .btn-amber { background: #d97706; color: #fff; }
+    .btn-amber:hover { background: #f59e0b; }
+    .btn-purple { background: #7c3aed; color: #fff; }
+    .btn-purple:hover { background: #8b5cf6; }
     .btn-ghost {
       background: rgba(255, 255, 255, 0.08);
       color: #e2e8f0;
       border: 1px solid rgba(255, 255, 255, 0.16);
     }
+    .btn-ghost:hover { background: rgba(255, 255, 255, 0.14); }
     .steps {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -222,7 +288,7 @@
       color: var(--muted);
       font-size: 12.5px;
     }
-    .note-list li { margin-bottom: 6px; }
+    .note-list li { margin-bottom: 7px; }
     code {
       background: rgba(15, 23, 42, 0.9);
       padding: 1px 5px;
@@ -245,6 +311,7 @@
       transform: translateY(10px);
       transition: all 0.2s ease;
       pointer-events: none;
+      z-index: 999;
     }
     .toast.show { opacity: 1; transform: translateY(0); }
     .support-card {
@@ -258,37 +325,13 @@
       gap: 18px;
       flex-wrap: wrap;
     }
-    .support-copy {
-      flex: 1;
-      min-width: 260px;
-    }
-    .support-copy h2 {
-      margin: 0 0 6px;
-      font-size: 15px;
-      color: #fcd34d;
-    }
-    .support-copy p {
-      margin: 0 0 12px;
-      font-size: 12.5px;
-      color: #cbd5e1;
-    }
-    .support-actions {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .btn-kofi {
-      background: #ff5e5b;
-      color: #ffffff;
-    }
-    .btn-kofi:hover {
-      background: #ff4743;
-    }
-    .sponsor-note {
-      font-size: 11.5px;
-      color: var(--muted);
-    }
+    .support-copy { flex: 1; min-width: 260px; }
+    .support-copy h2 { margin: 0 0 6px; font-size: 15px; color: #fcd34d; }
+    .support-copy p { margin: 0 0 12px; font-size: 12.5px; color: #cbd5e1; }
+    .support-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .btn-kofi { background: #ff5e5b; color: #ffffff; }
+    .btn-kofi:hover { background: #ff4743; }
+    .sponsor-note { font-size: 11.5px; color: var(--muted); }
     .momo-box {
       display: flex;
       align-items: center;
@@ -307,55 +350,9 @@
       padding: 5px;
       flex-shrink: 0;
     }
-    .momo-meta {
-      max-width: 155px;
-    }
-    .momo-title {
-      font-size: 12.5px;
-      font-weight: 700;
-      color: #f9a8d4;
-      margin-bottom: 3px;
-    }
-    .momo-desc {
-      font-size: 11.5px;
-      color: #cbd5e1;
-      line-height: 1.35;
-    }
-    .mode-bar {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid rgba(148, 163, 184, 0.24);
-      border-radius: 12px;
-      padding: 4px;
-      margin-bottom: 14px;
-    }
-    .mode-pill {
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      font-size: 12.5px;
-      font-weight: 600;
-      padding: 6px 14px;
-      border-radius: 8px;
-      cursor: pointer;
-      transition: all 0.15s ease;
-    }
-    .mode-pill:hover {
-      color: #f8fafc;
-      background: rgba(148, 163, 184, 0.1);
-    }
-    .mode-pill.is-active {
-      background: rgba(56, 189, 248, 0.2);
-      border-color: rgba(56, 189, 248, 0.45);
-      color: #e0f2fe;
-    }
-    .mode-pill.is-update.is-active {
-      background: rgba(34, 197, 94, 0.2);
-      border-color: rgba(34, 197, 94, 0.48);
-      color: #bbf7d0;
-    }
+    .momo-meta { max-width: 155px; }
+    .momo-title { font-size: 12.5px; font-weight: 700; color: #f9a8d4; margin-bottom: 3px; }
+    .momo-desc { font-size: 11.5px; color: #cbd5e1; line-height: 1.35; }
     .update-card {
       background: linear-gradient(125deg, rgba(22, 163, 74, 0.14), rgba(17, 24, 39, 0.96) 52%, rgba(14, 165, 233, 0.1));
       border: 1px solid rgba(34, 197, 94, 0.42);
@@ -374,7 +371,7 @@
       margin-bottom: 8px;
     }
     .update-lead {
-      margin: 4px 0 14px;
+      margin: 4px 0 12px;
       font-size: 13px;
       color: #cbd5e1;
       line-height: 1.5;
@@ -389,6 +386,11 @@
       background: rgba(34, 197, 94, 0.2);
       border-color: rgba(34, 197, 94, 0.5);
       color: #86efac;
+    }
+    .step.step-play .step-num {
+      background: rgba(168, 85, 247, 0.2);
+      border-color: rgba(168, 85, 247, 0.5);
+      color: #d8b4fe;
     }
     .update-footnote {
       margin-top: 12px;
@@ -405,6 +407,37 @@
       padding: 0;
       text-decoration: underline;
     }
+    .play-card {
+      background: linear-gradient(125deg, rgba(56, 189, 248, 0.08), rgba(17, 24, 39, 0.96) 55%, rgba(168, 85, 247, 0.09));
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .maps-note {
+      margin: 10px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    details summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 14.5px;
+      color: #e2e8f0;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    details summary::-webkit-details-marker { display: none; }
+    details[open] summary { margin-bottom: 10px; }
+    .hotkey-box {
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: rgba(2, 6, 23, 0.7);
+      border: 1px solid rgba(51, 65, 85, 0.7);
+      border-radius: 10px;
+      font-size: 12.5px;
+      color: #cbd5e1;
+      line-height: 1.6;
+    }
   </style>
 </head>
 <body>
@@ -414,7 +447,7 @@
         <img class="hero-logo" src="extension/icons/icon128.png" alt="Genshin Helper" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='../extension/icons/icon128.png';}else{this.style.display='none';}">
         <div>
           <h1 id="hero-title">Genshin Helper — Browser Extension Setup (v5.8.4)</h1>
-          <p id="hero-sub">One-time Off-Store setup • Supports Chrome, Microsoft Edge &amp; Brave</p>
+          <p id="hero-sub">One-time setup • Works with HoYoLAB, AppSample &amp; Kongying Tavern</p>
         </div>
       </div>
       <div class="hero-right">
@@ -430,12 +463,22 @@
       </div>
     </header>
 
-    <div class="mode-bar" role="tablist" aria-label="Setup mode">
-      <button id="mode-btn-update" class="mode-pill is-update" type="button" role="tab" aria-selected="false">Update Extension (v5.8.4)</button>
-      <button id="mode-btn-fresh" class="mode-pill is-active" type="button" role="tab" aria-selected="true">First-Time Install</button>
+    <div class="controls-row">
+      <div class="mode-bar" role="tablist" aria-label="Setup mode">
+        <button id="mode-btn-fresh" class="mode-pill is-active" type="button" role="tab" aria-selected="true">First-Time Install</button>
+        <button id="mode-btn-update" class="mode-pill is-update" type="button" role="tab" aria-selected="false">Update Extension (v5.8.4)</button>
+      </div>
+      <div class="mode-bar" role="tablist" aria-label="Browser selector">
+        <button id="browser-btn-chromium" class="mode-pill is-active" type="button" role="tab" aria-selected="true">Chrome / Edge / Brave</button>
+        <button id="browser-btn-firefox" class="mode-pill" type="button" role="tab" aria-selected="false">Firefox (140+)</button>
+      </div>
     </div>
 
-    <section class="card">
+    <section id="path-card" class="card">
+      <div id="ready-callout" class="ready-callout">
+        <span aria-hidden="true">✅</span>
+        <span id="ready-callout-text">Desktop App is installed and the Browser Extension is already inside the folder below — nothing else to download!</span>
+      </div>
       <div id="path-box-wrap">
         <h2 id="path-heading">Extension folder path on this PC</h2>
         <div class="path-box">
@@ -443,28 +486,29 @@
           <button id="btn-copy-path" class="btn btn-primary" type="button">Copy path</button>
         </div>
       </div>
-      <div id="quick-url-heading" class="update-footnote" style="margin-top: 0; margin-bottom: 6px; display: none;"></div>
-      <div class="url-row">
-        <button class="btn btn-ghost copy-url" data-url="chrome://extensions" type="button">Copy chrome://extensions</button>
-        <button class="btn btn-ghost copy-url" data-url="edge://extensions" type="button">Copy edge://extensions</button>
-        <button class="btn btn-ghost copy-url" data-url="brave://extensions" type="button">Copy brave://extensions</button>
-        <a id="btn-open-map" class="btn btn-success" href="https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer">Open HoYoLAB Interactive Map</a>
+      <div id="chromium-url-wrap">
+        <div id="quick-url-heading" class="update-footnote" style="margin-top: 0; margin-bottom: 6px; display: none;"></div>
+        <div class="url-row">
+          <button class="btn btn-ghost copy-url" data-url="chrome://extensions" type="button">Copy chrome://extensions</button>
+          <button class="btn btn-ghost copy-url" data-url="edge://extensions" type="button">Copy edge://extensions</button>
+          <button class="btn btn-ghost copy-url" data-url="brave://extensions" type="button">Copy brave://extensions</button>
+        </div>
       </div>
     </section>
 
     <section id="update-card" class="card update-card" hidden>
       <span id="update-badge" class="update-badge">UPDATE COMPLETE</span>
-      <h2 id="update-heading">Updated to v5.8.4 — 1 Quick Step to Reload Extension (~5s)</h2>
+      <h2 id="update-heading">Updated to v5.8.4 — Reload Extension in 5 Seconds</h2>
       <p id="update-lead" class="update-lead"></p>
       <div class="steps-two">
         <div class="step step-update">
           <div class="step-num">1</div>
-          <h3 id="u1-title">Open Extensions Page</h3>
+          <h3 id="u1-title">1. Open Extensions Page</h3>
           <p id="u1-body"></p>
         </div>
         <div class="step step-update">
           <div class="step-num">2</div>
-          <h3 id="u2-title">Click Reload (↻) on Genshin Helper</h3>
+          <h3 id="u2-title">2. Click Reload (↻) or Restart Browser</h3>
           <p id="u2-body"></p>
         </div>
       </div>
@@ -475,28 +519,29 @@
     </section>
 
     <section id="fresh-steps-card" class="card">
-      <h2 id="steps-heading">3 Quick Steps (~20 seconds)</h2>
+      <h2 id="steps-heading">Install Extension in Chrome / Edge / Brave (~20 seconds)</h2>
       <div class="steps">
         <div class="step">
           <div class="step-num">1</div>
           <h3 id="s1-title">Open Extensions Page</h3>
-          <p id="s1-body">Click one of the copy buttons above (e.g. chrome://extensions), paste it into your browser address bar, and press Enter.</p>
+          <p id="s1-body"></p>
         </div>
         <div class="step">
           <div class="step-num">2</div>
           <h3 id="s2-title">Enable Developer Mode</h3>
-          <p id="s2-body">Turn on Developer mode in the top-right corner (Chrome/Brave) or left sidebar (Edge).</p>
+          <p id="s2-body"></p>
         </div>
         <div class="step">
           <div class="step-num">3</div>
           <h3 id="s3-title">Load Unpacked Folder</h3>
-          <p id="s3-body">Click Load unpacked, paste the copied extension path, click Select Folder, and pin the Genshin Helper icon to your toolbar.</p>
+          <p id="s3-body"></p>
+          <div id="s3-warn" class="warn-callout"></div>
         </div>
       </div>
     </section>
 
-    <section id="firefox-card" class="card">
-      <h2 id="ff-heading">Firefox Setup (1-Click Signed .xpi or Temporary Load)</h2>
+    <section id="firefox-card" class="card" hidden>
+      <h2 id="ff-heading">Firefox Setup (Signed .xpi or Temporary Load)</h2>
       <p id="ff-lead" class="update-lead"></p>
       <div class="url-row" style="margin-bottom: 12px;">
         <a id="btn-ff-releases" class="btn btn-primary" href="https://github.com/tuanminh26596/Genshin-helper/releases/latest" target="_blank" rel="noopener noreferrer">Download Signed .xpi (Releases)</a>
@@ -506,7 +551,7 @@
       <div class="steps-two">
         <div class="step">
           <div class="step-num">1</div>
-          <h3 id="ff1-title">Permanent Install (.xpi)</h3>
+          <h3 id="ff1-title">Permanent Install / Update (.xpi)</h3>
           <p id="ff1-body"></p>
         </div>
         <div class="step">
@@ -518,13 +563,54 @@
     </section>
 
     <section class="card">
-      <h2 id="notes-heading">Important Notes</h2>
-      <ul class="note-list">
-        <li id="n1"></li>
-        <li id="n2"></li>
-        <li id="n3"></li>
-        <li id="n4"></li>
-      </ul>
+      <h2 id="maps-heading">Open Any Supported Interactive Map</h2>
+      <div class="url-row" style="margin-top: 4px;">
+        <a id="btn-open-map" class="btn btn-success" href="https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2" target="_blank" rel="noopener noreferrer">Open HoYoLAB Interactive Map</a>
+        <a id="btn-open-appsample" class="btn btn-amber" href="https://genshin-impact-map.appsample.com/#/" target="_blank" rel="noopener noreferrer">Open AppSample Map</a>
+        <a id="btn-open-kongying" class="btn btn-purple" href="https://v3.yuanshen.site/#/" target="_blank" rel="noopener noreferrer">Open Kongying Tavern v3</a>
+      </div>
+      <p id="maps-note" class="maps-note"></p>
+    </section>
+
+    <section class="card play-card">
+      <h2 id="play-heading">Start Using Genshin-Helper (30 Seconds)</h2>
+      <div class="steps">
+        <div class="step step-play">
+          <div class="step-num">1</div>
+          <h3 id="p1-title">Pin &amp; Check Green ON Badge</h3>
+          <p id="p1-body"></p>
+        </div>
+        <div class="step step-play">
+          <div class="step-num">2</div>
+          <h3 id="p2-title">Set Genshin to Borderless</h3>
+          <p id="p2-body"></p>
+        </div>
+        <div class="step step-play">
+          <div class="step-num">3</div>
+          <h3 id="p3-title">Press M Once to Sync</h3>
+          <p id="p3-body"></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <details id="faq-details" open>
+        <summary>
+          <span id="notes-heading">Quick Tips, Hotkeys &amp; Troubleshooting</span>
+          <span id="notes-toggle-hint" style="font-size: 12px; color: var(--muted); font-weight: 500;">▾</span>
+        </summary>
+        <ul class="note-list">
+          <li id="n1"></li>
+          <li id="n2"></li>
+          <li id="n3"></li>
+          <li id="n4"></li>
+          <li id="n5"></li>
+        </ul>
+        <div id="hotkey-box" class="hotkey-box"></div>
+        <div class="url-row" style="margin-top: 10px;">
+          <a id="btn-discord" class="btn btn-ghost" href="https://discord.gg/DdA4qyvqH3" target="_blank" rel="noopener noreferrer">Join Discord Support</a>
+        </div>
+      </details>
     </section>
 
     <section class="support-card">
@@ -554,36 +640,28 @@
       var STR = {
         en: {
           title: 'Genshin Helper — Browser Extension Setup (v5.8.4)',
-          sub: 'One-time Off-Store setup • Supports Chrome, Microsoft Edge, Brave & Firefox',
+          sub: 'One-time setup • Works with HoYoLAB, AppSample & Kongying Tavern',
           chipTitle: 'Click to re-check Desktop Server',
           checking: 'Checking Desktop App...',
           running: 'Desktop App: Running',
           offline: 'Desktop App: Not running (or first-run downloading map data)',
-          pathHead: 'Extension folder path on this PC',
-          copyPath: 'Copy path',
-          openMap: 'Open HoYoLAB Interactive Map',
-          stepsHead: '3 Quick Steps (~20 seconds)',
-          s1t: 'Open Extensions Page',
-          s1b: 'Click one of the copy buttons above (e.g. chrome://extensions), paste into the browser address bar, and press Enter.',
-          s2t: 'Enable Developer Mode',
-          s2b: 'Turn on the Developer mode toggle in the top-right corner (Chrome/Brave) or left sidebar (Edge).',
-          s3t: 'Load Unpacked Folder',
-          s3b: 'Click Load unpacked, paste the copied folder path, click Select Folder, and pin the Genshin Helper icon to your toolbar.',
-          ffHead: 'Firefox Setup (1-Click Signed .xpi or Temporary Load)',
-          ffLead: 'Firefox Native Messaging host (com.genshinhelper.host) is already registered by Setup so the Power button works after installing the extension.',
-          ffReleasesBtn: 'Download Signed .xpi (Releases)',
-          ff1t: '1. Permanent Install (Signed .xpi — Firefox 140+)',
-          ff1b: 'Download GenshinHelper-Firefox-v5.8.4.xpi from GitHub Releases, then drag it onto Firefox or open about:addons → gear icon → Install Add-on From File... and pick the .xpi.',
-          ff2t: '2. Temporary Dev Fallback (about:debugging)',
-          ff2b: 'If no signed .xpi is downloaded yet, open about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... and pick manifest.json inside the Extension folder path above.',
-          notesHead: 'Important Notes',
-          n1: 'First launch setup: The desktop app automatically downloads public HoYoLAB map data (~15 MB) into %LOCALAPPDATA%\\GenshinHelper\\data once.',
-          n2: 'Do not move or delete the loaded extension folder — its fixed ID keeps Native Messaging linked so the Power toggle works anytime.',
-          n3: 'Recommended game display: Set Genshin Impact to Borderless Windowed so the 360° Mini-HUD and single-monitor toasts appear over the game.',
-          n4: 'Default Shift-free left-hand hotkeys: Alt + F (mark target), Alt + T (undo), Alt + H (guide card), Alt + E (next target), Alt + F6 (cancel lock), Alt + ` (Radar), Alt + F7 (edit layout), Alt + F11 (sync & mark), Alt + F12 (bug report).',
-          modeUpdate: 'Update Extension (v5.8.4)',
           modeFresh: 'First-Time Install',
+          modeUpdate: 'Update Extension (v5.8.4)',
+          browserChromium: 'Chrome / Edge / Brave',
+          browserFirefox: 'Firefox (140+)',
+          readyCallout: 'Desktop App is installed and the Browser Extension is already inside the folder below — nothing else to download!',
+          pathHead: 'Extension folder path on this PC',
+          pathHeadFf: 'Extension folder path (only needed for Temporary Dev Fallback)',
+          copyPath: 'Copy path',
           quickUrlHead: 'Quick browser shortcuts — open your browser Extensions page to reload Genshin Helper:',
+          stepsHead: 'Install Extension in Chrome / Edge / Brave (~20 seconds)',
+          s1t: '1. Open Extensions Page',
+          s1b: 'Click a copy button above (chrome://extensions, edge://extensions, or brave://extensions), paste into your browser address bar, and press Enter.',
+          s2t: '2. Enable Developer Mode',
+          s2b: 'Turn on the Developer mode toggle in the top-right corner (Chrome/Brave) or left sidebar (Edge).',
+          s3t: '3. Load Unpacked Folder',
+          s3b: 'Click "Load unpacked", paste the copied path into the folder address bar, press Enter, and click "Select Folder".',
+          s3warn: 'Important: Select the "extension" folder itself — do NOT pick a file inside it (like manifest.json) and do NOT pick the parent "Genshin Helper" folder.',
           updateBadge: 'UPDATE COMPLETE',
           updateHead: 'Updated to v5.8.4 — Reload Extension in 5 Seconds',
           updateHeadFrom: 'Updated v{prev} → v5.8.4 — Reload Extension in 5 Seconds',
@@ -594,6 +672,33 @@
           u2b: 'Find the Genshin Helper card and click the circular Reload (↻) icon — or simply close and reopen your browser. The Extension will immediately switch to v5.8.4.',
           updateFootPrefix: 'Never installed the Extension on this browser before? ',
           updateFootBtn: 'Switch to First-Time Install steps',
+          ffHead: 'Firefox Setup (Signed .xpi or Temporary Load)',
+          ffLead: 'Firefox Native Messaging host (com.genshinhelper.host) is already registered by Setup so the Power button works automatically after installing the extension.',
+          ffReleasesBtn: 'Download Signed .xpi (Releases)',
+          ff1t: '1. Permanent Install / Update (Signed .xpi — Firefox 140+)',
+          ff1b: 'Download GenshinHelper-Firefox-v5.8.4.xpi from GitHub Releases, then drag it onto Firefox (or open about:addons → gear icon → Install Add-on From File... and pick the .xpi).',
+          ff2t: '2. Temporary Dev Fallback (about:debugging)',
+          ff2b: 'If you prefer loading directly from disk without the .xpi, open about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... and pick manifest.json inside the Extension folder path above.',
+          mapsHead: 'Open Any Supported Interactive Map',
+          openMap: 'HoYoLAB Interactive Map',
+          openAppsample: 'AppSample Map',
+          openKongying: 'Kongying Tavern v3',
+          mapsNote: 'Need to migrate marked pins between maps? Open the Extension Popup → Tab 2 (Tools) → Cross-Map Progress Sync (supports 6-way sync across HoYoLAB ↔ AppSample ↔ Kongying with 1-click Undo).',
+          playHead: 'Start Using Genshin-Helper (30 Seconds)',
+          p1t: '1. Pin & Check Green ON Badge',
+          p1b: 'Click the puzzle icon (🧩) on your browser toolbar and pin Genshin Helper. Open any supported map tab (press F5 if already open) and confirm the badge turns green (ON).',
+          p2t: '2. Set Genshin to Borderless',
+          p2b: 'In Genshin Impact → Settings → Graphics → Display Mode → Borderless (or click "Launch Borderless" in the Popup). Exclusive Fullscreen blocks Windows overlays.',
+          p3t: '3. Press M Once to Sync',
+          p3b: 'Open full Map (M) for ~1 second until you hear a soft chime and see your arrow move on the web map. Close Map (M) and explore! (Tip: Shift + Right-Click on the web map sets manual position / locks underground floor.)',
+          notesHead: 'Quick Tips, Hotkeys & Troubleshooting',
+          n1: 'No main window: GenshinHelper.exe runs quietly in the Windows System Tray (^ arrow near the clock). Use the Extension Popup to toggle Standby, Live Radar, Mini-HUD, or open this guide anytime via Start Menu → Genshin Helper → Browser Extension Setup Guide.',
+          n2: 'First launch data download: The desktop app automatically downloads public HoYoLAB map metadata (~15 MB) into %LOCALAPPDATA%\\GenshinHelper\\data once (~10–20s).',
+          n3: 'Do not move or delete the extension folder — its fixed ID keeps Native Messaging linked so the Power button works anytime.',
+          n4: 'Overlay not showing? Verify Borderless Windowed mode, check Alt + X (Mini-HUD toggle) and Alt + ` (Live Radar, default OFF), and ensure the app launched as Administrator.',
+          n5: 'Controller / Gamepad: Xbox (XInput) & PlayStation / Switch (HID) automatically detect controller HUD scaling. Customize button combos in Extension Popup → Tab 3 → Controller.',
+          hotkeyBox: 'Default left-hand Alt hotkeys: Alt + F (Mark pin) · Alt + T (Undo) · Alt + H (Guide card) · Alt + N (Next guide tip) · Alt + E (Next target) · Alt + ` (Live Radar, default OFF) · Alt + X (Mini-HUD) · Alt + F6 (Cancel lock) · Alt + F7 (Edit layout) · Alt + Q (Switch Game ↔ Map) · Alt + F11 (Sync M-Map & mark) · Alt + F12 (1-click Bug Report .zip).',
+          discordBtn: 'Need Help? Join Discord Support',
           supportHead: '☕ Enjoying Genshin-Helper? Buy the author a coffee!',
           supportBody: '100% free, open-source, and ad-free. Any voluntary support helps keep this project going.',
           kofiBtn: '☕ Buy me a coffee on Ko-fi',
@@ -604,36 +709,28 @@
         },
         vi: {
           title: 'Genshin Helper — Cài đặt Browser Extension (v5.8.4)',
-          sub: 'Cài 1 lần duy nhất (Off-Store) • Hỗ trợ Chrome, Microsoft Edge, Brave & Firefox',
+          sub: 'Cài 1 lần duy nhất • Hỗ trợ HoYoLAB, AppSample & Kongying Tavern',
           chipTitle: 'Nhấn để kiểm tra lại Desktop Server',
           checking: 'Đang kiểm tra Desktop App...',
           running: 'Desktop App: Đang chạy',
           offline: 'Desktop App: Chưa khởi động (hoặc đang tải dữ liệu map lần đầu)',
-          pathHead: 'Đường dẫn thư mục Extension trên máy của bạn',
-          copyPath: 'Copy đường dẫn',
-          openMap: 'Mở HoYoLAB Interactive Map',
-          stepsHead: '3 Bước hoàn tất cài đặt (chỉ mất ~20 giây)',
-          s1t: 'Mở trang Extensions',
-          s1b: 'Nhấn nút copy phía trên (vd chrome://extensions), dán vào thanh địa chỉ trình duyệt và nhấn Enter.',
-          s2t: 'Bật Developer mode',
-          s2b: 'Gạt công tắc Developer mode (Chế độ nhà phát triển) ở góc trên phải (Chrome/Brave) hoặc thanh bên trái (Edge).',
-          s3t: 'Chọn Load unpacked',
-          s3b: 'Nhấn Load unpacked (Tải tiện ích đã giải nén), dán đường dẫn vừa copy, nhấn Select Folder rồi ghim biểu tượng Genshin Helper lên thanh công cụ.',
-          ffHead: 'Cài trên Firefox (1-click bằng .xpi đã ký hoặc nạp tạm)',
-          ffLead: 'Bộ cài Windows đã tự đăng ký Native Messaging cho Firefox (com.genshinhelper.host) nên nút Nguồn (Power) trong Popup hoạt động ngay sau khi cài.',
-          ffReleasesBtn: 'Tải file .xpi đã ký (Releases)',
-          ff1t: '1. Cài cố định (.xpi đã ký — Firefox 140+)',
-          ff1b: 'Tải file GenshinHelper-Firefox-v5.8.4.xpi từ GitHub Releases rồi kéo thả vào cửa sổ Firefox, hoặc mở about:addons → biểu tượng bánh răng → Install Add-on From File... và chọn file .xpi.',
-          ff2t: '2. Nạp tạm để dùng ngay / dev (about:debugging)',
-          ff2b: 'Nếu chưa tải bản .xpi đã ký, mở about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... và chọn manifest.json trong thư mục Extension ở trên.',
-          notesHead: 'Lưu ý quan trọng khi sử dụng',
-          n1: 'Lần chạy đầu tiên: Desktop App sẽ tự tải dữ liệu bản đồ công khai của HoYoLAB (~15 MB) về %LOCALAPPDATA%\\GenshinHelper\\data trong vài giây.',
-          n2: 'Không xóa hay di chuyển thư mục extension — Extension giữ ID cố định để kết nối Native Messaging với nút Bật/Tắt Server trong Popup.',
-          n3: 'Khuyên dùng Borderless Windowed trong Genshin Impact để Mini-HUD la bàn 360° và thông báo nổi hiển thị đè lên game.',
-          n4: 'Phím tắt tay trái (không dùng Shift): Alt + F (ghim mục tiêu), Alt + T (hoàn tác), Alt + H (thẻ hướng dẫn), Alt + E (mục tiêu kế), Alt + F6 (hủy khóa), Alt + ` (Radar), Alt + F7 (sửa bố cục), Alt + F11 (sync & ghim), Alt + F12 (chụp báo lỗi).',
-          modeUpdate: 'Cập nhật Extension (v5.8.4)',
           modeFresh: 'Cài mới lần đầu',
+          modeUpdate: 'Cập nhật Extension (v5.8.4)',
+          browserChromium: 'Chrome / Edge / Brave',
+          browserFirefox: 'Firefox (140+)',
+          readyCallout: 'Desktop App đã cài xong và Browser Extension nằm sẵn ngay trong thư mục bên dưới — bạn KHÔNG cần tải thêm gì nữa!',
+          pathHead: 'Đường dẫn thư mục Extension trên máy của bạn',
+          pathHeadFf: 'Đường dẫn thư mục Extension (chỉ cần nếu dùng cách nạp tạm)',
+          copyPath: 'Copy đường dẫn',
           quickUrlHead: 'Lối tắt nhanh — mở trang Quản lý Tiện ích (Extensions) của trình duyệt để tải lại Genshin Helper:',
+          stepsHead: 'Cài Extension trên Chrome / Edge / Brave (chỉ mất ~20 giây)',
+          s1t: '1. Mở trang Extensions',
+          s1b: 'Nhấn nút copy phía trên (chrome://extensions, edge://extensions hoặc brave://extensions), dán vào thanh địa chỉ trình duyệt và nhấn Enter.',
+          s2t: '2. Bật Developer mode',
+          s2b: 'Gạt công tắc Developer mode (Chế độ nhà phát triển) ở góc trên phải (Chrome/Brave) hoặc thanh bên trái (Edge).',
+          s3t: '3. Chọn Load unpacked',
+          s3b: 'Nhấn Load unpacked (Tải tiện ích đã giải nén), dán đường dẫn vừa copy vào thanh địa chỉ thư mục, nhấn Enter rồi bấm Select Folder.',
+          s3warn: 'Lưu ý quan trọng: Chọn đúng thư mục "extension" — KHÔNG chọn file lẻ bên trong (như manifest.json) và KHÔNG chọn thư mục cha "Genshin Helper".',
           updateBadge: 'CẬP NHẬT HOÀN TẤT',
           updateHead: 'Đã cập nhật lên v5.8.4 — Chỉ cần bấm Tải lại (↻) trong 5 giây',
           updateHeadFrom: 'Đã cập nhật v{prev} → v5.8.4 — Chỉ cần bấm Tải lại (↻) trong 5 giây',
@@ -644,6 +741,33 @@
           u2b: 'Tìm thẻ Genshin Helper và bấm biểu tượng mũi tên xoay ↻ (Reload) ở góc dưới thẻ — hoặc đơn giản tắt mở lại trình duyệt. Extension sẽ lên ngay v5.8.4.',
           updateFootPrefix: 'Chưa từng cài Extension trên trình duyệt này trước đây? ',
           updateFootBtn: 'Chuyển sang hướng dẫn Cài mới lần đầu',
+          ffHead: 'Cài trên Firefox (1-click bằng .xpi đã ký hoặc nạp tạm)',
+          ffLead: 'Bộ cài Windows đã tự đăng ký Native Messaging cho Firefox (com.genshinhelper.host) nên nút Nguồn (Power) trong Popup hoạt động ngay sau khi cài.',
+          ffReleasesBtn: 'Tải file .xpi đã ký (Releases)',
+          ff1t: '1. Cài cố định / Cập nhật (.xpi đã ký — Firefox 140+)',
+          ff1b: 'Tải file GenshinHelper-Firefox-v5.8.4.xpi từ GitHub Releases rồi kéo thả vào cửa sổ Firefox, hoặc mở about:addons → biểu tượng bánh răng → Install Add-on From File... và chọn file .xpi.',
+          ff2t: '2. Nạp tạm để dùng ngay / dev (about:debugging)',
+          ff2b: 'Nếu chưa tải bản .xpi đã ký, mở about:debugging#/runtime/this-firefox → This Firefox → Load Temporary Add-on... và chọn manifest.json trong thư mục Extension ở trên.',
+          mapsHead: 'Mở Bản đồ Tương tác (Hỗ trợ cả 3 nền tảng)',
+          openMap: 'Mở HoYoLAB Interactive Map',
+          openAppsample: 'Mở AppSample Map',
+          openKongying: 'Mở Kongying Tavern v3',
+          mapsNote: 'Muốn chuyển ghim đã nhặt giữa các web? Mở Extension Popup → Tab 2 (Công cụ) → Đồng bộ tiến độ đa bản đồ (hỗ trợ 6 chiều HoYoLAB ↔ AppSample ↔ Kongying kèm Hoàn tác 1-click).',
+          playHead: 'Bắt đầu sử dụng (30 giây)',
+          p1t: '1. Ghim icon & kiểm tra chữ ON xanh',
+          p1b: 'Bấm biểu tượng mảnh ghép (🧩) trên thanh công cụ trình duyệt để ghim Genshin Helper. Mở 1 trong 3 trang bản đồ trên (nhấn F5 nếu đang mở sẵn) và kiểm tra badge hiện ON màu xanh lá.',
+          p2t: '2. Để game Không viền (Borderless)',
+          p2b: 'Trong Genshin Impact → Cài đặt → Đồ họa → Chế độ hiển thị → Không viền (hoặc bấm nút "Mở Borderless" trong Popup). Toàn màn hình độc quyền (Exclusive Fullscreen) bị Windows chặn lớp phủ.',
+          p3t: '3. Bấm M một lần để đồng bộ',
+          p3b: 'Mở bản đồ lớn (M) khoảng 1 giây cho đến khi nghe tiếng chuông nhẹ và thấy mũi tên di chuyển trên web map. Tắt Map (M) và bắt đầu thám hiểm! (Mẹo: Shift + Chuột phải trên web map để đặt lại vị trí hoặc khóa tầng hang ngầm.)',
+          notesHead: 'Mẹo nhanh, Phím tắt & Xử lý sự cố',
+          n1: 'App không có cửa sổ chính: GenshinHelper.exe chạy gọn trong Khay hệ thống Windows (mũi tên ^ gần đồng hồ). Mở Extension Popup để bật/tắt Standby, Live Radar, Mini-HUD, hoặc mở lại trang hướng dẫn này bất kỳ lúc nào qua Start Menu → Genshin Helper → Hướng dẫn cài đặt Extension.',
+          n2: 'Lần chạy đầu tiên: Desktop App tự tải dữ liệu bản đồ công khai của HoYoLAB (~15 MB) về %LOCALAPPDATA%\\GenshinHelper\\data trong khoảng 10–20 giây.',
+          n3: 'Không xóa hay di chuyển thư mục extension — ID cố định giúp Native Messaging giữ kết nối cho nút Bật/Tắt Server trong Popup.',
+          n4: 'Không thấy HUD / Radar? Kiểm tra game đang ở chế độ Borderless Windowed, thử Alt + X (bật/tắt Mini-HUD) và Alt + ` (bật/tắt Live Radar, mặc định TẮT), và đảm bảo app chạy quyền Administrator.',
+          n5: 'Tay cầm (Controller / Gamepad): Xbox (XInput) & PlayStation / Switch (HID) tự động nhận diện HUD thu gọn của tay cầm. Tùy chỉnh tổ hợp phím tại Extension Popup → Tab 3 → Tay cầm.',
+          hotkeyBox: 'Phím tắt Alt tay trái mặc định: Alt + F (Ghim mục tiêu) · Alt + T (Hoàn tác) · Alt + H (Thẻ hướng dẫn) · Alt + N (Đổi mẹo/ảnh hướng dẫn) · Alt + E (Mục tiêu kế) · Alt + ` (Live Radar, mặc định TẮT) · Alt + X (Mini-HUD) · Alt + F6 (Hủy khóa) · Alt + F7 (Sửa bố cục) · Alt + Q (Đảo Game ↔ Map) · Alt + F11 (Sync Map M & ghim) · Alt + F12 (Gói báo lỗi .zip).',
+          discordBtn: 'Cần hỗ trợ? Tham gia Discord',
           supportHead: '☕ Công cụ giúp ích cho bạn? Mời tác giả một ly cà phê!',
           supportBody: 'Hoàn toàn miễn phí, mã nguồn mở và không quảng cáo. Mọi sự ủng hộ tự nguyện đều là động lực để mình tiếp tục duy trì dự án.',
           kofiBtn: '☕ Ủng hộ qua Ko-fi',
@@ -661,6 +785,10 @@
         : (((navigator.language || '').toLowerCase().indexOf('vi') === 0) ? 'vi' : 'en');
       var rawMode = (params.get('mode') || window.__GH_INSTALL_MODE || 'fresh').toLowerCase();
       var installMode = rawMode === 'update' ? 'update' : 'fresh';
+      var rawBrowser = String(params.get('browser') || '').toLowerCase();
+      var browserMode = (rawBrowser === 'firefox' || rawBrowser === 'chromium')
+        ? rawBrowser
+        : (/firefox/i.test(navigator.userAgent || '') ? 'firefox' : 'chromium');
       var prevVersion = String(params.get('prev') || window.__GH_PREV_VERSION || '').trim();
       var pathEl = document.getElementById('ext-path');
       var resolved = params.get('path') || window.__GH_EXT_PATH;
@@ -672,12 +800,22 @@
 
       function applyMode() {
         var isUpd = installMode === 'update';
+        var isFf = browserMode === 'firefox';
         var btnUpd = document.getElementById('mode-btn-update');
         var btnFresh = document.getElementById('mode-btn-fresh');
+        var btnChr = document.getElementById('browser-btn-chromium');
+        var btnFf = document.getElementById('browser-btn-firefox');
+        var pathCard = document.getElementById('path-card');
+        var readyCallout = document.getElementById('ready-callout');
+        var pathWrap = document.getElementById('path-box-wrap');
+        var pathHead = document.getElementById('path-heading');
+        var chrUrlWrap = document.getElementById('chromium-url-wrap');
+        var quickHead = document.getElementById('quick-url-heading');
         var updCard = document.getElementById('update-card');
         var freshCard = document.getElementById('fresh-steps-card');
-        var pathWrap = document.getElementById('path-box-wrap');
-        var quickHead = document.getElementById('quick-url-heading');
+        var ffCard = document.getElementById('firefox-card');
+        var L = STR[lang];
+
         if (btnUpd) {
           btnUpd.classList.toggle('is-active', isUpd);
           btnUpd.setAttribute('aria-selected', isUpd ? 'true' : 'false');
@@ -686,10 +824,35 @@
           btnFresh.classList.toggle('is-active', !isUpd);
           btnFresh.setAttribute('aria-selected', !isUpd ? 'true' : 'false');
         }
-        if (updCard) updCard.hidden = !isUpd;
-        if (freshCard) freshCard.hidden = isUpd;
-        if (pathWrap) pathWrap.hidden = isUpd;
-        if (quickHead) quickHead.style.display = isUpd ? 'block' : 'none';
+        if (btnChr) {
+          btnChr.classList.toggle('is-active', !isFf);
+          btnChr.setAttribute('aria-selected', !isFf ? 'true' : 'false');
+        }
+        if (btnFf) {
+          btnFf.classList.toggle('is-active', isFf);
+          btnFf.setAttribute('aria-selected', isFf ? 'true' : 'false');
+        }
+
+        if (isFf) {
+          if (ffCard) ffCard.hidden = false;
+          if (updCard) updCard.hidden = true;
+          if (freshCard) freshCard.hidden = true;
+          if (pathCard) pathCard.hidden = false;
+          if (readyCallout) readyCallout.style.display = 'none';
+          if (pathWrap) pathWrap.hidden = false;
+          if (pathHead) pathHead.textContent = L.pathHeadFf;
+          if (chrUrlWrap) chrUrlWrap.hidden = true;
+        } else {
+          if (ffCard) ffCard.hidden = true;
+          if (updCard) updCard.hidden = !isUpd;
+          if (freshCard) freshCard.hidden = isUpd;
+          if (pathCard) pathCard.hidden = false;
+          if (readyCallout) readyCallout.style.display = isUpd ? 'none' : 'flex';
+          if (pathWrap) pathWrap.hidden = isUpd;
+          if (pathHead) pathHead.textContent = L.pathHead;
+          if (chrUrlWrap) chrUrlWrap.hidden = false;
+          if (quickHead) quickHead.style.display = isUpd ? 'block' : 'none';
+        }
       }
 
       function applyLang() {
@@ -699,8 +862,11 @@
         document.getElementById('hero-title').textContent = L.title;
         document.getElementById('hero-sub').textContent = L.sub;
         document.getElementById('server-chip').title = L.chipTitle;
-        document.getElementById('mode-btn-update').textContent = L.modeUpdate;
         document.getElementById('mode-btn-fresh').textContent = L.modeFresh;
+        document.getElementById('mode-btn-update').textContent = L.modeUpdate;
+        document.getElementById('browser-btn-chromium').textContent = L.browserChromium;
+        document.getElementById('browser-btn-firefox').textContent = L.browserFirefox;
+        document.getElementById('ready-callout-text').textContent = L.readyCallout;
         document.getElementById('quick-url-heading').textContent = L.quickUrlHead;
         document.getElementById('update-badge').textContent = L.updateBadge;
         document.getElementById('update-heading').textContent = (prevVersion && prevVersion !== '5.8.4')
@@ -713,9 +879,7 @@
         document.getElementById('u2-body').textContent = L.u2b;
         document.getElementById('update-foot-prefix').textContent = L.updateFootPrefix;
         document.getElementById('btn-switch-fresh').textContent = L.updateFootBtn;
-        document.getElementById('path-heading').textContent = L.pathHead;
         document.getElementById('btn-copy-path').textContent = L.copyPath;
-        document.getElementById('btn-open-map').textContent = L.openMap;
         document.getElementById('steps-heading').textContent = L.stepsHead;
         document.getElementById('s1-title').textContent = L.s1t;
         document.getElementById('s1-body').textContent = L.s1b;
@@ -723,6 +887,7 @@
         document.getElementById('s2-body').textContent = L.s2b;
         document.getElementById('s3-title').textContent = L.s3t;
         document.getElementById('s3-body').textContent = L.s3b;
+        document.getElementById('s3-warn').textContent = L.s3warn;
         document.getElementById('ff-heading').textContent = L.ffHead;
         document.getElementById('ff-lead').textContent = L.ffLead;
         document.getElementById('btn-ff-releases').textContent = L.ffReleasesBtn;
@@ -730,11 +895,26 @@
         document.getElementById('ff1-body').textContent = L.ff1b;
         document.getElementById('ff2-title').textContent = L.ff2t;
         document.getElementById('ff2-body').textContent = L.ff2b;
+        document.getElementById('maps-heading').textContent = L.mapsHead;
+        document.getElementById('btn-open-map').textContent = L.openMap;
+        document.getElementById('btn-open-appsample').textContent = L.openAppsample;
+        document.getElementById('btn-open-kongying').textContent = L.openKongying;
+        document.getElementById('maps-note').textContent = L.mapsNote;
+        document.getElementById('play-heading').textContent = L.playHead;
+        document.getElementById('p1-title').textContent = L.p1t;
+        document.getElementById('p1-body').textContent = L.p1b;
+        document.getElementById('p2-title').textContent = L.p2t;
+        document.getElementById('p2-body').textContent = L.p2b;
+        document.getElementById('p3-title').textContent = L.p3t;
+        document.getElementById('p3-body').textContent = L.p3b;
         document.getElementById('notes-heading').textContent = L.notesHead;
         document.getElementById('n1').textContent = L.n1;
         document.getElementById('n2').textContent = L.n2;
         document.getElementById('n3').textContent = L.n3;
         document.getElementById('n4').textContent = L.n4;
+        document.getElementById('n5').textContent = L.n5;
+        document.getElementById('hotkey-box').textContent = L.hotkeyBox;
+        document.getElementById('btn-discord').textContent = L.discordBtn;
         document.getElementById('support-heading').textContent = L.supportHead;
         document.getElementById('support-body').textContent = L.supportBody;
         document.getElementById('btn-kofi').textContent = L.kofiBtn;
@@ -757,6 +937,14 @@
       });
       document.getElementById('btn-switch-fresh').addEventListener('click', function () {
         installMode = 'fresh';
+        applyMode();
+      });
+      document.getElementById('browser-btn-chromium').addEventListener('click', function () {
+        browserMode = 'chromium';
+        applyMode();
+      });
+      document.getElementById('browser-btn-firefox').addEventListener('click', function () {
+        browserMode = 'firefox';
         applyMode();
       });
 

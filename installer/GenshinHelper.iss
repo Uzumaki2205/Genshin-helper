@@ -256,6 +256,19 @@ begin
       WizardForm.FinishedLabel.Caption :=
         '{#MyAppName} has been updated to version {#MyAppVersion}!' + #13#10 + #13#10 +
         'Keep the Browser Extension guide checked below for the 1-click Extension Reload (↻) step (~5 seconds, no need to Load unpacked again).';
+  end
+  else if (CurPageID = wpFinished) and (not GExistingInstall) then
+  begin
+    if IsVietnameseUI() then
+      WizardForm.FinishedLabel.Caption :=
+        'Đã cài đặt {#MyAppName} {#MyAppVersion} lên máy tính thành công!' + #13#10 + #13#10 +
+        'Chỉ còn 1 bước cuối (~20 giây): giữ nguyên dấu tích "Mở hướng dẫn Extension" bên dưới để nạp thư mục "extension" vào Chrome / Edge / Brave / Firefox.' + #13#10 +
+        '(Có thể mở lại trang này bất kỳ lúc nào qua Start Menu → Genshin Helper → Hướng dẫn cài đặt Extension trình duyệt.)'
+    else
+      WizardForm.FinishedLabel.Caption :=
+        '{#MyAppName} {#MyAppVersion} has been installed on your PC!' + #13#10 + #13#10 +
+        'One final step remains (~20 seconds): keep "Open Browser Extension setup guide" checked below to load the "extension" folder into Chrome / Edge / Brave / Firefox.' + #13#10 +
+        '(You can reopen this guide anytime from Start Menu → Genshin Helper → Browser Extension Setup Guide.)';
   end;
 end;
 
