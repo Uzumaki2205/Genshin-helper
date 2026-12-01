@@ -1609,6 +1609,7 @@ fn build_router(inner: Arc<LanInner>) -> Router {
             get(handle_api_ug_overlay),
         )
         .route("/api/icon/{map_id}/{label_id}", get(handle_api_icon))
+        .route("/api/icon_url", get(handle_api_icon_url))
         .route("/api/marker_asset/{key}", get(handle_api_marker_asset))
         .route("/api/pin_guide/{pin_id}", get(handle_api_pin_guide))
         .route("/api/pin_guide_img/{pin_id}", get(handle_api_pin_guide_img))
@@ -2113,6 +2114,45 @@ async fn handle_api_icon(
         assets
             .icon_cache
             .get_or_fetch_icon_bytes_sync(map_id, label_id)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    match bytes_opt {
+        Some(raw) => image_response(raw, "private, max-age=86400"),
+        None => text_response(StatusCode::NOT_FOUND, "Icon not found"),
+    }
+}
+
+async fn handle_api_icon_url(
+    State(inner): State<Arc<LanInner>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(status) = verify_query_or_bearer(&inner, &query, &headers) {
+        return text_response(status, "Unauthorized");
+    }
+    let Some(raw_url) = query
+        .get("u")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return text_response(StatusCode::BAD_REQUEST, "Missing icon url");
+    };
+    let assets = inner
+        .map_assets
+        .read()
+        .expect("map_assets lock poisoned")
+        .clone();
+    let Some(assets) = assets else {
+        return text_response(StatusCode::NOT_FOUND, "Icon assets unavailable");
+    };
+
+    let bytes_opt = tokio::task::spawn_blocking(move || {
+        assets.icon_cache.get_or_fetch_url_icon_bytes_sync(&raw_url)
     })
     .await
     .ok()

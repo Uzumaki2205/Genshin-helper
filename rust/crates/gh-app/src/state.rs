@@ -4254,6 +4254,14 @@ impl RadarAssetSource for AppRadarAssetSource {
         None
     }
 
+    fn get_icon_url_bytes_or_request(&self, url: &str) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.icon_cache.get_cached_url_bytes(url) {
+            return Some(bytes);
+        }
+        self.icon_cache.request_url_icon_async(url);
+        None
+    }
+
     fn get_marker_ui_asset_or_request(&self, key: &str) -> Option<Vec<u8>> {
         let asset = gh_net::pin_guide::MarkerUiAsset::from_key(key)?;
         if let Some(bytes) = self.icon_cache.get_ui_asset_bytes(asset) {
@@ -4407,6 +4415,7 @@ pub(crate) fn build_radar_route_overlay(
                 lat: stop.lat,
                 lng: stop.lng,
                 label_id: stop.label_id,
+                icon_url: (!stop.icon_url.trim().is_empty()).then(|| stop.icon_url.trim().to_owned()),
                 floor_id: stop.floor_id.clone(),
                 marked: false,
                 is_underground: stop.is_underground,
@@ -5188,6 +5197,7 @@ mod tests {
                 lat: 12.0,
                 lng: 15.0,
                 label_id: 18,
+                icon_url: None,
                 floor_id: None,
                 marked: false,
                 is_underground: false,
@@ -5199,6 +5209,7 @@ mod tests {
                 lat: 50.0,
                 lng: 20.0,
                 label_id: 17,
+                icon_url: None,
                 floor_id: None,
                 marked: false,
                 is_underground: false,

@@ -17,7 +17,7 @@
 
   const CT = window.GHCoordTransform;
   const GH_TAB_ID = `gh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const SCRIPT_VERSION = '5.8.4';
+  const SCRIPT_VERSION = '5.8.5';
   const SCRIPT_BUILD = 'multi-provider-v7';
 
   // =========================================================================
@@ -242,6 +242,17 @@
         }
         const isUg = Boolean((extra && extra.underground && extra.underground.is_underground) || Number(d.hiddenFlag) === 2);
         const rawImg = typeof d.picture === 'string' ? d.picture.trim() : '';
+        const icoOpts = (layer.options && layer.options.icon && layer.options.icon.options)
+          ? layer.options.icon.options
+          : null;
+        let rawIconUrl = (icoOpts && typeof icoOpts.iconUrl === 'string') ? icoOpts.iconUrl.trim() : '';
+        if (!rawIconUrl && icoOpts && typeof icoOpts.html === 'string') {
+          const imgMatch = icoOpts.html.match(/<img[^>]+src=["']([^"']+)["']/i);
+          if (imgMatch && imgMatch[1]) rawIconUrl = String(imgMatch[1]).trim();
+        }
+        if (rawIconUrl.startsWith('/') && window.location && window.location.origin) {
+          rawIconUrl = `${window.location.origin}${rawIconUrl}`;
+        }
         pins.push({
           id: `kongying:${rawId}`,
           rawId,
@@ -250,6 +261,7 @@
           lng: canon.lng,
           name: title || `Pin ${rawId}`,
           category: title,
+          icon_url: rawIconUrl.startsWith('https://') ? rawIconUrl : '',
           is_underground: isUg,
           floor_id: null,
           floor_name: isUg ? 'B1' : '',
@@ -259,6 +271,9 @@
         });
       });
       return pins;
+    },
+    closeNativeRoute(_ctx) {
+      return false;
     },
     getMarkedRawIds() {
       return kongyingReadMarkedSet();
@@ -733,6 +748,13 @@
             if (rawImg.startsWith('https://')) imgUrl = rawImg;
           }
         } catch (e) {}
+        let iconUrl = '';
+        try {
+          if (m && ctx.catalog && typeof ctx.catalog.markerIconUrl === 'function') {
+            const rawIcon = String(ctx.catalog.markerIconUrl(m) || '').trim();
+            if (rawIcon.startsWith('https://')) iconUrl = rawIcon;
+          }
+        } catch (e) {}
         const catName = appsampleCategoryLabel(ctx, typeCode);
         const fullId = `appsample:${rawId}`;
         if (!isTeleport) {
@@ -754,7 +776,8 @@
           name: String((m && (m.title || m.name)) || catName || (isTeleport ? 'Teleport' : `Pin ${rawId}`)),
           note: (m && typeof m.description === 'string') ? m.description.trim() : '',
           img_url: imgUrl,
-          video_url: ''
+          video_url: '',
+          icon_url: iconUrl
         });
       } else {
         convertedStops.push({
@@ -1060,6 +1083,38 @@
         routeId: shownId,
         record: appsampleResolveRouteRecord(ctx, shownId)
       };
+    },
+    closeNativeRoute(ctx) {
+      let closed = false;
+      try {
+        const st = ctx && ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : null;
+        const shownId = st && st.shownRouteId !== undefined && st.shownRouteId !== null
+          ? String(st.shownRouteId).trim()
+          : '';
+        if (shownId && ctx && ctx.store && typeof ctx.store.setState === 'function') {
+          const patch = { shownRouteId: null };
+          let closePopup = false;
+          if (st.selectedId !== undefined && st.selectedId !== null && String(st.selectedId).trim() === shownId) {
+            patch.selectedId = null;
+            patch.popupOpen = false;
+            closePopup = true;
+          }
+          ctx.store.setState(patch);
+          if (ctx.appCtx && ctx.appCtx.mapSync) {
+            if (typeof ctx.appCtx.mapSync.applyRoutes === 'function') {
+              ctx.appCtx.mapSync.applyRoutes();
+            }
+            if (closePopup && typeof ctx.appCtx.mapSync.applyPopup === 'function') {
+              ctx.appCtx.mapSync.applyPopup();
+            }
+          }
+          closed = true;
+        }
+        if (document.body) {
+          document.body.classList.remove('gh-appsample-native-route');
+        }
+      } catch (e) {}
+      return closed;
     },
     async markPin(ctx, rawId, action) {
       const targetId = String(rawId || '').trim();
@@ -2786,6 +2841,8 @@
       : visiblePins.slice(0, MAX_LAN_PINS);
     const names = [];
     const nameIdx = new Map();
+    const iconUrls = [];
+    const iconIdxMap = new Map();
     const catMap = new Map();
     const packed = [];
     let markedCount = 0;
@@ -2799,10 +2856,26 @@
         names.push(nm);
         nameIdx.set(nm, ni);
       }
+      const cleanIconUrl = (typeof p.icon_url === 'string' && p.icon_url.trim().startsWith('https://'))
+        ? p.icon_url.trim()
+        : '';
+      let ii = -1;
+      if (cleanIconUrl) {
+        ii = iconIdxMap.get(cleanIconUrl);
+        if (ii === undefined) {
+          ii = iconUrls.length;
+          iconUrls.push(cleanIconUrl);
+          iconIdxMap.set(cleanIconUrl, ii);
+        }
+      }
       const lid = Number.isFinite(p.label_id) ? p.label_id : 0;
       const catKey = lid !== 0 ? String(lid) : `0:${p.category || nm}`;
       if (!catMap.has(catKey)) {
-        catMap.set(catKey, { id: lid, name: p.category || nm, count: 0 });
+        const catObj = { id: lid, name: p.category || nm, count: 0 };
+        if (cleanIconUrl) catObj.icon_url = cleanIconUrl;
+        catMap.set(catKey, catObj);
+      } else if (cleanIconUrl && !catMap.get(catKey).icon_url) {
+        catMap.get(catKey).icon_url = cleanIconUrl;
       }
       catMap.get(catKey).count += 1;
       const floorId = (p.floor_id !== null && p.floor_id !== undefined && String(p.floor_id).trim() !== '' && String(p.floor_id).trim() !== '0')
@@ -2821,7 +2894,8 @@
         ni,
         isUg,
         iconSign,
-        zLevel
+        zLevel,
+        ii
       ]);
     }
     const firstId = packed.length > 0 ? packed[0][0] : '';
@@ -2846,6 +2920,7 @@
         user_initiated: Boolean(userInitiated),
         map_id: mapId,
         names,
+        icon_urls: iconUrls,
         categories: Array.from(catMap.values()).sort((a, b) => b.count - a.count || a.id - b.id),
         pins: packed
       }
@@ -3409,10 +3484,11 @@
       if (lastObservedNativeRouteId) {
         userClearedNativeRouteId = lastObservedNativeRouteId;
       }
+      closeProviderNativeRoute(getLiveContext());
       extRequest('/route', { method: 'POST', body: { action: 'clear' } })
         .then((resp) => {
           const res = resp && resp.ok ? resp.data : null;
-          handleRouteUpdatedEvent(res || { active: false });
+          handleRouteUpdatedEvent(res || { active: false }, { closeNative: true });
           showLocalizedToast('page.route.cleared', null, 'Web route stopped.');
         }).catch(() => {});
     });
@@ -3426,7 +3502,33 @@
     );
   }
 
+  function closeProviderNativeRoute(ctx) {
+    try {
+      if (ctx && typeof activeAdapter.closeNativeRoute === 'function') {
+        activeAdapter.closeNativeRoute(ctx);
+      }
+      if (document.body) {
+        document.body.classList.remove('gh-appsample-native-route');
+      }
+    } catch (e) {}
+    const stillActive = (ctx && typeof activeAdapter.getActiveNativeRoute === 'function')
+      ? activeAdapter.getActiveNativeRoute(ctx)
+      : null;
+    if (!stillActive) {
+      userClearedNativeRouteId = '';
+    } else if (stillActive.routeId) {
+      userClearedNativeRouteId = String(stillActive.routeId);
+    }
+    lastObservedNativeRouteId = '';
+    lastSyncedNativeRouteSig = '';
+    lastSyncedNativeFoundSig = '';
+    nativeRouteStopRawIds = [];
+  }
+
   function handleRouteUpdatedEvent(statusData, opts = {}) {
+    const hadActiveThisProvider = Boolean(
+      activeWebRoute && activeWebRoute.active && (!activeWebRoute.provider || activeWebRoute.provider === activeAdapter.id)
+    );
     activeWebRoute = (statusData && statusData.active) ? statusData : null;
     if (!activeWebRoute) {
       routeInspecting = false;
@@ -3434,6 +3536,9 @@
       renderRouteBar(null);
       if (activeTspRoute) drawRouteOverlaySvg(getLiveContext(), activeTspRoute, 'tsp');
       else clearRouteOverlaySvg();
+      if (hadActiveThisProvider || (opts && opts.closeNative)) {
+        closeProviderNativeRoute(getLiveContext());
+      }
       return;
     }
     renderRouteBar(activeWebRoute);
@@ -4317,7 +4422,8 @@
         handleRouteExportCommand();
         break;
       case 'GH_CMD_ROUTE_CLEAR':
-        handleRouteUpdatedEvent({ active: false });
+        closeProviderNativeRoute(getLiveContext());
+        handleRouteUpdatedEvent({ active: false }, { closeNative: true });
         break;
       case 'TSP_ROUTE_UPDATED': {
         const ctx = getLiveContext();

@@ -841,6 +841,101 @@ async function main() {
       fb905
     );
 
+    // (e) Stopping a route (#gh-route-bar .is-stop / GH_CMD_ROUTE_CLEAR) closes HoYoLAB native route drawer & cleans share params
+    const hlRouteStopRes = await page.eval(`(async () => {
+      const origHash = window.location.hash;
+      const el = document.querySelector('.mhy-game-gis');
+      const vm = el && el.__vue__;
+      const store = vm && vm.$store;
+      const prevRouteState = store && store.state ? store.state.routeState : undefined;
+      let closeClicks = 0;
+      const detail = document.createElement('div');
+      detail.className = 'route-detail';
+      const closeBtn = document.createElement('img');
+      closeBtn.className = 'route-detail__close';
+      closeBtn.addEventListener('click', () => {
+        closeClicks += 1;
+        detail.remove();
+      });
+      detail.appendChild(closeBtn);
+      try {
+        // Test 1: GH_CMD_ROUTE_CLEAR dismisses .route-detail and strips share_id / share_type=path
+        document.body.appendChild(detail);
+        if (window.history && window.history.replaceState) {
+          window.history.replaceState(null, '', '#/map/2?share_id=12345&share_type=path');
+        }
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'SERVER_EVENT',
+          data: {
+            type: 'ROUTE_UPDATED',
+            active: true,
+            provider: 'hoyolab',
+            title: 'Test Route',
+            map_id: 2,
+            active_section: 0,
+            section_count: 1,
+            section_done: 0,
+            section_total: 1,
+            active_edges: [],
+            active_stops: [{ id: '1', kind: 'collectible', lat: 0, lng: 0, collected: false }]
+          }
+        }, window.location.origin);
+        await new Promise((r) => setTimeout(r, 60));
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'GH_CMD_ROUTE_CLEAR'
+        }, window.location.origin);
+        await new Promise((r) => setTimeout(r, 80));
+        const cmdClosed = closeClicks === 1 && !document.querySelector('.route-detail') &&
+          !window.location.hash.includes('share_type=path') && !window.location.hash.includes('share_id=');
+
+        // Test 2: Clicking #gh-route-bar .is-stop also closes .route-detail cleanly
+        document.body.appendChild(detail);
+        window.postMessage({
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'SERVER_EVENT',
+          data: {
+            type: 'ROUTE_UPDATED',
+            active: true,
+            provider: 'hoyolab',
+            title: 'Test Route 2',
+            map_id: 2,
+            active_section: 0,
+            section_count: 1,
+            section_done: 0,
+            section_total: 1,
+            active_edges: [],
+            active_stops: [{ id: '2', kind: 'collectible', lat: 0, lng: 0, collected: false }]
+          }
+        }, window.location.origin);
+        await new Promise((r) => setTimeout(r, 60));
+        const stopBtn = document.querySelector('#gh-route-bar .is-stop');
+        if (stopBtn) stopBtn.click();
+        await new Promise((r) => setTimeout(r, 120));
+        const barClosed = Boolean(stopBtn) && closeClicks === 2 && !document.querySelector('.route-detail');
+        return { ok: cmdClosed && barClosed, cmdClosed, barClosed, closeClicks, hashAfter: window.location.hash };
+      } finally {
+        if (detail.parentNode) detail.remove();
+        if (store && store.state && prevRouteState !== undefined) {
+          try {
+            if (store._mutations && store._mutations.updateRouteState) store.commit('updateRouteState', prevRouteState);
+          } catch (e) {}
+        }
+        if (window.history && window.history.replaceState && window.location.hash !== origHash) {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search + origHash);
+        }
+      }
+    })()`);
+    check(
+      'HoYoLAB Stop Route / GH_CMD_ROUTE_CLEAR closes native .route-detail UI and cleans share hash params',
+      Boolean(hlRouteStopRes && hlRouteStopRes.ok),
+      hlRouteStopRes
+    );
+
     // Informational: >1 means Chromium stopped and restarted the worker during the run.
     console.log(`[info] extension service worker started ${swStarts} time(s); app mock attached each time`);
   } finally {

@@ -537,6 +537,7 @@ function buildAppSampleHtml(fixture) {
         if (titleP) titleP.textContent = (m && (m.title || (fx.messages && fx.messages.markers && fx.messages.markers[m.type]))) || String(markerId);
       };
 
+      let applyRoutesCalls = 0;
       const mapSync = {
         adapter,
         deps: {
@@ -561,6 +562,9 @@ function buildAppSampleHtml(fixture) {
         },
         applyPopup: () => {
           renderInfoWindow(state.popupOpen ? state.selectedId : null);
+        },
+        applyRoutes: () => {
+          applyRoutesCalls += 1;
         }
       };
 
@@ -593,7 +597,10 @@ function buildAppSampleHtml(fixture) {
           return: null
         }
       };
-      window.__ghFixtureHandles = { map, store, catalog, progress, adapter, mapSync, overlayCalls, renderInfoWindow };
+      window.__ghFixtureHandles = {
+        map, store, catalog, progress, adapter, mapSync, overlayCalls, renderInfoWindow,
+        getApplyRoutesCalls: () => applyRoutesCalls
+      };
     })();
   </script>
   <script src="/__gh/i18n.js"></script>
@@ -920,14 +927,16 @@ async function main() {
         return { ok: false, reason: 'missing __GH_REGISTER_MAP_PROVIDER__ or __GH_MAP_PROVIDERS__' };
       }
       const hasBuiltins = map.has('kongying') && map.has('appsample');
+      const hasCloseHook = typeof map.get('appsample')?.closeNativeRoute === 'function' &&
+        typeof map.get('kongying')?.closeNativeRoute === 'function';
       const rejectNull = fn(null) === false;
       const rejectMissingId = fn({ matchesLocation: () => false }) === false;
       const rejectMissingMatch = fn({ id: 'bad_custom' }) === false;
-      const acceptValid = fn({ id: 'CustomTest', matchesLocation: () => false }) === true && map.has('customtest');
+      const acceptValid = fn({ id: 'CustomTest', matchesLocation: () => false, closeNativeRoute: () => true }) === true && map.has('customtest');
       map.delete('customtest');
       return {
-        ok: hasBuiltins && rejectNull && rejectMissingId && rejectMissingMatch && acceptValid,
-        hasBuiltins, rejectNull, rejectMissingId, rejectMissingMatch, acceptValid
+        ok: hasBuiltins && hasCloseHook && rejectNull && rejectMissingId && rejectMissingMatch && acceptValid,
+        hasBuiltins, hasCloseHook, rejectNull, rejectMissingId, rejectMissingMatch, acceptValid
       };
     })()`);
     record('provider_sdk_registration', regRes.ok, JSON.stringify(regRes));
@@ -1130,21 +1139,26 @@ async function main() {
       const CT = window.GHCoordTransform;
       const tf = CT.getTransform('appsample', 2);
 
-      // Part 1: verify canonical 10-element tuple columns on existing /lan_pins snapshot
+      // Part 1: verify canonical 11-element tuple columns + deduplicated icon_urls on existing /lan_pins snapshot
       const lanReqs0 = window.__ghRequests.filter((r) => r.path === '/lan_pins');
       const last0 = lanReqs0[lanReqs0.length - 1] && lanReqs0[lanReqs0.length - 1].body;
       const row301 = last0 && Array.isArray(last0.pins) ? last0.pins.find((r) => r[0] === 'appsample:301') : null;
       const row20413 = last0 && Array.isArray(last0.pins) ? last0.pins.find((r) => r[0] === 'appsample:20413') : null;
+      const iconUrls0 = last0 && Array.isArray(last0.icon_urls) ? last0.icon_urls : [];
       const schemaOk = Boolean(
         last0 &&
-        row301 && row301.length === 10 &&
+        row301 && row301.length === 11 &&
         row301[3] === 5 && row301[4] === null && row301[5] === 0 &&
         last0.names[row301[6]] === 'Anemoculus' &&
         row301[7] === 0 && row301[8] === 0 && row301[9] === 0 &&
-        row20413 && row20413.length === 10 &&
+        typeof row301[10] === 'number' && row301[10] >= 0 &&
+        String(iconUrls0[row301[10]] || '').startsWith('https://') &&
+        row20413 && row20413.length === 11 &&
         row20413[3] === 111 && row20413[4] === '10' && row20413[5] === 0 &&
         last0.names[row20413[6]] === 'Book' &&
-        row20413[7] === 1 && row20413[8] === 1 && row20413[9] === 0
+        row20413[7] === 1 && row20413[8] === 1 && row20413[9] === 0 &&
+        typeof row20413[10] === 'number' && row20413[10] >= 0 &&
+        String(iconUrls0[row20413[10]] || '').startsWith('https://')
       );
 
       // Part 2: reproduce shiinro's AppSample >2000 marker truncation (2200 Mondstadt o17 + 1900 marked Snezhnaya + 5 tail uncollected Snezhnaya)
@@ -2036,27 +2050,38 @@ async function main() {
         syncMarkedReq.body.marked_ids.includes('appsample:' + cols[0].id)
       );
 
-      // Clicking Stop on route bar clears desktop route and suppresses auto-reload while shownRouteId stays active
+      // Clicking Stop on route bar clears desktop route AND closes AppSample's native route UI
       const reqStopStart = window.__ghRequests.length;
+      const applyBeforeStop = h.getApplyRoutesCalls();
       bar?.querySelector('.is-stop')?.click();
       await new Promise((r) => setTimeout(r, 120));
       const stopClearReq = window.__ghRequests.slice(reqStopStart).find((r) => r.path === '/route' && r.body && r.body.action === 'clear');
       await window.__GH_BRIDGE__.syncNativeRoute?.();
       const reloadedAfterStop = window.__ghRequests.slice(reqStopStart).some((r) => r.path === '/route' && r.body && r.body.action === 'load');
-      const stopOk = Boolean(stopClearReq && !reloadedAfterStop && !document.getElementById('gh-route-bar'));
+      const stopOk = Boolean(
+        stopClearReq &&
+        !reloadedAfterStop &&
+        !document.getElementById('gh-route-bar') &&
+        h.store.getState().shownRouteId === null &&
+        h.getApplyRoutesCalls() > applyBeforeStop &&
+        !document.body.classList.contains('gh-appsample-native-route')
+      );
 
-      // Re-selecting or hiding via shownRouteId=null cleans up body class and clears if active again
+      // Re-selecting reloads the route, and GH_CMD_ROUTE_CLEAR (Popup Stop) also closes the native AppSample route UI
       const reqHideStart = window.__ghRequests.length;
-      h.store.setState({ shownRouteId: null });
-      await new Promise((r) => setTimeout(r, 80));
       h.store.setState({ shownRouteId: '100000076' });
       await new Promise((r) => setTimeout(r, 120));
       const reselectedLoad = window.__ghRequests.slice(reqHideStart).some((r) => r.path === '/route' && r.body && r.body.action === 'load');
-      const reqHide2Start = window.__ghRequests.length;
-      h.store.setState({ shownRouteId: null });
+      const applyBeforeCmdClear = h.getApplyRoutesCalls();
+      window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'GH_CMD_ROUTE_CLEAR' }, window.location.origin);
       await new Promise((r) => setTimeout(r, 120));
-      const hideClear = window.__ghRequests.slice(reqHide2Start).some((r) => r.path === '/route' && r.body && r.body.action === 'clear');
-      const hideOk = Boolean(reselectedLoad && hideClear && !document.body.classList.contains('gh-appsample-native-route'));
+      const hideOk = Boolean(
+        reselectedLoad &&
+        h.store.getState().shownRouteId === null &&
+        h.getApplyRoutesCalls() > applyBeforeCmdClear &&
+        !document.getElementById('gh-route-bar') &&
+        !document.body.classList.contains('gh-appsample-native-route')
+      );
 
       return {
         ok: loadOk && noRouteNavBtn && noSnapOnFarM && reattachedOk && markSyncOk && stopOk && hideOk,
@@ -2170,7 +2195,7 @@ async function main() {
         rows.length === 6 &&
         rows.every((r) =>
           Array.isArray(r) &&
-          r.length === 10 &&
+          r.length === 11 &&
           typeof r[0] === 'string' && r[0].startsWith('kongying:') &&
           typeof r[1] === 'number' && typeof r[2] === 'number' &&
           typeof r[3] === 'number' &&
@@ -2178,7 +2203,9 @@ async function main() {
           (r[5] === 0 || r[5] === 1) &&
           typeof r[6] === 'number' && typeof last.names[r[6]] === 'string' && last.names[r[6]].length > 0 &&
           (r[7] === 0 || r[7] === 1) &&
-          typeof r[8] === 'number' && typeof r[9] === 'number'
+          typeof r[8] === 'number' && typeof r[9] === 'number' &&
+          typeof r[10] === 'number' &&
+          Array.isArray(last.icon_urls)
         ) &&
         row1288 && row1288[4] === null && row1288[7] === 0 && row1288[8] === 0
       );
@@ -2638,9 +2665,34 @@ async function main() {
         h.bxLayers.splice(0, h.bxLayers.length, ...savedBx);
       }
 
+      // 6. Kongying iconUrl extraction packs icon_urls + row[10] in /lan_pins
+      let kyIconUrlOk = false;
+      h.bxLayers.push({
+        options: {
+          data: { id: 888001, markerTitle: 'Ky Icon Chest', position: '1320,-3605', hiddenFlag: 0 },
+          icon: { options: { iconUrl: 'https://assets.yuanshen.site/icons/26.png' } }
+        },
+        getLatLng: () => ({ lat: 1320, lng: -3605 })
+      });
+      try {
+        const lanIconStart = window.__ghRequests.length;
+        window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'GH_CMD_REFRESH_PINS' }, window.location.origin);
+        await new Promise((r) => setTimeout(r, 100));
+        const lanIconReq = window.__ghRequests.slice(lanIconStart).filter((r) => r.path === '/lan_pins').slice(-1)[0]?.body;
+        const iconUrls = Array.isArray(lanIconReq?.icon_urls) ? lanIconReq.icon_urls : [];
+        const kyRow = Array.isArray(lanIconReq?.pins) ? lanIconReq.pins.find((r) => r[0] === 'kongying:888001') : null;
+        kyIconUrlOk = Boolean(
+          kyRow &&
+          typeof kyRow[10] === 'number' && kyRow[10] >= 0 &&
+          iconUrls[kyRow[10]] === 'https://assets.yuanshen.site/icons/26.png'
+        );
+      } finally {
+        h.bxLayers.pop();
+      }
+
       return {
-        ok: catOk && subscribeOk && syncMarkedOk && ugPopupOk && capOk,
-        catOk, subscribeOk, syncMarkedOk, ugPopupOk, capOk,
+        ok: catOk && subscribeOk && syncMarkedOk && ugPopupOk && capOk && kyIconUrlOk,
+        catOk, subscribeOk, syncMarkedOk, ugPopupOk, capOk, kyIconUrlOk,
         cats0
       };
     })()`);

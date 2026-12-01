@@ -97,6 +97,8 @@ pub struct RouteStop {
     pub note: String,
     pub img_url: String,
     pub video_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -788,6 +790,7 @@ fn parse_raw_point_node(
     let note = opt_str(obj.get("content").or_else(|| obj.get("description"))).unwrap_or_default();
     let img_url = opt_str(obj.get("img").or_else(|| obj.get("image_url"))).unwrap_or_default();
     let video_url = opt_str(obj.get("video")).unwrap_or_default();
+    let icon_url = opt_str(obj.get("icon_url")).unwrap_or_default();
 
     Some(RawPointNode {
         key: format!("{point_type}:{bare_id}"),
@@ -805,6 +808,7 @@ fn parse_raw_point_node(
             note,
             img_url,
             video_url,
+            icon_url,
         },
     })
 }

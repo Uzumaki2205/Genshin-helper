@@ -7,8 +7,8 @@
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.8.4';
-    const SCRIPT_BUILD = '5.8.4-r1';
+    const SCRIPT_VERSION = 'v5.8.5';
+    const SCRIPT_BUILD = '5.8.5-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -128,6 +128,7 @@
     let routeDetailTimers = [];
     let routeHashChangeHandler = null;
     let lastObservedRouteDomFp = '';
+    let suppressNativeRouteCloseClick = false;
     let cachedMarkerIndexSrc = null;
     let cachedMarkerIndexLen = -1;
     let cachedMarkerByMarker = null;
@@ -212,6 +213,7 @@
     // in-game Mini-HUD would otherwise show a generic "Map Pin" for every target.
     const labelNamesByKey = new Map();
     const labelParentByKey = new Map();
+    const labelIconsByKey = new Map();
     const labelFetchInFlight = new Map();
     const hookedMarkStores = new WeakSet();
     const hookedPopupMaps = new WeakSet();
@@ -6402,6 +6404,7 @@
             .then((env) => {
                 const names = new Map();
                 const parents = new Map();
+                const icons = new Map();
                 const walk = (arr, parentId = null) => {
                     if (!Array.isArray(arr)) return;
                     for (const l of arr) {
@@ -6409,6 +6412,9 @@
                         if (l.id !== undefined && l.id !== null) {
                             if (l.name) {
                                 names.set(String(l.id), String(l.name).trim());
+                            }
+                            if (typeof l.icon === 'string' && l.icon.trim().startsWith('https://')) {
+                                icons.set(String(l.id), l.icon.trim());
                             }
                             if (parentId !== null && parentId !== undefined) {
                                 parents.set(String(l.id), Number(parentId));
@@ -6421,6 +6427,7 @@
                 if (names.size > 0) {
                     labelNamesByKey.set(key, names);
                     labelParentByKey.set(key, parents);
+                    labelIconsByKey.set(key, icons);
                     // Re-push so the in-game HUD swaps generic titles for real category names
                     if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
                         pushNearbyPinsToServer(
@@ -6461,6 +6468,13 @@
         }
         const pid = parents.get(String(labelId));
         return (pid !== undefined && pid !== null && Number.isFinite(Number(pid))) ? Number(pid) : null;
+    }
+
+    function _labelIconFor(labelId, mapId = null) {
+        if (labelId === null || labelId === undefined) return '';
+        const mid = (mapId !== null && mapId !== undefined && !isNaN(Number(mapId))) ? parseInt(mapId, 10) : getCurrentWebMapId();
+        const icons = labelIconsByKey.get(_labelCacheKey(mid));
+        return (icons && icons.get(String(labelId))) || '';
     }
 
     function _resolveRichPinItem(item, markerObj, lookup) {
@@ -6521,12 +6535,18 @@
             : null;
         const labelName = String(raw.label_name || raw.labelName || (cfg && cfg.name) || _labelNameFor(labelId) || '').trim();
         const name = String(raw.name || raw.title || opts.title || opts.name || labelName || tr('page.sync.default_pin_title')).trim();
+        const rawIconUrl = String(
+            raw.icon_url || raw.icon || (cfg && (cfg.icon_url || cfg.icon)) ||
+            (opts.icon && opts.icon.options && opts.icon.options.iconUrl) ||
+            _labelIconFor(labelId) || ''
+        ).trim();
         return {
             raw,
             id,
             name,
             labelName,
             labelId,
+            iconUrl: rawIconUrl.startsWith('https://') ? rawIconUrl : '',
             parentLabelId,
             floorId,
             floorName,
@@ -6925,6 +6945,7 @@
                     lng: Number(ll.lng.toFixed(2)),
                     labelId: Number.isFinite(lid) ? lid : 0,
                     labelName: lname,
+                    iconUrl: (meta.iconUrl && meta.iconUrl.startsWith('https://')) ? meta.iconUrl : '',
                     floorId: fid,
                     marked,
                     name: String(meta.name || lname || ''),
@@ -6949,6 +6970,8 @@
             let markedCount = 0;
             const names = [];
             const nameIdxMap = new Map();
+            const iconUrls = [];
+            const iconIdxMap = new Map();
             const catMap = new Map();
             const pins = new Array(entries.length);
 
@@ -6961,13 +6984,25 @@
                     names.push(e.name);
                     nameIdxMap.set(e.name, nIdx);
                 }
+                let iIdx = -1;
+                if (e.iconUrl) {
+                    iIdx = iconIdxMap.get(e.iconUrl);
+                    if (iIdx === undefined) {
+                        iIdx = iconUrls.length;
+                        iconUrls.push(e.iconUrl);
+                        iconIdxMap.set(e.iconUrl, iIdx);
+                    }
+                }
                 const c = catMap.get(e.labelId);
                 if (c) {
                     c.count++;
+                    if (!c.icon_url && e.iconUrl) c.icon_url = e.iconUrl;
                 } else {
-                    catMap.set(e.labelId, { id: e.labelId, name: e.labelName || String(e.labelId), count: 1 });
+                    const catObj = { id: e.labelId, name: e.labelName || String(e.labelId), count: 1 };
+                    if (e.iconUrl) catObj.icon_url = e.iconUrl;
+                    catMap.set(e.labelId, catObj);
                 }
-                pins[i] = [e.id, e.lat, e.lng, e.labelId, e.floorId, e.marked, nIdx, e.isUg, e.iconSign, e.zLevel];
+                pins[i] = [e.id, e.lat, e.lng, e.labelId, e.floorId, e.marked, nIdx, e.isUg, e.iconSign, e.zLevel, iIdx];
             }
 
             const firstId = entries.length > 0 ? entries[0].id : '';
@@ -6991,6 +7026,7 @@
                     user_initiated: Boolean(userInitiated || force),
                     map_id: resolvedMapId,
                     names,
+                    icon_urls: iconUrls,
                     categories,
                     pins
                 }
@@ -7817,9 +7853,10 @@
         stopBtn.addEventListener('click', () => {
             userClearedRouteSig = lastSyncedRouteSig || '__manual_stop__';
             _clearPendingRouteLoad();
+            closeNativeRouteUi();
             extRequest('/route', { method: 'POST', body: { action: 'clear' } })
                 .then((res) => {
-                    handleRouteUpdatedEvent(res || { active: false });
+                    handleRouteUpdatedEvent(res || { active: false }, { closeNative: true });
                     setLog(tr('page.route.cleared'), '#94a3b8');
                 })
                 .catch(() => {});
@@ -7882,12 +7919,91 @@
         return false;
     }
 
+    function closeNativeRouteUi() {
+        let closedAny = false;
+        try {
+            suppressNativeRouteCloseClick = true;
+            setTimeout(() => { suppressNativeRouteCloseClick = false; }, 120);
+
+            const closeBtn = document.querySelector('img.route-detail__close, .route-detail__close');
+            if (closeBtn && typeof closeBtn.click === 'function') {
+                closeBtn.click();
+                closedAny = true;
+            }
+
+            const ctx = findMapContext();
+            const store = (ctx && ctx.vm && ctx.vm.$store) ||
+                (document.querySelector('.mhy-game-gis')?.__vue__?.$store) ||
+                (document.querySelector('#root')?.__vue__?.$store) ||
+                (document.querySelector('#app')?.__vue__?.$store) ||
+                null;
+            if (store && store.state) {
+                const muts = store._mutations || {};
+                const hadDetail = Boolean(store.state.routeDetail);
+                const hadState = Boolean(store.state.routeState);
+                const hadList = Boolean(store.state.routeListShow);
+                if (hadDetail || hadState || hadList) {
+                    closedAny = true;
+                }
+                if (hadDetail && typeof muts.updateRouteDetail !== 'undefined') {
+                    try { store.commit('updateRouteDetail', null); } catch (e) {}
+                }
+                if (hadState && typeof muts.updateRouteState !== 'undefined') {
+                    try { store.commit('updateRouteState', null); } catch (e) {}
+                }
+                if (hadList && typeof muts.updateRouteListShow !== 'undefined') {
+                    try { store.commit('updateRouteListShow', false); } catch (e) {}
+                }
+            }
+
+            if (!closedAny) {
+                const listCloseBtn = document.querySelector('.route-list__close, .route-panel__close');
+                if (listCloseBtn && typeof listCloseBtn.click === 'function') {
+                    listCloseBtn.click();
+                    closedAny = true;
+                }
+            }
+
+            if (window.location && typeof window.location.hash === 'string') {
+                const hash = window.location.hash;
+                if (hash.includes('share_type=path') || (closedAny && (hash.includes('share_id=') || hash.includes('path_id=')))) {
+                    const qIdx = hash.indexOf('?');
+                    if (qIdx >= 0) {
+                        const baseHash = hash.slice(0, qIdx);
+                        const params = new URLSearchParams(hash.slice(qIdx + 1));
+                        let changed = false;
+                        for (const k of ['share_id', 'share_type', 'path_id']) {
+                            if (params.has(k)) {
+                                params.delete(k);
+                                changed = true;
+                            }
+                        }
+                        if (changed && window.history && typeof window.history.replaceState === 'function') {
+                            const qs = params.toString();
+                            const nextUrl = `${window.location.pathname}${window.location.search}${baseHash}${qs ? '?' + qs : ''}`;
+                            window.history.replaceState(null, '', nextUrl);
+                        }
+                    }
+                }
+            }
+        } catch (e) {}
+        lastObservedRouteDomFp = '';
+        routeInspecting = false;
+        return closedAny;
+    }
+
     function handleRouteUpdatedEvent(statusData, opts = {}) {
+        const hadActiveHoyolabRoute = Boolean(
+            activeWebRoute && activeWebRoute.active && (!activeWebRoute.provider || activeWebRoute.provider === 'hoyolab')
+        );
         activeWebRoute = (statusData && statusData.active) ? statusData : null;
         if (!activeWebRoute) {
             routeInspecting = false;
             renderRouteBar(null);
             clearTspRouteFromMap();
+            if (hadActiveHoyolabRoute || (opts && opts.closeNative)) {
+                closeNativeRouteUi();
+            }
             return;
         }
         renderRouteBar(activeWebRoute);
@@ -8567,7 +8683,9 @@
                 if (!target || typeof target.closest !== 'function') return;
                 if (target.closest('img.route-detail__close, .route-detail__close')) {
                     routeInspecting = false;
-                    userClearedRouteSig = '';
+                    if (!suppressNativeRouteCloseClick) {
+                        userClearedRouteSig = '';
+                    }
                     lastObservedRouteDomFp = '';
                     if (activeWebRoute) renderRouteBar(activeWebRoute);
                     return;
@@ -8690,7 +8808,8 @@
         } else if (cmd === 'GH_CMD_ROUTE_CLEAR') {
             userClearedRouteSig = lastSyncedRouteSig || '__manual_stop__';
             _clearPendingRouteLoad();
-            handleRouteUpdatedEvent({ active: false });
+            closeNativeRouteUi();
+            handleRouteUpdatedEvent({ active: false }, { closeNative: true });
         } else if (cmd === 'GH_CMD_REFRESH_PINS') {
             const midNow = getCurrentWebMapId();
             const c = findMapContext();

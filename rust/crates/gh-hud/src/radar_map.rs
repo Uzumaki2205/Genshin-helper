@@ -79,6 +79,7 @@ pub struct RadarPin {
     pub lat: f64,
     pub lng: f64,
     pub label_id: i32,
+    pub icon_url: Option<String>,
     pub floor_id: Option<String>,
     pub marked: bool,
     pub is_underground: bool,
@@ -158,6 +159,9 @@ pub trait RadarAssetSource: Send + Sync + 'static {
     fn prefetch_color_tiles_async(&self, map_id: i32, tiles: &[(i32, i32, i32)]);
     fn get_ug_overlay_bytes(&self, map_id: i32, group_id: i32, floor_id: i32) -> Option<Vec<u8>>;
     fn get_icon_bytes_or_request(&self, map_id: i32, label_id: i32) -> Option<Vec<u8>>;
+    fn get_icon_url_bytes_or_request(&self, _url: &str) -> Option<Vec<u8>> {
+        None
+    }
     fn get_marker_ui_asset_or_request(&self, _key: &str) -> Option<Vec<u8>> {
         None
     }
@@ -374,13 +378,13 @@ pub fn underground_overlay_screen_box(
 // Bounded Premultiplied Pixmap LRU & Async Background Decoder
 // ---------------------------------------------------------------------------
 
-struct LruMap<K: Eq + std::hash::Hash + Copy, V> {
+struct LruMap<K: Eq + std::hash::Hash + Clone, V> {
     cap: usize,
     entries: HashMap<K, V>,
     order: VecDeque<K>,
 }
 
-impl<K: Eq + std::hash::Hash + Copy, V: Clone> LruMap<K, V> {
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruMap<K, V> {
     fn new(cap: usize) -> Self {
         Self {
             cap: cap.max(1),
@@ -394,7 +398,7 @@ impl<K: Eq + std::hash::Hash + Copy, V: Clone> LruMap<K, V> {
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
         }
-        self.order.push_back(*key);
+        self.order.push_back(key.clone());
         Some(val)
     }
 
@@ -406,7 +410,7 @@ impl<K: Eq + std::hash::Hash + Copy, V: Clone> LruMap<K, V> {
         if let Some(pos) = self.order.iter().position(|k| k == &key) {
             self.order.remove(pos);
         }
-        self.entries.insert(key, value);
+        self.entries.insert(key.clone(), value);
         self.order.push_back(key);
         while self.entries.len() > self.cap {
             if let Some(evicted) = self.order.pop_front() {
@@ -469,16 +473,22 @@ impl MarkerUiKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum IconKey {
+    Label(i32, i32),
+    Url(String),
+}
+
 struct DecodedAssetBank {
     tiles: LruMap<(i32, i32, i32, i32), Arc<Pixmap>>,
-    icons: LruMap<(i32, i32), Arc<Pixmap>>,
+    icons: LruMap<IconKey, Arc<Pixmap>>,
     ui_sprites: HashMap<MarkerUiKind, Arc<Pixmap>>,
     ug: LruMap<(i32, i32, i32), Arc<Pixmap>>,
     pending_tiles: HashSet<(i32, i32, i32, i32)>,
-    pending_icons: HashSet<(i32, i32)>,
+    pending_icons: HashSet<IconKey>,
     pending_ui: HashSet<MarkerUiKind>,
     pending_ug: HashSet<(i32, i32, i32)>,
-    icon_miss_gen: HashMap<(i32, i32), u64>,
+    icon_miss_gen: HashMap<IconKey, u64>,
     ui_miss_gen: HashMap<MarkerUiKind, u64>,
 }
 
@@ -514,7 +524,7 @@ impl DecodedAssetBank {
 
 enum DecodeReq {
     Tile(i32, i32, i32, i32),
-    Icon(i32, i32, u64),
+    Icon(IconKey, u64),
     UiSprite(MarkerUiKind, u64),
     Ug(i32, i32, i32),
     Shutdown,
@@ -674,21 +684,30 @@ impl RadarUiState {
         }
     }
 
-    fn queue_icon_decode(&self, map_id: i32, label_id: i32, icon_gen: u64) {
-        if label_id <= 0 {
+    fn queue_icon_decode(&self, key: IconKey, icon_gen: u64) {
+        if let IconKey::Label(_, lid) = &key
+            && *lid <= 0
+        {
             return;
         }
-        let key = (map_id, label_id);
+        if let IconKey::Url(url) = &key
+            && url.trim().is_empty()
+        {
+            return;
+        }
         if self.sync_decode {
             let skip = {
                 let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
                 b.icons.contains(&key) || b.icon_miss_gen.get(&key).copied() == Some(icon_gen)
             };
             if !skip {
-                let decoded = self
-                    .assets
-                    .get_icon_bytes_or_request(map_id, label_id)
-                    .and_then(|bytes| decode_image_bytes_to_pixmap(&bytes));
+                let raw_bytes = match &key {
+                    IconKey::Label(map_id, label_id) => {
+                        self.assets.get_icon_bytes_or_request(*map_id, *label_id)
+                    }
+                    IconKey::Url(url) => self.assets.get_icon_url_bytes_or_request(url),
+                };
+                let decoded = raw_bytes.and_then(|bytes| decode_circular_category_icon(&bytes));
                 let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pm) = decoded {
                     b.icon_miss_gen.remove(&key);
@@ -708,19 +727,58 @@ impl RadarUiState {
             {
                 false
             } else {
-                b.pending_icons.insert(key);
+                b.pending_icons.insert(key.clone());
                 true
             }
         };
         if should_send
             && self
                 .decode_tx
-                .try_send(DecodeReq::Icon(map_id, label_id, icon_gen))
+                .try_send(DecodeReq::Icon(key.clone(), icon_gen))
                 .is_err()
         {
             let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             b.pending_icons.remove(&key);
         }
+    }
+
+    fn resolve_pin_icon(
+        &self,
+        map_id: i32,
+        label_id: i32,
+        icon_url: Option<&str>,
+        cur_icon_gen: u64,
+    ) -> Option<Arc<Pixmap>> {
+        let mut queue_keys: [Option<IconKey>; 2] = [None, None];
+        let cached = {
+            let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+            let label_key = (label_id > 0).then_some(IconKey::Label(map_id, label_id));
+            if let Some(ref lk) = label_key {
+                if let Some(pm) = b.icons.get(lk) {
+                    return Some(pm);
+                }
+                if b.icon_miss_gen.get(lk).copied() != Some(cur_icon_gen) {
+                    queue_keys[0] = Some(lk.clone());
+                }
+            }
+            if let Some(url) = icon_url.map(str::trim).filter(|u| !u.is_empty()) {
+                let uk = IconKey::Url(url.to_owned());
+                if let Some(pm) = b.icons.get(&uk) {
+                    return Some(pm);
+                }
+                let label_missed = label_key
+                    .as_ref()
+                    .is_none_or(|lk| b.icon_miss_gen.get(lk).copied() == Some(cur_icon_gen));
+                if label_missed && b.icon_miss_gen.get(&uk).copied() != Some(cur_icon_gen) {
+                    queue_keys[1] = Some(uk);
+                }
+            }
+            None
+        };
+        for key in queue_keys.into_iter().flatten() {
+            self.queue_icon_decode(key, cur_icon_gen);
+        }
+        cached
     }
 
     fn ensure_ui_sprites_queued(&self, icon_gen: u64) {
@@ -1535,13 +1593,7 @@ impl RadarUiState {
                         _ => true,
                     }
                 };
-                let wp_icon = {
-                    let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                    b.icons.get(&(scene.map_id, wp.label_id))
-                };
-                if wp_icon.is_none() {
-                    self.queue_icon_decode(scene.map_id, wp.label_id, cur_icon_gen);
-                }
+                let wp_icon = self.resolve_pin_icon(scene.map_id, wp.label_id, None, cur_icon_gen);
                 let eff_sign = if wp.icon_sign != 0 {
                     wp.icon_sign
                 } else if wp_is_ug && wp.z_level == 0 {
@@ -1568,13 +1620,7 @@ impl RadarUiState {
             for (wp, sx, sy, _, accent) in deferred_wps {
                 let wp_fid = wp.point_group.as_ref().and_then(|pg| pg.floor_id).filter(|&f| f != 0);
                 let wp_is_ug = wp.z_level != 0 || wp.icon_sign != 0 || wp_fid.is_some();
-                let wp_icon = {
-                    let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                    b.icons.get(&(scene.map_id, wp.label_id))
-                };
-                if wp_icon.is_none() {
-                    self.queue_icon_decode(scene.map_id, wp.label_id, cur_icon_gen);
-                }
+                let wp_icon = self.resolve_pin_icon(scene.map_id, wp.label_id, None, cur_icon_gen);
                 let eff_sign = if wp.icon_sign != 0 {
                     wp.icon_sign
                 } else if wp_is_ug && wp.z_level == 0 {
@@ -1642,18 +1688,12 @@ impl RadarUiState {
                     .target
                     .as_ref()
                     .is_some_and(|t| t.is_locked || t.is_route_stop);
-            let icon_pm = if pin.label_id > 0 {
-                let cached = {
-                    let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
-                    b.icons.get(&(scene.map_id, pin.label_id))
-                };
-                if cached.is_none() {
-                    self.queue_icon_decode(scene.map_id, pin.label_id, cur_icon_gen);
-                }
-                cached
-            } else {
-                None
-            };
+            let icon_pm = self.resolve_pin_icon(
+                scene.map_id,
+                pin.label_id,
+                pin.icon_url.as_deref(),
+                cur_icon_gen,
+            );
             let eff_sign = if pin.icon_sign != 0 {
                 pin.icon_sign
             } else if pin.is_underground && pin.z_level == 0 {
@@ -1691,9 +1731,9 @@ impl RadarUiState {
                 opacity,
                 self.clip_mask.as_ref(),
             );
-            // Custom route stops without a HoYoLAB label_id get a crisp accent center dot inside the pin head.
-            if pin.label_id <= 0
-                && icon_pm.is_none()
+            // Any pin whose category icon is still loading, unavailable, or lacks a label_id gets
+            // a crisp center dot inside the pin head so heads never appear blank.
+            if icon_pm.is_none()
                 && let Some(dot) = PathBuilder::from_circle(sx, sy - 19.85 * scale, 6.2 * scale)
             {
                 let mut dp = Paint {
@@ -2197,19 +2237,24 @@ impl RadarMapController {
                                 let _ = host_dec.post_message(WM_APP_RADAR_ASSET_READY, 0, 0);
                             }
                         }
-                        DecodeReq::Icon(mid, lid, req_gen) => {
-                            let decoded = assets_dec
-                                .get_icon_bytes_or_request(mid, lid)
+                        DecodeReq::Icon(key, req_gen) => {
+                            let raw_bytes = match &key {
+                                IconKey::Label(mid, lid) => {
+                                    assets_dec.get_icon_bytes_or_request(*mid, *lid)
+                                }
+                                IconKey::Url(url) => assets_dec.get_icon_url_bytes_or_request(url),
+                            };
+                            let decoded = raw_bytes
                                 .and_then(|b| decode_circular_category_icon(&b));
                             let mut b = bank_dec.lock().unwrap_or_else(|e| e.into_inner());
-                            b.pending_icons.remove(&(mid, lid));
+                            b.pending_icons.remove(&key);
                             if let Some(pm) = decoded {
-                                b.icon_miss_gen.remove(&(mid, lid));
-                                b.icons.insert((mid, lid), pm);
+                                b.icon_miss_gen.remove(&key);
+                                b.icons.insert(key, pm);
                                 drop(b);
                                 let _ = host_dec.post_message(WM_APP_RADAR_ASSET_READY, 0, 0);
                             } else {
-                                b.icon_miss_gen.insert((mid, lid), req_gen);
+                                b.icon_miss_gen.insert(key, req_gen);
                             }
                         }
                         DecodeReq::UiSprite(kind, req_gen) => {
@@ -3016,6 +3061,20 @@ pub fn parse_radar_pins_payload(val: &serde_json::Value) -> (i32, Vec<RadarPin>)
         .get("map_id")
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(2) as i32;
+    let icon_urls: Vec<Option<String>> = val
+        .get("icon_urls")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("https://"))
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let Some(arr) = val.get("pins").and_then(serde_json::Value::as_array) else {
         return (map_id, Vec::new());
     };
@@ -3059,11 +3118,22 @@ pub fn parse_radar_pins_payload(val: &serde_json::Value) -> (i32, Vec<RadarPin>)
             .and_then(serde_json::Value::as_i64)
             .map(|v| v as i32)
             .unwrap_or(0);
+        let icon_url = match row.get(10) {
+            Some(serde_json::Value::Number(n)) => n
+                .as_i64()
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|idx| icon_urls.get(idx).cloned().flatten()),
+            Some(serde_json::Value::String(s)) if s.trim().starts_with("https://") => {
+                Some(s.trim().to_owned())
+            }
+            _ => None,
+        };
         out.push(RadarPin {
             id,
             lat,
             lng,
             label_id,
+            icon_url,
             floor_id,
             marked,
             is_underground,
@@ -3167,8 +3237,21 @@ mod tests {
         fn get_ug_overlay_bytes(&self, _m: i32, _g: i32, _f: i32) -> Option<Vec<u8>> {
             Some(self.tile_png.clone())
         }
-        fn get_icon_bytes_or_request(&self, _m: i32, _lid: i32) -> Option<Vec<u8>> {
-            Some(self.icon_png.clone())
+        fn get_icon_bytes_or_request(&self, _m: i32, lid: i32) -> Option<Vec<u8>> {
+            if lid == 9999 {
+                None
+            } else {
+                Some(self.icon_png.clone())
+            }
+        }
+        fn get_icon_url_bytes_or_request(&self, url: &str) -> Option<Vec<u8>> {
+            if url.starts_with("https://assets.yuanshen.site/")
+                || url.starts_with("https://game-cdn.appsample.com/")
+            {
+                Some(self.icon_png.clone())
+            } else {
+                None
+            }
         }
         fn get_marker_ui_asset_or_request(&self, _key: &str) -> Option<Vec<u8>> {
             Some(self.icon_png.clone())
@@ -3340,6 +3423,7 @@ mod tests {
                 lat: -10.0,
                 lng: 30.0,
                 label_id: 17,
+                icon_url: None,
                 floor_id: Some("501".to_owned()),
                 marked: false,
                 is_underground: true,
@@ -3741,6 +3825,7 @@ mod tests {
                 lat: 0.0,
                 lng: 3.0,
                 label_id: 17,
+                icon_url: None,
                 floor_id: None,
                 marked: false,
                 is_underground: false,
@@ -3768,5 +3853,68 @@ mod tests {
             .render_scene_rgba(&scene, 420, 300, RADAR_ZOOM_MAX, false)
             .expect("underground radar render at max zoom");
         assert!(rgba_ug.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn parse_radar_pins_reads_icon_urls_and_renders_provider_and_fallback_icons() {
+        let payload = serde_json::json!({
+            "map_id": 2,
+            "icon_urls": [
+                "https://assets.yuanshen.site/icons/26.png",
+                "https://game-cdn.appsample.com/gim/markers/custom_chest.png?v=3"
+            ],
+            "pins": [
+                ["kongying:1", 0.0, 4.0, 0, null, 0, 0, 0, 0, 0, 0],
+                ["appsample:2", 2.0, -4.0, 0, null, 0, 0, 0, 0, 0, "https://game-cdn.appsample.com/gim/markers/custom_chest.png?v=3"],
+                ["missing:3", -2.0, 0.0, 9999, null, 0, 0, 0, 0, 0, -1]
+            ]
+        });
+        let (mid, pins) = parse_radar_pins_payload(&payload);
+        assert_eq!(mid, 2);
+        assert_eq!(pins.len(), 3);
+        assert_eq!(
+            pins[0].icon_url.as_deref(),
+            Some("https://assets.yuanshen.site/icons/26.png")
+        );
+        assert_eq!(
+            pins[1].icon_url.as_deref(),
+            Some("https://game-cdn.appsample.com/gim/markers/custom_chest.png?v=3")
+        );
+        assert!(pins[2].icon_url.is_none());
+
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut renderer = HeadlessRadarRenderer::new(assets);
+        let scene = RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            map_id: 2,
+            world_x: 0.0,
+            world_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(0.0),
+            camera_heading: Some(0.0),
+            is_underground: false,
+            group_id: None,
+            floor_id: None,
+            floor_short: String::new(),
+            pins: Arc::new(pins),
+            excluded_ids: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+        let (w, h, rgba) = renderer
+            .render_scene_rgba(&scene, 420, 300, RADAR_ZOOM_MAX, false)
+            .expect("provider pin icons render");
+        assert_eq!(w, 420);
+        assert_eq!(h, 300);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
     }
 }

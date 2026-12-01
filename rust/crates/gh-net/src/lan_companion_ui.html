@@ -612,9 +612,11 @@
     ctx.restore();
   }
 
-  function getIconImg(mapId, labelId) {
-    if (!labelId || labelId <= 0) return null;
-    const key = `${mapId}:${labelId}`;
+  function getIconImg(mapId, labelId, iconUrl) {
+    const cleanUrl = (typeof iconUrl === 'string' && iconUrl.startsWith('https://')) ? iconUrl : '';
+    const hasLid = Boolean(labelId && labelId > 0);
+    if (!hasLid && !cleanUrl) return null;
+    const key = hasLid ? `${mapId}:${labelId}|${cleanUrl}` : `u:${cleanUrl}`;
     const hit = iconCache.get(key);
     if (hit) {
       if (hit.status === 'ok') return hit.img;
@@ -624,9 +626,19 @@
     iconCache.set(key, { status: 'loading', img: null, retryAt: 0 });
     const img = new Image();
     img.decoding = 'async';
+    let triedUrlFallback = !hasLid;
     img.onload = () => { iconCache.set(key, { status: 'ok', img, retryAt: 0 }); };
-    img.onerror = () => { iconCache.set(key, { status: 'err', img: null, retryAt: performance.now() + 6000 }); };
-    img.src = `/api/icon/${mapId}/${labelId}?token=${tokQ}`;
+    img.onerror = () => {
+      if (!triedUrlFallback && cleanUrl) {
+        triedUrlFallback = true;
+        img.src = `/api/icon_url?u=${encodeURIComponent(cleanUrl)}&token=${tokQ}`;
+        return;
+      }
+      iconCache.set(key, { status: 'err', img: null, retryAt: performance.now() + 6000 });
+    };
+    img.src = hasLid
+      ? `/api/icon/${mapId}/${labelId}?token=${tokQ}`
+      : `/api/icon_url?u=${encodeURIComponent(cleanUrl)}&token=${tokQ}`;
     return null;
   }
 
@@ -635,7 +647,9 @@
   function getEffectivePins() {
     const base = allPins.length > 0 ? allPins : (Array.isArray(state.nearby_pins) ? state.nearby_pins.map(p => ({
       id: String(p.id || ''), lat: Number(p.lat), lng: Number(p.lng),
-      labelId: Number(p.label_id || p.labelId || 0), floorId: p.floor_id ? String(p.floor_id) : null,
+      labelId: Number(p.label_id || p.labelId || 0),
+      iconUrl: typeof p.icon_url === 'string' ? p.icon_url : '',
+      floorId: p.floor_id ? String(p.floor_id) : null,
       marked: false, name: p.name || p.label_name || '', isUg: Boolean(p.is_underground),
       iconSign: Number(p.icon_sign || (p.is_underground ? 1 : 0)), zLevel: Number(p.z_level || 0),
       isRouteStop: false
@@ -658,6 +672,7 @@
         out[existingIdx] = Object.assign({}, ex, {
           isRouteStop: true,
           labelId: ex.labelId || Number(st.label_id || 0),
+          iconUrl: ex.iconUrl || (typeof st.icon_url === 'string' ? st.icon_url : ''),
           marked: Boolean(ex.marked || st.collected)
         });
       } else {
@@ -667,6 +682,7 @@
           lat: Number(st.lat),
           lng: Number(st.lng),
           labelId: Number(st.label_id || 0),
+          iconUrl: typeof st.icon_url === 'string' ? st.icon_url : '',
           floorId: st.floor_id != null && st.floor_id !== '' ? String(st.floor_id) : null,
           marked: Boolean(st.collected),
           name: String(st.name || ''),
@@ -734,8 +750,23 @@
       btn.type = 'button';
       btn.className = 'chip' + (filterCats.has(c.id) ? ' active' : '');
       const img = document.createElement('img');
-      img.src = `/api/icon/${currentMapId}/${c.id}?token=${tokQ}`;
-      img.onerror = () => { img.style.display = 'none'; };
+      if (c.id > 0) {
+        let triedUrl = false;
+        img.src = `/api/icon/${currentMapId}/${c.id}?token=${tokQ}`;
+        img.onerror = () => {
+          if (!triedUrl && c.iconUrl) {
+            triedUrl = true;
+            img.src = `/api/icon_url?u=${encodeURIComponent(c.iconUrl)}&token=${tokQ}`;
+          } else {
+            img.style.display = 'none';
+          }
+        };
+      } else if (c.iconUrl) {
+        img.src = `/api/icon_url?u=${encodeURIComponent(c.iconUrl)}&token=${tokQ}`;
+        img.onerror = () => { img.style.display = 'none'; };
+      } else {
+        img.style.display = 'none';
+      }
       const sp = document.createElement('span');
       sp.textContent = `${c.name} (${c.count})`;
       btn.appendChild(img);
@@ -1132,7 +1163,7 @@
     for (let i = 0; i < visiblePinDraws.length; i++) {
       const item = visiblePinDraws[i];
       const { p, px, py, isSel, isTgt, sameFloor } = item;
-      const ico = getIconImg(currentMapId, p.labelId);
+      const ico = getIconImg(currentMapId, p.labelId, p.iconUrl);
       const effSign = p.iconSign ? Number(p.iconSign) : (p.isUg && !p.zLevel ? 1 : 0);
       const u = (isSel || isTgt) ? (pinScaleBase * 1.18) : pinScaleBase;
       const opacity = p.marked ? 0.34 : ((sameFloor || isSel || isTgt) ? 1.0 : 0.44);
@@ -1269,7 +1300,9 @@
           bestD = d;
           best = {
             id: String(st.id || ''), lat: Number(st.lat), lng: Number(st.lng),
-            labelId: Number(st.label_id || 0), floorId: st.floor_id ? String(st.floor_id) : null,
+            labelId: Number(st.label_id || 0),
+            iconUrl: typeof st.icon_url === 'string' ? st.icon_url : '',
+            floorId: st.floor_id ? String(st.floor_id) : null,
             marked: Boolean(st.collected), name: String(st.name || ''), isUg: Boolean(st.is_underground),
             iconSign: st.is_underground ? 1 : 0, zLevel: 0, isRouteStop: true
           };
@@ -1286,8 +1319,21 @@
     const d = hasFix ? `${Math.hypot(pin.lat - Number(state.lat), pin.lng - Number(state.lng)).toFixed(1)} m` : '';
     const cat = catNameById.get(pin.labelId) || '';
     sheetSub.textContent = [cat, pin.floorId ? `B:${pin.floorId}` : t('surface'), d].filter(Boolean).join(' • ');
-    if (pin.labelId) {
+    if (pin.labelId > 0) {
+      let triedUrl = false;
+      sheetIco.onerror = () => {
+        if (!triedUrl && pin.iconUrl) {
+          triedUrl = true;
+          sheetIco.src = `/api/icon_url?u=${encodeURIComponent(pin.iconUrl)}&token=${tokQ}`;
+        } else {
+          sheetIco.hidden = true;
+        }
+      };
       sheetIco.src = `/api/icon/${currentMapId}/${pin.labelId}?token=${tokQ}`;
+      sheetIco.hidden = false;
+    } else if (pin.iconUrl) {
+      sheetIco.onerror = () => { sheetIco.hidden = true; };
+      sheetIco.src = `/api/icon_url?u=${encodeURIComponent(pin.iconUrl)}&token=${tokQ}`;
       sheetIco.hidden = false;
     } else {
       sheetIco.hidden = true;
@@ -1545,6 +1591,7 @@
       loadMapMeta(currentMapId);
     }
     const names = Array.isArray(msg.names) ? msg.names : [];
+    const iconUrls = Array.isArray(msg.icon_urls) ? msg.icon_urls : [];
     const cats = Array.isArray(msg.categories) ? msg.categories : [];
     catNameById = new Map();
     catList = [];
@@ -1552,8 +1599,9 @@
       if (!c) continue;
       const cid = Number(c.id || 0);
       const cname = String(c.name || cid);
+      const cIconUrl = typeof c.icon_url === 'string' && c.icon_url.startsWith('https://') ? c.icon_url : '';
       catNameById.set(cid, cname);
-      catList.push({ id: cid, name: cname, count: Number(c.count || 0) });
+      catList.push({ id: cid, name: cname, count: Number(c.count || 0), iconUrl: cIconUrl });
     }
     const rawPins = Array.isArray(msg.pins) ? msg.pins : [];
     const nextPins = [];
@@ -1562,11 +1610,20 @@
       const row = rawPins[i];
       if (!Array.isArray(row) || row.length < 7) continue;
       const isUg = Boolean(row[7]);
+      let iconUrl = '';
+      if (row.length > 10) {
+        if (typeof row[10] === 'number' && row[10] >= 0 && row[10] < iconUrls.length) {
+          iconUrl = String(iconUrls[row[10]] || '');
+        } else if (typeof row[10] === 'string' && row[10].startsWith('https://')) {
+          iconUrl = row[10];
+        }
+      }
       const p = {
         id: String(row[0]),
         lat: Number(row[1]),
         lng: Number(row[2]),
         labelId: Number(row[3] || 0),
+        iconUrl,
         floorId: row[4] != null && row[4] !== '' ? String(row[4]) : null,
         marked: Boolean(row[5]),
         name: String(names[row[6]] || ''),

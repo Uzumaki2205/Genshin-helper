@@ -1707,7 +1707,9 @@ fn is_retcode_ok(env: &Value) -> bool {
     }
 }
 
-const MAX_PIN_ICON_BYTES: usize = 512 * 1024;
+const MAX_PIN_ICON_BYTES: usize = 8 * 1024 * 1024;
+const PIN_ICON_NORMALIZE_TRIGGER_BYTES: usize = 64 * 1024;
+const PIN_ICON_MAX_DIM: u32 = 128;
 
 /// Official HoYoLAB Interactive Map marker UI sprite assets (fetched lazily at runtime from
 /// HoYoLAB/HoYoVerse official static CDN into `%LOCALAPPDATA%\GenshinHelper\cache\lan_icons\`
@@ -1807,9 +1809,10 @@ impl MarkerUiAsset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum IconWorkerJob {
     Label(i32, i32),
+    Url(String),
     UiAsset(MarkerUiAsset),
 }
 
@@ -1818,6 +1821,8 @@ struct PinIconState {
     closed: bool,
     inflight: HashSet<(i32, i32)>,
     missing: HashSet<(i32, i32)>,
+    url_inflight: HashSet<String>,
+    url_missing: HashSet<String>,
     ui_inflight: HashSet<MarkerUiAsset>,
 }
 
@@ -1896,6 +1901,12 @@ impl PinIconCache {
             .join(format!("{map_id}_{label_id}.img"))
     }
 
+    pub fn icon_url_path(&self, url: &str) -> PathBuf {
+        self.inner
+            .disk_dir
+            .join(format!("url_{:016x}.img", fnv1a64(url.trim())))
+    }
+
     pub fn ui_asset_path(&self, asset: MarkerUiAsset) -> PathBuf {
         self.inner
             .disk_dir
@@ -1908,6 +1919,21 @@ impl PinIconCache {
             return None;
         }
         let path = self.icon_path(map_id, label_id);
+        let bytes = std::fs::read(&path).ok()?;
+        if is_valid_icon_bytes(&bytes) {
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    /// Reads cached provider icon bytes for an allowlisted URL from disk. Never blocks on network.
+    pub fn get_cached_url_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        let trimmed = url.trim();
+        if !is_allowed_provider_image_url(trimmed) {
+            return None;
+        }
+        let path = self.icon_url_path(trimmed);
         let bytes = std::fs::read(&path).ok()?;
         if is_valid_icon_bytes(&bytes) {
             Some(bytes)
@@ -1943,6 +1969,22 @@ impl PinIconCache {
         self.inner.fetch_and_save_one_sync(map_id, label_id)
     }
 
+    /// Returns cached provider icon bytes for an allowlisted URL or synchronously fetches,
+    /// normalizes, and persists them to `url_{hash}.img`, bumping `generation`.
+    pub fn get_or_fetch_url_icon_bytes_sync(&self, url: &str) -> Option<Vec<u8>> {
+        let trimmed = url.trim();
+        if !is_allowed_provider_image_url(trimmed) {
+            return None;
+        }
+        if let Some(cached) = self.get_cached_url_bytes(trimmed) {
+            return Some(cached);
+        }
+        if self.inner.offline {
+            return None;
+        }
+        self.inner.fetch_and_save_url_sync(trimmed)
+    }
+
     /// Returns cached HoYoLAB marker UI sprite bytes or synchronously fetches, validates, and
     /// persists them into the shared cache (`ui_{key}.img`), bumping `generation`.
     pub fn get_or_fetch_ui_asset_bytes_sync(&self, asset: MarkerUiAsset) -> Option<Vec<u8>> {
@@ -1976,6 +2018,14 @@ impl PinIconCache {
                                     continue;
                                 }
                                 inner.fetch_and_save_one(mid, lid);
+                            }
+                            IconWorkerJob::Url(url) => {
+                                if is_closed {
+                                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.url_inflight.remove(&url);
+                                    continue;
+                                }
+                                inner.fetch_and_save_url(&url);
                             }
                             IconWorkerJob::UiAsset(asset) => {
                                 if is_closed {
@@ -2022,6 +2072,30 @@ impl PinIconCache {
         }
     }
 
+    /// Enqueues an async background download for an allowlisted provider icon URL.
+    pub fn request_url_icon_async(&self, url: &str) {
+        let trimmed = url.trim();
+        if self.inner.offline || !is_allowed_provider_image_url(trimmed) {
+            return;
+        }
+        if self.icon_url_path(trimmed).is_file() {
+            return;
+        }
+        let key = trimmed.to_owned();
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed || st.url_inflight.contains(&key) || st.url_missing.contains(&key) {
+                return;
+            }
+            st.url_inflight.insert(key.clone());
+        }
+
+        if !self.ensure_worker_and_send(IconWorkerJob::Url(key.clone())) {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.url_inflight.remove(&key);
+        }
+    }
+
     /// Enqueues an async background download for an official HoYoLAB marker UI sprite.
     pub fn request_ui_asset_async(&self, asset: MarkerUiAsset) {
         if self.inner.offline || self.ui_asset_path(asset).is_file() {
@@ -2047,6 +2121,7 @@ impl PinIconCache {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
             st.inflight.clear();
+            st.url_inflight.clear();
             st.ui_inflight.clear();
         }
         let mut tx_guard = self.inner.worker_tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -2066,6 +2141,85 @@ impl PinIconCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+}
+
+fn fnv1a64(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn rewrite_broken_hoyolab_icon_url(url: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = url.trim();
+    const DEAD_PREFIX: &str = "https://uploadstatic.hoyoverse.com/";
+    if trimmed
+        .get(..DEAD_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(DEAD_PREFIX))
+    {
+        return std::borrow::Cow::Owned(format!(
+            "https://uploadstatic.mihoyo.com/{}",
+            &trimmed[DEAD_PREFIX.len()..]
+        ));
+    }
+    std::borrow::Cow::Borrowed(trimmed)
+}
+
+fn build_oss_resized_icon_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if is_allowed_image_url(trimmed)
+        && !trimmed.contains('?')
+        && !trimmed.contains('#')
+        && !url_path_is_gif(trimmed)
+    {
+        Some(format!("{trimmed}?x-oss-process=image/resize,w_{PIN_ICON_MAX_DIM}"))
+    } else {
+        None
+    }
+}
+
+fn normalize_icon_bytes_for_cache(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if !is_valid_icon_bytes(&bytes) {
+        return None;
+    }
+    if bytes.len() > PIN_ICON_NORMALIZE_TRIGGER_BYTES
+        && let Ok(img) = image::load_from_memory(&bytes)
+        && (img.width() > PIN_ICON_MAX_DIM || img.height() > PIN_ICON_MAX_DIM)
+    {
+        let resized = img.resize(
+            PIN_ICON_MAX_DIM,
+            PIN_ICON_MAX_DIM,
+            image::imageops::FilterType::Lanczos3,
+        );
+        let mut out = std::io::Cursor::new(Vec::new());
+        if resized.write_to(&mut out, image::ImageFormat::Png).is_ok() {
+            let encoded = out.into_inner();
+            if is_valid_icon_bytes(&encoded) && encoded.len() < bytes.len() {
+                return Some(encoded);
+            }
+        }
+    }
+    Some(bytes)
+}
+
+fn is_permanent_http_error(err: &str) -> bool {
+    err.contains(" 403 ") || err.contains(" 404 ") || err.contains(" 410 ")
+}
+
+fn fetch_icon_bytes_with_fallbacks(url: &str, timeout: Duration) -> Result<Vec<u8>, bool> {
+    let rewritten = rewrite_broken_hoyolab_icon_url(url);
+    if let Some(oss_url) = build_oss_resized_icon_url(&rewritten)
+        && let Ok(bytes) = http_get_bytes(&oss_url, timeout, MAX_PIN_ICON_BYTES)
+        && let Some(norm) = normalize_icon_bytes_for_cache(bytes)
+    {
+        return Ok(norm);
+    }
+    match http_get_bytes(&rewritten, timeout, MAX_PIN_ICON_BYTES) {
+        Ok(bytes) => normalize_icon_bytes_for_cache(bytes).ok_or(false),
+        Err(err) => Err(is_permanent_http_error(&err)),
     }
 }
 
@@ -2091,12 +2245,16 @@ impl PinIconInner {
             st.missing.insert((map_id, label_id));
             return None;
         }
-        let Ok(bytes) = http_get_bytes(&url, self.timeout, MAX_PIN_ICON_BYTES) else {
-            return None;
+        let bytes = match fetch_icon_bytes_with_fallbacks(&url, self.timeout) {
+            Ok(b) => b,
+            Err(perm) => {
+                if perm {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.missing.insert((map_id, label_id));
+                }
+                return None;
+            }
         };
-        if !is_valid_icon_bytes(&bytes) {
-            return None;
-        }
         let _ = std::fs::create_dir_all(&self.disk_dir);
         let path = self.disk_dir.join(format!("{map_id}_{label_id}.img"));
         if atomic_io::write_bytes_atomic(&path, &bytes).is_ok() {
@@ -2121,6 +2279,51 @@ impl PinIconInner {
             key: (map_id, label_id),
         };
         let _ = self.fetch_and_save_one_sync(map_id, label_id);
+    }
+
+    fn fetch_and_save_url_sync(&self, url: &str) -> Option<Vec<u8>> {
+        let trimmed = url.trim();
+        if !is_allowed_provider_image_url(trimmed) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.url_missing.insert(trimmed.to_owned());
+            return None;
+        }
+        let bytes = match fetch_icon_bytes_with_fallbacks(trimmed, self.timeout) {
+            Ok(b) => b,
+            Err(perm) => {
+                if perm {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.url_missing.insert(trimmed.to_owned());
+                }
+                return None;
+            }
+        };
+        let _ = std::fs::create_dir_all(&self.disk_dir);
+        let path = self
+            .disk_dir
+            .join(format!("url_{:016x}.img", fnv1a64(trimmed)));
+        if atomic_io::write_bytes_atomic(&path, &bytes).is_ok() {
+            self.generation.fetch_add(1, AtomicOrdering::AcqRel);
+        }
+        Some(bytes)
+    }
+
+    fn fetch_and_save_url(&self, url: &str) {
+        struct UrlGuard<'a> {
+            state: &'a Mutex<PinIconState>,
+            url: String,
+        }
+        impl Drop for UrlGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.url_inflight.remove(&self.url);
+            }
+        }
+        let _guard = UrlGuard {
+            state: &self.state,
+            url: url.to_owned(),
+        };
+        let _ = self.fetch_and_save_url_sync(url);
     }
 
     fn fetch_and_save_ui_asset_sync(&self, asset: MarkerUiAsset) -> Option<Vec<u8>> {
@@ -3573,5 +3776,60 @@ mod tests {
         fetcher.register_community_source("appsample:7", CommunitySource::appsample("o3", "7").unwrap());
         fetcher.register_inline_guide("appsample:7", "text", "", None);
         assert!(fetcher.get_cached("appsample:7", None).is_none());
+    }
+
+    #[test]
+    fn pin_icon_cache_rewrites_broken_cdn_normalizes_oversized_and_keys_provider_urls() {
+        assert_eq!(MAX_PIN_ICON_BYTES, 8 * 1024 * 1024);
+        assert_eq!(
+            rewrite_broken_hoyolab_icon_url(
+                "https://uploadstatic.hoyoverse.com/ys-obc/2021/07/07/75276545/abc.png"
+            ),
+            "https://uploadstatic.mihoyo.com/ys-obc/2021/07/07/75276545/abc.png"
+        );
+        assert_eq!(
+            rewrite_broken_hoyolab_icon_url("https://act-webstatic.hoyoverse.com/foo.png"),
+            "https://act-webstatic.hoyoverse.com/foo.png"
+        );
+        assert_eq!(
+            build_oss_resized_icon_url("https://act-webstatic.hoyoverse.com/foo.png").as_deref(),
+            Some("https://act-webstatic.hoyoverse.com/foo.png?x-oss-process=image/resize,w_128")
+        );
+        assert!(build_oss_resized_icon_url("https://game-cdn.appsample.com/gim/markers/o111.png").is_none());
+
+        // Oversized (>64 KB) high-res PNG gets normalized cleanly to <= 128x128 while staying valid.
+        let mut rgba = image::RgbaImage::new(512, 512);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            *px = image::Rgba([(x % 251) as u8, (y % 241) as u8, ((x ^ y) % 255) as u8, 255]);
+        }
+        let mut big_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut big_buf, image::ImageFormat::Png)
+            .unwrap();
+        let big_bytes = big_buf.into_inner();
+        assert!(big_bytes.len() > PIN_ICON_NORMALIZE_TRIGGER_BYTES);
+        let norm = normalize_icon_bytes_for_cache(big_bytes).expect("normalized icon");
+        let dec = image::load_from_memory(&norm).unwrap();
+        assert!(dec.width() <= PIN_ICON_MAX_DIM && dec.height() <= PIN_ICON_MAX_DIM);
+
+        // Provider icon URL caching reads deterministic hashed path and enforces allowlist.
+        let tmp = std::env::temp_dir().join(format!(
+            "gh_icon_url_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let catalog = Arc::new(HoYoLABLabelCatalog::new_offline());
+        let cache = PinIconCache::new_offline(tmp.join("icons"), catalog, Duration::from_secs(2));
+        let ky_url = "https://assets.yuanshen.site/icons/26.png";
+        let path = cache.icon_url_path(ky_url);
+        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("url_"));
+        std::fs::create_dir_all(cache.disk_dir()).unwrap();
+        std::fs::write(&path, png_bytes(32, 32)).unwrap();
+        assert!(cache.get_cached_url_bytes(ky_url).is_some());
+        assert!(cache.get_cached_url_bytes("https://evil.example.com/26.png").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

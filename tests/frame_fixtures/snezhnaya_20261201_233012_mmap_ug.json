@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "snezhnaya_20261201_233012_mmap_ug",
+  "description": "Teyvat (Map 2) Area 16 Snezhnaya underground M-Map (Group 241 Floor 361 Vet Nut Xuyen Qua Nui) where pale-ice candidates and DB offset on WP 107298 previously false-locked Surface (-7660.4, -7179.5).",
+  "notes": "Copied from local diagnostic report diag_20261201_233012/01_game.png (2560x1440).",
+  "image": "scratch/frame_fixtures/snezhnaya_20261201_233012.png",
+  "width": 2560,
+  "height": 1440,
+  "is_gamepad": false,
+  "mmap_locate": {
+    "expected_map_id": 2,
+    "expected_world_x": -3858.8,
+    "expected_world_y": -7313.4,
+    "pos_tolerance_w": 40.0,
+    "perturb_seeds": [233012, 333012]
+  }
+}

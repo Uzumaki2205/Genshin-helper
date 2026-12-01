@@ -468,6 +468,7 @@ pub fn build_single_pin_route_doc(db: &MultimapDb, pin: &NavPin, map_name: &str)
         note: pin.description.clone(),
         img_url: pin.image_url.clone(),
         video_url: String::new(),
+        icon_url: String::new(),
     };
     RouteDocument {
         format: ROUTE_FORMAT.to_owned(),

@@ -496,41 +496,21 @@ impl MapLocator {
         // Underground structural consistency guard parity for view registration.
         if let Some((mdata, ref inl, sc, t_vec, _)) = best
             && is_ug_hint
-            && layer_info.total_floors >= 2
-            && inl.len() <= 3
-            && mdata.id == 2
-        {
-            let probe_wx = sc * (w as f64 * 0.5) + t_vec[0];
-            let probe_wy = sc * (h as f64 * 0.5) + t_vec[1];
-            let (has_groups, matched_ug, _) = self.evaluate_underground_consistency(
+            && !self.passes_underground_weak_match_guard(
+                frame_gray,
                 mdata.id,
-                probe_wx,
-                probe_wy,
-                layer_info.total_floors,
                 inl,
+                sc,
+                t_vec,
+                (w as f64 * 0.5, h as f64 * 0.5),
+                layer_info.total_floors,
+                target_area_id,
+                known_scale_m2,
+                200.0,
                 350.0,
-            );
-            if has_groups && !matched_ug {
-                let mut area_counts: HashMap<i32, usize> = HashMap::new();
-                for &(_, wp) in inl {
-                    if wp.area_id != 0 {
-                        *area_counts.entry(wp.area_id).or_insert(0) += 1;
-                    }
-                }
-                let dom_area = area_counts
-                    .into_iter()
-                    .max_by_key(|&(_, c)| c)
-                    .map(|(aid, _)| aid);
-                let scale_dev = known_scale_m2
-                    .map_or(1.0, |ks| (sc - ks).abs() / ks.max(1e-6));
-                let area_override = inl.len() == 3
-                    && target_area_id.is_some()
-                    && dom_area == target_area_id
-                    && scale_dev <= 0.03;
-                if !area_override {
-                    best = None;
-                }
-            }
+            )
+        {
+            best = None;
         }
 
         // Case D: zero-waypoint terrain-only fallback (needs the zoom slider scale).
@@ -541,8 +521,13 @@ impl MapLocator {
             if let Some(fb_mid) = fallback_mid
                 && let Some(fb_scale) =
                     ZoomSliderDetector::get_map_scale_for_dims(slider_res, fb_mid, w, h)
-                && let Some(res) =
-                    self.match_zero_waypoint_terrain(frame_gray, fb_mid, fb_scale, target_area_id)
+                && let Some(res) = self.match_zero_waypoint_terrain_ug(
+                    frame_gray,
+                    fb_mid,
+                    fb_scale,
+                    target_area_id,
+                    is_ug_hint,
+                )
                 && let Some(mdata) = self.db.map(fb_mid)
             {
                 terrain_only = true;
@@ -592,7 +577,15 @@ impl MapLocator {
             }
         }
 
-        let terrain_score = self.score_terrain_alignment(Some(frame_gray), mdata.id, scale, tx, ty, 8);
+        let terrain_score = self.score_terrain_alignment_ug(
+            Some(frame_gray),
+            mdata.id,
+            scale,
+            tx,
+            ty,
+            if layer_info.is_underground { 12 } else { 8 },
+            layer_info.is_underground,
+        );
         Some(ViewRegistration {
             map_id: mdata.id,
             scale,

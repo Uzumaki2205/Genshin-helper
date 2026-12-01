@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "snezhnaya_20261201_225024_mmap_ug",
+  "description": "Teyvat (Map 2) Area 16 Novokitezhgrad underground M-Map (2560x1440) where ice-cave false candidates previously false-locked Group 227 Floor 329 (-7492.9, -7676.7).",
+  "notes": "Copied from local diagnostic report diag_20261201_225024/01_game.png (2560x1440). Player arrow sits in Novokitezhgrad cave at (-4669.6, -7207.8).",
+  "image": "scratch/frame_fixtures/snezhnaya_20261201_225024.png",
+  "width": 2560,
+  "height": 1440,
+  "is_gamepad": false,
+  "mmap_locate": {
+    "expected_map_id": 2,
+    "expected_world_x": -4669.6,
+    "expected_world_y": -7207.8,
+    "pos_tolerance_w": 40.0,
+    "perturb_seeds": [225024, 325024]
+  }
+}
