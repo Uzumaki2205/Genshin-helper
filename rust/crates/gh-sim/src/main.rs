@@ -316,6 +316,18 @@ enum Cmd {
         /// Explicit absolute path to ffmpeg.exe (for `session_frame` fixtures; never resolved via PATH).
         #[arg(long)]
         ffmpeg: Option<PathBuf>,
+
+        /// Number of parallel worker threads (`1` = serial path; omit = auto).
+        #[arg(long, short = 'j')]
+        jobs: Option<usize>,
+
+        /// Disable persistent crop & relocator caches for this run.
+        #[arg(long)]
+        no_cache: bool,
+
+        /// Optional path to write structured FramesReport JSON.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -576,12 +588,20 @@ fn main() {
             data_dir,
             sessions,
             ffmpeg,
+            jobs,
+            no_cache,
+            json_out,
         } => match run_frames(&FramesOptions {
             dir,
             repo_root,
             data_dir,
             sessions_dir: sessions,
             ffmpeg_path: ffmpeg,
+            jobs,
+            no_cache,
+            crop_cache_dir: None,
+            relocator_cache_dir: None,
+            json_out,
         }) {
             Ok(report) => {
                 if report.fail > 0 {
