@@ -74,13 +74,17 @@ debug = 0
 [profile.test.package.gh-cv]
 opt-level = 2
 
-# Fast optimized profile for heavy scratch/ CV fixture benchmarks (no LTO link delay)
+# Fast optimized profile for heavy scratch/ CV fixture benchmarks (no LTO link delay).
+# Also builds gh-sim for check.ps1 `frames`/`qa`, so it is rebuilt after every engine edit:
+# incremental + line tables cut a one-line gh-cv edit rebuild from ~27 s to ~8 s with the same
+# `gh-sim frames` runtime (measured 2026-12-02); backtraces and sampling profilers keep line info.
 [profile.cv-bench]
 inherits = "release"
 lto = false
 codegen-units = 16
+incremental = true
 strip = "none"
-debug = true
+debug = "line-tables-only"
 panic = "unwind"
 
 [profile.release]
