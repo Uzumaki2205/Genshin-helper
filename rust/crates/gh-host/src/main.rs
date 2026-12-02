@@ -17,6 +17,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const SCHTASKS_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
+/// Cap ONLY the TCP connect phase on `127.0.0.1` loopback. A listening local
+/// server completes the 3-way handshake in kernel space (`tcpip.sys`) into its
+/// listen backlog in < 1–5 ms even under heavy CPU load, whereas an unbound
+/// loopback port on Windows triggers ~2 s of SYN retries. 100 ms gives >6×
+/// margin above Windows' 15.6 ms timer tick and >20× above loopback handshake
+/// latency while cutting offline popup pings from 800 ms to 100 ms.
+const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -176,7 +183,8 @@ fn http_json(
     timeout: Duration,
 ) -> Option<Value> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let connect_timeout = timeout.min(LOOPBACK_CONNECT_TIMEOUT);
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -932,6 +940,52 @@ mod tests {
         assert_eq!(r_shut.acknowledged, Some(true));
 
         let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn online_live_loopback_listener_detected_under_connect_timeout_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept live listener");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if find_header_end(&buf).is_some() {
+                    break;
+                }
+            }
+            // Delay response beyond LOOPBACK_CONNECT_TIMEOUT (100 ms), well inside ping read timeout (800 ms).
+            std::thread::sleep(Duration::from_millis(180));
+            let body = format!(r#"{{"version":"{}","engine_active":true}}"#, gh_core::APP_VERSION);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let env = HostEnv {
+            port,
+            launch_timeout: Duration::from_millis(800),
+            skip_schtasks: true,
+            server_exe_override: None,
+            current_exe: None,
+            current_dir: None,
+        };
+
+        let resp = handle_message_bytes(br#"{"cmd":"ping"}"#, &env);
+        assert!(resp.ok);
+        assert!(resp.server_running);
+        assert_eq!(resp.engine_active, Some(true));
+        assert_eq!(resp.version.as_deref(), Some(gh_core::APP_VERSION));
+        srv_handle.join().expect("live listener thread done");
     }
 
     #[test]
