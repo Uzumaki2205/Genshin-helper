@@ -3290,7 +3290,7 @@ function Invoke-SelfTest {
             'provider-fixtures' = {
                 param($o)
                 $ffInvoked.Enqueue('provider-fixtures')
-                $dl = [DateTime]::UtcNow.AddSeconds(15)
+                $dl = [DateTime]::UtcNow.AddSeconds(120)
                 while (-not (Test-Path -LiteralPath $readyFile) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 20 }
                 $o.ExitCode = 7
             }.GetNewClosure()
@@ -3298,7 +3298,11 @@ function Invoke-SelfTest {
             'blackbox'  = { param($o) $ffInvoked.Enqueue('blackbox'); $o.ExitCode = 0 }.GetNewClosure()
             'qa'        = { param($o) $ffInvoked.Enqueue('qa'); $o.ExitCode = 0 }.GetNewClosure()
         }
+        $ffSwA = [System.Diagnostics.Stopwatch]::StartNew()
         $ffRunA = Invoke-CheckRunner -Plan $ffPlan -Executors $ffExecsA -Quiet
+        $ffSwA.Stop()
+        # The child tree sleeps 60 s: a runner that failed to kill it would only return once it exits by itself.
+        Assert-True ($ffSwA.Elapsed.TotalSeconds -lt 30) "fail-fast A: cancelled sibling tree promptly (runner returned after $([math]::Round($ffSwA.Elapsed.TotalSeconds, 1)) s, child tree sleeps 60 s)"
         $ffMapA = @{}; foreach ($r in $ffRunA.Rows) { $ffMapA[$r.Name] = $r.Status }
         Assert-True ($ffRunA.ExitCode -eq 7 -and $ffRunA.ResultLine -eq 'RESULT: FAIL (provider-fixtures)') "fail-fast A: expected FAIL (provider-fixtures) exit=7, got $($ffRunA.ResultLine) exit=$($ffRunA.ExitCode)"
         Assert-True ($ffMapA['frames'] -eq 'CANCELLED') "fail-fast A: frames should be CANCELLED (got $($ffMapA['frames']))"
@@ -3310,11 +3314,12 @@ function Invoke-SelfTest {
         $cPid = if (Test-Path -LiteralPath $childPidFile) { [int]([IO.File]::ReadAllText($childPidFile).Trim()) } else { 0 }
         $gPid = if (Test-Path -LiteralPath $gcPidFile) { [int]([IO.File]::ReadAllText($gcPidFile).Trim()) } else { 0 }
         Assert-True ($cPid -gt 0 -and $gPid -gt 0) "fail-fast A: spawned child=$cPid and grandchild=$gPid"
-        Start-Sleep -Milliseconds 150
+        # Event-driven: wait for each process to exit (the tree kill is asynchronous and slow on a loaded
+        # machine). Both sleep 60 s, so a tree that was not killed still fails well within the 30 s wait.
         $cProc = if ($cPid -gt 0) { Get-Process -Id $cPid -ErrorAction SilentlyContinue } else { $null }
-        $cAlive = ($null -ne $cProc -and -not $cProc.HasExited)
+        $cAlive = ($null -ne $cProc -and -not $cProc.WaitForExit(30000))
         $gProc = if ($gPid -gt 0) { Get-Process -Id $gPid -ErrorAction SilentlyContinue } else { $null }
-        $gAlive = ($null -ne $gProc -and -not $gProc.HasExited)
+        $gAlive = ($null -ne $gProc -and -not $gProc.WaitForExit(30000))
         Assert-True ((-not $cAlive) -and (-not $gAlive)) "fail-fast A: killed sibling process tree (childAlive=$cAlive grandchildAlive=$gAlive)"
 
         # Direction B: frames fails while provider-fixtures is running
@@ -3324,7 +3329,7 @@ function Invoke-SelfTest {
         $ffExecsB = @{
             'frames' = {
                 param($o)
-                $dl = [DateTime]::UtcNow.AddSeconds(15)
+                $dl = [DateTime]::UtcNow.AddSeconds(120)
                 while (-not (Test-Path -LiteralPath $pfStarted) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 20 }
                 $o.ExitCode = 5
             }.GetNewClosure()
@@ -3336,7 +3341,10 @@ function Invoke-SelfTest {
             'blackbox'  = { param($o) $o.ExitCode = 0 }.GetNewClosure()
             'qa'        = { param($o) $o.ExitCode = 0 }.GetNewClosure()
         }
+        $ffSwB = [System.Diagnostics.Stopwatch]::StartNew()
         $ffRunB = Invoke-CheckRunner -Plan $ffPlan -Executors $ffExecsB -Quiet
+        $ffSwB.Stop()
+        Assert-True ($ffSwB.Elapsed.TotalSeconds -lt 30) "fail-fast B: cancelled running provider-fixtures promptly (runner returned after $([math]::Round($ffSwB.Elapsed.TotalSeconds, 1)) s, its child sleeps 60 s)"
         $ffMapB = @{}; foreach ($r in $ffRunB.Rows) { $ffMapB[$r.Name] = $r.Status }
         Assert-True ($ffRunB.ExitCode -eq 5 -and $ffRunB.ResultLine -eq 'RESULT: FAIL (frames)') "fail-fast B: expected FAIL (frames) exit=5, got $($ffRunB.ResultLine) exit=$($ffRunB.ExitCode)"
         Assert-True ($ffMapB['provider-fixtures'] -eq 'CANCELLED') "fail-fast B: provider-fixtures CANCELLED (got $($ffMapB['provider-fixtures']))"
@@ -3375,7 +3383,7 @@ function Invoke-SelfTest {
             'frames' = {
                 param($o)
                 $null = [IO.File]::WriteAllText($pFramesReady, '1')
-                $dl = [DateTime]::UtcNow.AddSeconds(10)
+                $dl = [DateTime]::UtcNow.AddSeconds(120)
                 while (-not (Test-Path -LiteralPath $pBrowserReady) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 10 }
                 $null = $workerSelfPrio.TryAdd('frames', [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString())
                 $childCmd = '$c=[Diagnostics.Process]::GetCurrentProcess(); $cs="$($c.PriorityClass):0x$($c.ProcessorAffinity.ToInt64().ToString(''X''))"; pwsh -NoProfile -Command ''$g=[Diagnostics.Process]::GetCurrentProcess(); Write-Output ("grand=$($g.PriorityClass):0x$($g.ProcessorAffinity.ToInt64().ToString(''''X''''))")'' | ForEach-Object { Write-Output "$cs $_" }'
@@ -3384,7 +3392,7 @@ function Invoke-SelfTest {
             'provider-fixtures' = {
                 param($o)
                 $null = [IO.File]::WriteAllText($pBrowserReady, '1')
-                $dl = [DateTime]::UtcNow.AddSeconds(10)
+                $dl = [DateTime]::UtcNow.AddSeconds(120)
                 while (-not (Test-Path -LiteralPath $pFramesReady) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 10 }
                 $null = $workerSelfPrio.TryAdd('provider-fixtures', [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString())
                 $bCmd = '$b=[Diagnostics.Process]::GetCurrentProcess(); if ($b.PriorityClass -eq ''Normal'') { $b.PriorityClass = ''Idle'' }; $bFresh=[Diagnostics.Process]::GetCurrentProcess(); Write-Output "$($bFresh.PriorityClass):0x$($bFresh.ProcessorAffinity.ToInt64().ToString(''X''))"'
@@ -3595,14 +3603,14 @@ function Invoke-SelfTest {
 `$m = [System.Threading.Mutex]::new(`$false, '$lockName')
 `$null = `$m.WaitOne()
 New-Item -ItemType File -Path '$heldFile' | Out-Null
-`$deadline = [DateTime]::UtcNow.AddSeconds(60)
+`$deadline = [DateTime]::UtcNow.AddSeconds(180)
 while (-not (Test-Path '$releaseFile') -and [DateTime]::UtcNow -lt `$deadline) { Start-Sleep -Milliseconds 50 }
 `$m.ReleaseMutex()
 `$m.Dispose()
 "@
     $holder = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $holderScript) -PassThru -WindowStyle Hidden
     try {
-        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        $deadline = [DateTime]::UtcNow.AddSeconds(120)
         while (-not (Test-Path $heldFile) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
         Assert-True (Test-Path $heldFile) 'qa lock: holder process acquired the lock'
         $blocked = Enter-QaRunLock -Label 'qa-selftest' -Timeout ([TimeSpan]::FromMilliseconds(300)) -MutexName $lockName
