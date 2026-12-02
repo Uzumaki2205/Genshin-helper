@@ -4,24 +4,34 @@ Unified change-aware verification command for Genshin-Helper.
 
 .DESCRIPTION
 Selects the checks required for the current change set (diff against -Base plus
-staged, unstaged, and untracked working-tree files), executes them from cheapest
-to most expensive in a fixed order, stops at the first failure, and prints a
-compact summary ending with `RESULT: PASS` or `RESULT: FAIL (<check>)`.
+staged, unstaged, and untracked working-tree files), executes independent checks
+in parallel stages (or one by one with -Serial), fails fast by stopping running
+siblings and marking unstarted checks NOT RUN, buffers concurrent output so check
+blocks never interleave, and prints a canonical summary ending with `RESULT: PASS`
+or `RESULT: FAIL (<check>)`.
 
 Works identically in the main checkout and in any git worktree: when gitignored
 files (.cargo/config.toml, .venv\Scripts\python.exe, data\, scratch\qa_sessions\,
 scratch\web_scenario_all.json) are absent from the current worktree, they are
 resolved automatically from the main checkout reported by `git worktree list`.
 
-Fixed check order:
-  guards, audit, ext-i18n, multimap-unit, clippy, nextest, frames, provider-fixtures, ext-smoke, blackbox, qa, web-bench, provider-live
+Canonical check order & default parallel schedule:
+  Stage 1 (parallel): guards, audit, ext-i18n, multimap-unit
+  Stage 2 (serial):   clippy
+  Stage 3 (alone):    nextest (isolated for real WH_KEYBOARD_LL/WH_MOUSE_LL hooks)
+  Stage 4 (parallel): Track A [frames -> blackbox -> qa] || Track B [provider-fixtures -> ext-smoke]
+  Stage 5 (alone):    web-bench
+  Stage 6 (alone):    provider-live
 
-Additional repeatable parameter:
+Additional parameters:
   -QaOnly <session>
       Filter `gh-sim qa` to one or more session names. May be passed multiple
       times (`-QaOnly sess_A -QaOnly sess_B`) or comma-separated
       (`-QaOnly sess_A,sess_B`). Passed through to `gh-sim qa` as repeatable
       `--only <session>`.
+  -History [N]
+      Print the last N recorded runs (default 10) from
+      `%LOCALAPPDATA%\GenshinHelperDev\check_history.jsonl` and exit.
 
 .PARAMETER Base
 Base git ref used to compute the merge-base for changed-file detection and guard
@@ -50,15 +60,20 @@ Print the selection plan only (`<name>: selected (<reason>)` or
 `<name>: not selected`) without executing any checks.
 
 .PARAMETER NormalPriority
-Run every check at normal process priority. By default the CPU-heavy checks
-(`clippy`, `nextest`, `frames`, `qa`) run at BelowNormal priority, which their
-child processes (cargo, rustc, gh-sim, ffmpeg) inherit, so games and other apps
-keep the CPU first. Results are identical either way; only scheduling changes.
+Run every check at normal process priority. By default only the child processes
+of CPU-heavy checks (`clippy`, `nextest`, `frames`, `qa`) run at BelowNormal
+priority (coordinator and browser-track checks stay Normal), so games and other
+apps keep the CPU first. Results are identical either way; only scheduling changes.
+
+.PARAMETER Serial
+Run selected checks strictly one by one in canonical order (disables parallel
+stages).
 
 .PARAMETER SelfTest
-Run built-in unit tests for path selection, guards, config parsing, and runner
-short-circuiting without invoking external build/test tools. Prints
-`SELFTEST PASS` or `SELFTEST FAIL`.
+Run built-in unit tests for path selection, guards, config parsing, parallel
+scheduling, fail-fast cancellation, priority isolation, output buffering,
+history logging, and `-Serial` equivalence without invoking external build/test
+tools. Prints `SELFTEST PASS` or `SELFTEST FAIL`.
 
 .EXAMPLE
 pwsh -NoProfile -File scripts/check.ps1 -DryRun -Base main
@@ -96,7 +111,8 @@ param(
     [switch]$DryRun,
     [switch]$SelfTest,
     [switch]$PruneWorktreeTargets,
-    [switch]$NormalPriority
+    [switch]$NormalPriority,
+    [switch]$Serial
 )
 
 Set-StrictMode -Version Latest
@@ -136,6 +152,8 @@ function Parse-ExtraArgs {
     $qaOnlyList = New-Object System.Collections.Generic.List[string]
     $qaJobs = 0
     $qaNoCache = $false
+    $showHistory = $false
+    $historyCount = 10
     $i = 0
     while ($i -lt $RawArgs.Count) {
         $token = [string]$RawArgs[$i]
@@ -201,13 +219,44 @@ function Parse-ExtraArgs {
             $i++
             continue
         }
+        if ($token -match '^(?i)-History:(.+)$') {
+            $parsedHistory = 0
+            $rawHist = $Matches[1].Trim()
+            if (-not [int]::TryParse($rawHist, [ref]$parsedHistory) -or $parsedHistory -lt 1) {
+                throw "Invalid value for -History: $rawHist (expected positive integer)"
+            }
+            $showHistory = $true
+            $historyCount = $parsedHistory
+            $i++
+            continue
+        }
+        if ($token -ieq '-History') {
+            $showHistory = $true
+            if (($i + 1) -lt $RawArgs.Count) {
+                $nextToken = [string]$RawArgs[$i + 1]
+                if ($nextToken -notmatch '^-' -or $nextToken -match '^-\d+$') {
+                    $parsedHistory = 0
+                    if (-not [int]::TryParse($nextToken.Trim(), [ref]$parsedHistory) -or $parsedHistory -lt 1) {
+                        throw "Invalid value for -History: $nextToken (expected positive integer)"
+                    }
+                    $historyCount = $parsedHistory
+                    $i += 2
+                    continue
+                }
+            }
+            $historyCount = 10
+            $i++
+            continue
+        }
         throw "Unknown argument: $token"
     }
 
     return [PSCustomObject]@{
-        QaOnly    = @($qaOnlyList.ToArray())
-        QaJobs    = $qaJobs
-        QaNoCache = $qaNoCache
+        QaOnly       = @($qaOnlyList.ToArray())
+        QaJobs       = $qaJobs
+        QaNoCache    = $qaNoCache
+        ShowHistory  = $showHistory
+        HistoryCount = $historyCount
     }
 }
 
@@ -823,20 +872,1210 @@ function Format-Duration {
     return ('{0:F2}s' -f $Seconds)
 }
 
+# CPU-heavy checks apply BelowNormal priority strictly to their child processes (their descendants
+# inherit it on Windows), keeping the coordinator and parallel browser track at Normal.
+$script:LowPriorityChecks = @('clippy', 'nextest', 'frames', 'qa')
+
+$script:WorkerAutoVars = [System.Collections.Generic.HashSet[string]]::new(
+    [string[]]@(
+        '_', 'args', 'input', 'this', 'PSBoundParameters', 'MyInvocation', 'PSScriptRoot',
+        'PSCommandPath', 'ExecutionContext', 'Host', 'PID', 'PSVersionTable', 'true', 'false',
+        'null', 'Error', 'LASTEXITCODE', '?', '^', '$', 'Matches', 'OFS', 'HOME', 'PWD',
+        'ShellId', 'PSEdition', 'PSHOME', 'PSCulture', 'PSUICulture', 'FormatEnumerationLimit',
+        'MaximumHistoryCount', 'NestedPromptLevel', 'StackTrace', 'ConsoleFileName',
+        'ConfirmPreference', 'DebugPreference', 'ErrorActionPreference', 'ErrorView',
+        'InformationPreference', 'ProgressPreference', 'VerbosePreference', 'WarningPreference',
+        'WhatIfPreference', 'OutputEncoding', 'PSDefaultParameterValues', 'PSEmailServer',
+        'PSModuleAutoLoadingPreference', 'PSNativeCommandUseErrorActionPreference', 'PSStyle',
+        'EnabledExperimentalFeatures', 'IsCoreCLR', 'IsLinux', 'IsMacOS', 'IsWindows', 'PROFILE',
+        'PSItem', 'ForEach', 'Switch', 'PSCmdlet', 'Event', 'EventArgs', 'EventSubscriber', 'Sender'
+    ),
+    [System.StringComparer]::OrdinalIgnoreCase
+)
+
+function Initialize-CheckRuntime {
+    if ('GenshinCheck.ProcessRunner' -as [type]) {
+        return
+    }
+    $csharp = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace GenshinCheck {
+    public sealed class RebindScriptBlock {
+        public object Descriptor;
+        public RebindScriptBlock(object descriptor) {
+            Descriptor = descriptor;
+        }
+    }
+
+    internal static class JobHelper {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IO_COUNTERS {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(
+            IntPtr hJob,
+            int infoClass,
+            ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info,
+            uint length
+        );
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(IntPtr hJob, uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static IntPtr CreateKillOnCloseJob() {
+            IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+            if (job == IntPtr.Zero) {
+                return IntPtr.Zero;
+            }
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())) {
+                CloseHandle(job);
+                return IntPtr.Zero;
+            }
+            return job;
+        }
+
+        public static void AssignProcess(IntPtr job, Process proc) {
+            if (job == IntPtr.Zero || proc == null) {
+                return;
+            }
+            try {
+                if (!proc.HasExited) {
+                    AssignProcessToJobObject(job, proc.Handle);
+                }
+            } catch (InvalidOperationException ex) {
+                // Safe: process exited before handle lookup during race with short-lived child.
+                System.Diagnostics.Debug.WriteLine("AssignProcess skipped (exited): " + ex.Message);
+            } catch (System.ComponentModel.Win32Exception ex) {
+                // Safe: OS denied or raced on transient handle; explicit Kill(true) covers fallback.
+                Console.Error.WriteLine("[runner] WARN: AssignProcessToJobObject failed: " + ex.Message);
+            }
+        }
+
+        public static void TerminateJob(IntPtr job) {
+            if (job != IntPtr.Zero) {
+                TerminateJobObject(job, 130);
+            }
+        }
+
+        public static void CloseJob(IntPtr job) {
+            if (job != IntPtr.Zero) {
+                CloseHandle(job);
+            }
+        }
+    }
+
+    public sealed class CheckContext {
+        public readonly string Name;
+        public readonly bool BelowNormal;
+        public readonly bool StreamLive;
+        private readonly TextWriter _liveOut;
+        private readonly StringBuilder _buffer = new StringBuilder();
+        private readonly object _bufLock = new object();
+        private readonly HashSet<Process> _procs = new HashSet<Process>();
+        private readonly HashSet<IntPtr> _jobs = new HashSet<IntPtr>();
+        private readonly object _procLock = new object();
+        private volatile bool _cancelled;
+
+        public bool IsCancelled {
+            get { return _cancelled; }
+        }
+
+        public CheckContext(string name, bool belowNormal, bool streamLive, TextWriter liveOut) {
+            Name = name;
+            BelowNormal = belowNormal;
+            StreamLive = streamLive;
+            _liveOut = liveOut;
+        }
+
+        public void WriteLine(string value) {
+            string line = value ?? string.Empty;
+            lock (_bufLock) {
+                _buffer.AppendLine(line);
+            }
+            if (StreamLive && _liveOut != null) {
+                lock (ConsoleRouter.ConsoleLock) {
+                    _liveOut.WriteLine(line);
+                }
+            }
+        }
+
+        public void Write(string value) {
+            string text = value ?? string.Empty;
+            lock (_bufLock) {
+                _buffer.Append(text);
+            }
+            if (StreamLive && _liveOut != null) {
+                lock (ConsoleRouter.ConsoleLock) {
+                    _liveOut.Write(text);
+                }
+            }
+        }
+
+        public void Write(char value) {
+            lock (_bufLock) {
+                _buffer.Append(value);
+            }
+            if (StreamLive && _liveOut != null) {
+                lock (ConsoleRouter.ConsoleLock) {
+                    _liveOut.Write(value);
+                }
+            }
+        }
+
+        public string GetBufferedOutput() {
+            lock (_bufLock) {
+                return _buffer.ToString();
+            }
+        }
+
+        public bool RegisterProcess(Process proc, IntPtr job) {
+            lock (_procLock) {
+                if (_cancelled) {
+                    return false;
+                }
+                _procs.Add(proc);
+                if (job != IntPtr.Zero) {
+                    _jobs.Add(job);
+                }
+                return true;
+            }
+        }
+
+        public void UnregisterProcess(Process proc, IntPtr job) {
+            lock (_procLock) {
+                _procs.Remove(proc);
+                if (job != IntPtr.Zero) {
+                    _jobs.Remove(job);
+                }
+            }
+        }
+
+        public void CancelAndKillAll() {
+            List<Process> procSnapshot;
+            List<IntPtr> jobSnapshot;
+            lock (_procLock) {
+                _cancelled = true;
+                procSnapshot = new List<Process>(_procs);
+                jobSnapshot = new List<IntPtr>(_jobs);
+            }
+            foreach (IntPtr job in jobSnapshot) {
+                JobHelper.TerminateJob(job);
+            }
+            foreach (Process p in procSnapshot) {
+                try {
+                    if (!p.HasExited) {
+                        p.Kill(true);
+                    }
+                } catch (InvalidOperationException ex) {
+                    // Safe: process exited between snapshot and Kill(true).
+                    System.Diagnostics.Debug.WriteLine("Kill skipped (exited): " + ex.Message);
+                } catch (System.ComponentModel.Win32Exception ex) {
+                    // Safe: process already terminating or access denied on closing child tree.
+                    Console.Error.WriteLine("[runner] WARN: Process.Kill failed: " + ex.Message);
+                }
+            }
+        }
+    }
+
+    public sealed class ConsoleRouter : TextWriter {
+        public static readonly AsyncLocal<CheckContext> Current = new AsyncLocal<CheckContext>();
+        public static readonly object ConsoleLock = new object();
+        public readonly TextWriter Original;
+
+        public ConsoleRouter(TextWriter original) {
+            Original = original;
+        }
+
+        public override Encoding Encoding {
+            get { return Original.Encoding; }
+        }
+
+        public override void Write(char value) {
+            CheckContext ctx = Current.Value;
+            if (ctx != null) {
+                ctx.Write(value);
+            } else {
+                lock (ConsoleLock) {
+                    Original.Write(value);
+                }
+            }
+        }
+
+        public override void Write(string value) {
+            CheckContext ctx = Current.Value;
+            if (ctx != null) {
+                ctx.Write(value);
+            } else {
+                lock (ConsoleLock) {
+                    Original.Write(value);
+                }
+            }
+        }
+
+        public override void WriteLine() {
+            WriteLine(string.Empty);
+        }
+
+        public override void WriteLine(string value) {
+            CheckContext ctx = Current.Value;
+            if (ctx != null) {
+                ctx.WriteLine(value);
+            } else {
+                lock (ConsoleLock) {
+                    Original.WriteLine(value);
+                }
+            }
+        }
+
+        public override void Flush() {
+            CheckContext ctx = Current.Value;
+            if (ctx == null) {
+                lock (ConsoleLock) {
+                    Original.Flush();
+                }
+            }
+        }
+
+        public void WriteBlockAtomic(string text) {
+            lock (ConsoleLock) {
+                Original.Write(text);
+                Original.Flush();
+            }
+        }
+    }
+
+    public static class ProcessRunner {
+        public static int Run(string filePath, string[] arguments, string workingDirectory, CheckContext ctx) {
+            if (ctx != null && ctx.IsCancelled) {
+                return 130;
+            }
+
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = filePath;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            if (!string.IsNullOrWhiteSpace(workingDirectory)) {
+                psi.WorkingDirectory = workingDirectory;
+            }
+            if (arguments != null) {
+                for (int i = 0; i < arguments.Length; i++) {
+                    psi.ArgumentList.Add(arguments[i] ?? string.Empty);
+                }
+            }
+
+            IntPtr job = JobHelper.CreateKillOnCloseJob();
+            try {
+                using (Process proc = new Process()) {
+                    proc.StartInfo = psi;
+                    proc.Start();
+                    JobHelper.AssignProcess(job, proc);
+
+                    if (ctx != null && ctx.BelowNormal) {
+                        try {
+                            if (!proc.HasExited) {
+                                proc.PriorityClass = ProcessPriorityClass.BelowNormal;
+                            }
+                        } catch (InvalidOperationException ex) {
+                            // Safe: fast child exited before PriorityClass could be lowered.
+                            System.Diagnostics.Debug.WriteLine("PriorityClass skipped (exited): " + ex.Message);
+                        } catch (System.ComponentModel.Win32Exception ex) {
+                            // Safe: OS refused priority adjustment; child executes normally at default priority.
+                            Console.Error.WriteLine("[runner] WARN: PriorityClass BelowNormal skipped: " + ex.Message);
+                        }
+                    }
+
+                    if (ctx != null && !ctx.RegisterProcess(proc, job)) {
+                        JobHelper.TerminateJob(job);
+                        try {
+                            if (!proc.HasExited) {
+                                proc.Kill(true);
+                            }
+                        } catch (InvalidOperationException ex) {
+                            // Safe: child already exited when cancel raced before tracking.
+                            System.Diagnostics.Debug.WriteLine("Pre-run Kill skipped (exited): " + ex.Message);
+                        } catch (System.ComponentModel.Win32Exception ex) {
+                            // Safe: child already terminating; WaitForExit below drains or times out.
+                            Console.Error.WriteLine("[runner] WARN: pre-run Kill failed: " + ex.Message);
+                        }
+                        try {
+                            proc.WaitForExit(2000);
+                        } catch (InvalidOperationException ex) {
+                            // Safe: process handle already released during abort.
+                            System.Diagnostics.Debug.WriteLine("WaitForExit skipped: " + ex.Message);
+                        } catch (System.ComponentModel.Win32Exception ex) {
+                            // Safe: WaitForExit failed on aborting child handle.
+                            Console.Error.WriteLine("[runner] WARN: WaitForExit failed: " + ex.Message);
+                        }
+                        return 130;
+                    }
+
+                    try {
+                        Action<StreamReader> drain = delegate(StreamReader reader) {
+                            try {
+                                string line;
+                                while ((line = reader.ReadLine()) != null) {
+                                    if (ctx != null) {
+                                        ctx.WriteLine(line);
+                                    } else {
+                                        Console.Out.WriteLine(line);
+                                    }
+                                }
+                            } catch (System.IO.IOException ex) {
+                                // Safe: pipe closed abruptly when cancelled child process tree exited.
+                                System.Diagnostics.Debug.WriteLine("Pipe drain closed: " + ex.Message);
+                            } catch (ObjectDisposedException ex) {
+                                // Safe: stream reader disposed during runner teardown.
+                                System.Diagnostics.Debug.WriteLine("Pipe drain disposed: " + ex.Message);
+                            }
+                        };
+
+                        Task outTask = Task.Run(delegate { drain(proc.StandardOutput); });
+                        Task errTask = Task.Run(delegate { drain(proc.StandardError); });
+
+                        proc.WaitForExit();
+                        try {
+                            Task.WaitAll(new Task[] { outTask, errTask }, (ctx != null && ctx.IsCancelled) ? 1500 : 10000);
+                        } catch (AggregateException ex) {
+                            // Safe: stream drain tasks aborted when child pipes closed on cancel.
+                            Console.Error.WriteLine("[runner] WARN: output drain wait failed: " + ex.Message);
+                        } catch (ObjectDisposedException ex) {
+                            // Safe: wait handle disposed while completing output drain.
+                            System.Diagnostics.Debug.WriteLine("WaitAll disposed: " + ex.Message);
+                        }
+
+                        if (ctx != null && ctx.IsCancelled) {
+                            return 130;
+                        }
+                        return proc.ExitCode;
+                    } finally {
+                        if (ctx != null) {
+                            ctx.UnregisterProcess(proc, job);
+                        }
+                    }
+                }
+            } finally {
+                JobHelper.CloseJob(job);
+            }
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $csharp -ErrorAction Stop
+}
+
+function Invoke-NativeStream {
+    param(
+        [string]$FilePath,
+        [string[]]$ArgumentList = @()
+    )
+
+    Initialize-CheckRuntime
+    $resolvedPath = $FilePath
+    if (Test-Path -LiteralPath $FilePath -PathType Leaf) {
+        $resolvedPath = [System.IO.Path]::GetFullPath($FilePath)
+    } else {
+        $cmd = Get-Command -Name $FilePath -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+            $resolvedPath = $cmd.Source
+        }
+    }
+
+    $argArray = [string[]]@($ArgumentList)
+    if ($resolvedPath -match '\.(?i)(cmd|bat)$') {
+        $wrapped = New-Object System.Collections.Generic.List[string]
+        $wrapped.Add('/d')
+        $wrapped.Add('/c')
+        $wrapped.Add($resolvedPath)
+        foreach ($a in $argArray) { $wrapped.Add($a) }
+        $resolvedPath = 'cmd.exe'
+        $argArray = $wrapped.ToArray()
+    }
+
+    $workDir = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    $ctx = [GenshinCheck.ConsoleRouter]::Current.Value
+    $rc = [GenshinCheck.ProcessRunner]::Run($resolvedPath, $argArray, $workDir, $ctx)
+    $global:LASTEXITCODE = $rc
+    return [int]$rc
+}
+
+function New-WorkerInitialSessionState {
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $helperFuncs = @(
+        'Normalize-RepoPath'
+        'Evaluate-Guards'
+        'Count-RustIgnoreInDir'
+        'Count-RustIgnoreAtRef'
+        'Get-ChangedBaselineFiles'
+        'Initialize-CheckRuntime'
+        'Invoke-NativeStream'
+        'Enter-QaRunLock'
+        'Exit-QaRunLock'
+        'Resolve-CargoTargetDirectory'
+        'Invoke-LockedBuildAndCopy'
+    )
+    foreach ($fnName in $helperFuncs) {
+        $fnItem = Get-Item -LiteralPath "Function:\$fnName" -ErrorAction Stop
+        $iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($fnItem.Name, $fnItem.Definition))
+    }
+    $constVars = @{
+        CheckOrder             = $script:CheckOrder
+        ProtectedBaselineFiles = $script:ProtectedBaselineFiles
+        RustIgnoreAttr         = $script:RustIgnoreAttr
+        LowPriorityChecks      = $script:LowPriorityChecks
+        QaRunMutexName         = $script:QaRunMutexName
+    }
+    foreach ($kv in $constVars.GetEnumerator()) {
+        $iss.Variables.Add([System.Management.Automation.Runspaces.SessionStateVariableEntry]::new($kv.Key, $kv.Value, ''))
+    }
+    return $iss
+}
+
+function Export-ScriptBlockDescriptor {
+    param(
+        [scriptblock]$Sb,
+        [int]$Depth = 0
+    )
+
+    $vars = @{}
+    if ($null -ne $Sb.Module -and $Depth -lt 4) {
+        $modVars = & $Sb.Module { Get-Variable -Scope Script }
+        foreach ($v in $modVars) {
+            if ($script:WorkerAutoVars.Contains($v.Name)) { continue }
+            if ($v.Name.StartsWith('__gh_', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $skipMask = [System.Management.Automation.ScopedItemOptions]::Constant `
+                -bor [System.Management.Automation.ScopedItemOptions]::ReadOnly `
+                -bor [System.Management.Automation.ScopedItemOptions]::AllScope
+            if (($v.Options -band $skipMask) -ne 0) { continue }
+            if ($v.Value -is [scriptblock]) {
+                $vars[$v.Name] = [GenshinCheck.RebindScriptBlock]::new((Export-ScriptBlockDescriptor -Sb $v.Value -Depth ($Depth + 1)))
+            } else {
+                $vars[$v.Name] = $v.Value
+            }
+        }
+    }
+    return [PSCustomObject]@{
+        Code = $Sb.ToString()
+        Vars = $vars
+    }
+}
+
+function Get-CheckSchedule {
+    param(
+        [object[]]$Plan,
+        [switch]$Serial
+    )
+
+    $selectedLookup = @{}
+    foreach ($item in $Plan) {
+        if ($item.Selected) {
+            $selectedLookup[[string]$item.Name] = $item
+        }
+    }
+
+    $stages = New-Object System.Collections.Generic.List[object]
+    if ($Serial) {
+        foreach ($item in $Plan) {
+            if ($item.Selected) {
+                $stages.Add([PSCustomObject]@{
+                    Tracks = @([PSCustomObject]@{ Items = @($item) })
+                })
+            }
+        }
+        return @($stages.ToArray())
+    }
+
+    $stageTemplates = @(
+        [PSCustomObject]@{
+            Tracks = @(
+                [PSCustomObject]@{ Names = @('guards') }
+                [PSCustomObject]@{ Names = @('audit') }
+                [PSCustomObject]@{ Names = @('ext-i18n') }
+                [PSCustomObject]@{ Names = @('multimap-unit') }
+            )
+        }
+        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('clippy') }) }
+        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('nextest') }) }
+        [PSCustomObject]@{
+            Tracks = @(
+                [PSCustomObject]@{ Names = @('frames', 'blackbox', 'qa') }
+                [PSCustomObject]@{ Names = @('provider-fixtures', 'ext-smoke') }
+            )
+        }
+        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('web-bench') }) }
+        [PSCustomObject]@{ Tracks = @([PSCustomObject]@{ Names = @('provider-live') }) }
+    )
+
+    $placed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($template in $stageTemplates) {
+        $activeTracks = New-Object System.Collections.Generic.List[object]
+        foreach ($trackDef in $template.Tracks) {
+            $trackItems = New-Object System.Collections.Generic.List[object]
+            foreach ($name in $trackDef.Names) {
+                if ($selectedLookup.ContainsKey($name) -and $placed.Add($name)) {
+                    $trackItems.Add($selectedLookup[$name])
+                }
+            }
+            if ($trackItems.Count -gt 0) {
+                $activeTracks.Add([PSCustomObject]@{ Items = @($trackItems.ToArray()) })
+            }
+        }
+        if ($activeTracks.Count -gt 0) {
+            $stages.Add([PSCustomObject]@{ Tracks = @($activeTracks.ToArray()) })
+        }
+    }
+
+    foreach ($item in $Plan) {
+        $name = [string]$item.Name
+        if ($item.Selected -and $placed.Add($name)) {
+            $stages.Add([PSCustomObject]@{
+                Tracks = @([PSCustomObject]@{ Items = @($item) })
+            })
+        }
+    }
+
+    return @($stages.ToArray())
+}
+
+function Parse-QaCacheFromOutput {
+    param([string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return [PSCustomObject]@{ Text = $null; Hits = $null; Total = $null }
+    }
+    $allMatches = [regex]::Matches($Text, '(?i)\bcache:\s*(\d+)\s*/\s*(\d+)\b')
+    if ($allMatches.Count -eq 0) {
+        return [PSCustomObject]@{ Text = $null; Hits = $null; Total = $null }
+    }
+    $last = $allMatches[$allMatches.Count - 1]
+    $hits = [int]$last.Groups[1].Value
+    $total = [int]$last.Groups[2].Value
+    return [PSCustomObject]@{
+        Text  = "$hits/$total"
+        Hits  = $hits
+        Total = $total
+    }
+}
+
+function Get-DefaultHistoryPath {
+    $localAppData = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+        $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+    }
+    return Join-Path (Join-Path $localAppData 'GenshinHelperDev') 'check_history.jsonl'
+}
+
+function New-CheckHistoryRecord {
+    param(
+        [object]$RunResult,
+        [string]$Tier,
+        [string[]]$ExplicitChecks = @(),
+        [switch]$Serial,
+        [string]$GitSha = 'unknown',
+        [string]$Worktree = 'unknown',
+        [string]$Timestamp = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Timestamp)) {
+        $Timestamp = [DateTimeOffset]::Now.ToString('o')
+    }
+    $checksMap = [ordered]@{}
+    foreach ($r in $RunResult.Rows) {
+        $checksMap[[string]$r.Name] = [ordered]@{
+            status  = [string]$r.Status
+            seconds = $r.DurationSeconds
+        }
+    }
+    return [ordered]@{
+        timestamp       = $Timestamp
+        git_sha         = $GitSha
+        worktree        = $Worktree
+        tier            = $Tier
+        explicit_checks = @($ExplicitChecks)
+        mode            = if ($Serial) { 'serial' } else { 'parallel' }
+        serial          = [bool]$Serial
+        result          = if ($RunResult.Passed) { 'PASS' } else { 'FAIL' }
+        failed_check    = $RunResult.FailedCheck
+        exit_code       = [int]$RunResult.ExitCode
+        wall_seconds    = [double]$RunResult.WallSeconds
+        sum_seconds     = [double]$RunResult.SumOfStepsSeconds
+        qa_cache        = $RunResult.QaCacheText
+        qa_cache_hits   = $RunResult.QaCacheHits
+        qa_cache_total  = $RunResult.QaCacheTotal
+        checks          = $checksMap
+    }
+}
+
+function Write-CheckHistoryEntry {
+    param(
+        [object]$Record,
+        [string]$HistoryPath = (Get-DefaultHistoryPath)
+    )
+
+    $dir = Split-Path -Path $HistoryPath -Parent
+    if (-not [string]::IsNullOrWhiteSpace($dir) -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $line = ($Record | ConvertTo-Json -Depth 6 -Compress) + [Environment]::NewLine
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $mutex = [System.Threading.Mutex]::new($false, 'Local\GenshinHelperCheckHistoryWrite')
+    $acquired = $false
+    try {
+        try {
+            $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds(5))
+        } catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
+        }
+        [System.IO.File]::AppendAllText($HistoryPath, $line, $utf8NoBom)
+    } finally {
+        if ($acquired) {
+            try {
+                $mutex.ReleaseMutex()
+            } catch [System.ApplicationException], [System.ObjectDisposedException] {
+                # Safe: mutex ownership already lost or handle disposed during history teardown.
+                [Console]::Error.WriteLine("[history] WARN: mutex release skipped: $($_.Exception.Message)")
+            }
+        }
+        $mutex.Dispose()
+    }
+}
+
+function Read-CheckHistory {
+    param(
+        [string]$HistoryPath = (Get-DefaultHistoryPath),
+        [int]$Count = 10
+    )
+
+    if ($Count -lt 1) { $Count = 10 }
+    if (-not (Test-Path -LiteralPath $HistoryPath -PathType Leaf)) {
+        return @()
+    }
+    $lines = [System.IO.File]::ReadAllLines($HistoryPath, [System.Text.Encoding]::UTF8)
+    $parsed = New-Object System.Collections.Generic.List[object]
+    $malformedCount = 0
+    foreach ($raw in $lines) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        try {
+            $obj = $raw | ConvertFrom-Json
+            if ($null -ne $obj) {
+                $parsed.Add($obj)
+            }
+        } catch [System.ArgumentException], [System.FormatException], [System.InvalidOperationException] {
+            # Safe: ignore corrupt JSONL entry and report skipped count once after parsing.
+            $malformedCount++
+        }
+    }
+    if ($malformedCount -gt 0) {
+        [Console]::Error.WriteLine("[history] skipped $malformedCount malformed line(s)")
+    }
+    if ($parsed.Count -le $Count) {
+        return @($parsed.ToArray())
+    }
+    $start = $parsed.Count - $Count
+    $slice = New-Object System.Collections.Generic.List[object]
+    for ($k = $start; $k -lt $parsed.Count; $k++) {
+        $slice.Add($parsed[$k])
+    }
+    return @($slice.ToArray())
+}
+
+function Format-CheckHistoryTable {
+    param([object[]]$Records = @())
+
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($Records.Count -eq 0) {
+        $out.Add('No check history recorded yet.')
+        return @($out.ToArray())
+    }
+    $fmt = '{0,-19}  {1,-8}  {2,-24}  {3,-12}  {4,-18}  {5,8}  {6,8}  {7,8}'
+    $out.Add(($fmt -f 'Timestamp', 'SHA', 'Worktree', 'Mode', 'Result', 'Wall', 'Sum', 'QA Cache'))
+    $out.Add(($fmt -f '-------------------', '--------', '------------------------', '------------', '------------------', '--------', '--------', '--------'))
+    foreach ($rec in $Records) {
+        if ($rec.timestamp -is [DateTimeOffset]) {
+            $tsStr = $rec.timestamp.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+        } elseif ($rec.timestamp -is [DateTime]) {
+            $tsStr = $rec.timestamp.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+        } else {
+            $tsStr = [string]$rec.timestamp
+            $dto = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse($tsStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$dto)) {
+                $tsStr = $dto.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+            } elseif ($tsStr.Length -gt 19) {
+                $tsStr = $tsStr.Substring(0, 19)
+            }
+        }
+        $sha = if ([string]::IsNullOrWhiteSpace([string]$rec.git_sha)) { '-' } else { [string]$rec.git_sha }
+        if ($sha.Length -gt 8) { $sha = $sha.Substring(0, 8) }
+        $wt = if ([string]::IsNullOrWhiteSpace([string]$rec.worktree)) { '-' } else { [string]$rec.worktree }
+        if ($wt.Length -gt 24) { $wt = $wt.Substring(0, 22) + '..' }
+        $explicitCount = if ($null -ne $rec.explicit_checks) { @($rec.explicit_checks).Count } else { 0 }
+        $modeBase = if ($explicitCount -gt 0) { 'explicit' } else { [string]$rec.tier }
+        if ([string]::IsNullOrWhiteSpace($modeBase)) { $modeBase = 'auto' }
+        $modeTag = if ($rec.serial) { "$modeBase/ser" } else { "$modeBase/par" }
+        if ($modeTag.Length -gt 12) { $modeTag = $modeTag.Substring(0, 12) }
+        $resStr = if ([string]$rec.result -eq 'PASS') { 'PASS' } elseif (-not [string]::IsNullOrWhiteSpace([string]$rec.failed_check)) { "FAIL($($rec.failed_check))" } else { 'FAIL' }
+        if ($resStr.Length -gt 18) { $resStr = $resStr.Substring(0, 16) + '..' }
+        $wallStr = Format-Duration -Seconds ([Nullable[double]]$rec.wall_seconds)
+        $sumStr = Format-Duration -Seconds ([Nullable[double]]$rec.sum_seconds)
+        $cacheStr = if ([string]::IsNullOrWhiteSpace([string]$rec.qa_cache)) { '-' } else { [string]$rec.qa_cache }
+        $out.Add(($fmt -f $tsStr, $sha, $wt, $modeTag, $resStr, $wallStr, $sumStr, $cacheStr))
+    }
+    return @($out.ToArray())
+}
+
 function Invoke-CheckRunner {
     param(
         [object[]]$Plan,
         [hashtable]$Executors,
         [string[]]$NoticeLines = @(),
         [switch]$Quiet,
-        [string[]]$LowPriorityChecks = @()
+        [string[]]$LowPriorityChecks = @(),
+        [switch]$Serial,
+        [System.IO.TextWriter]$OutputWriter = $null
     )
 
-    $rows = New-Object System.Collections.Generic.List[object]
+    Initialize-CheckRuntime
+    $baseWriter = if ($null -ne $OutputWriter) { $OutputWriter } else { [Console]::Out }
+    $router = [GenshinCheck.ConsoleRouter]::new($baseWriter)
+    $prevOut = [Console]::Out
+    [Console]::SetOut($router)
+
+    $orderIndex = @{}
+    for ($idx = 0; $idx -lt $Plan.Count; $idx++) {
+        $orderIndex[[string]$Plan[$idx].Name] = $idx
+    }
+
+    $resultsByName = @{}
     $failedCheck = $null
     $firstFailureCode = 0
     $totalStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $workDir = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    $capturedSb = New-Object System.Text.StringBuilder
 
+    $writeVisible = {
+        param([string]$Block)
+        $null = $capturedSb.Append($Block)
+        if (-not $Quiet) {
+            $router.WriteBlockAtomic($Block)
+        }
+    }
+
+    $flushBufferedBlock = {
+        param([string]$CheckName, [string]$Reason, [string]$Body)
+        $header = [Environment]::NewLine + "===> [$CheckName] ($Reason)" + [Environment]::NewLine
+        if ([string]::IsNullOrEmpty($Body)) {
+            & $writeVisible $header
+        } else {
+            $trimmed = $Body.TrimEnd("`r", "`n")
+            & $writeVisible ($header + $trimmed + [Environment]::NewLine)
+        }
+    }
+
+    try {
+        $stages = @(Get-CheckSchedule -Plan $Plan -Serial:$Serial)
+        foreach ($stage in $stages) {
+            if ($null -ne $failedCheck) { break }
+            $stageTracks = @($stage.Tracks)
+
+            if ($stageTracks.Count -eq 1) {
+                $track = @($stageTracks[0].Items)
+                foreach ($item in $track) {
+                    if ($null -ne $failedCheck) { break }
+                    $name = [string]$item.Name
+                    $isLow = ($LowPriorityChecks -contains $name)
+                    $streamLive = (-not $Quiet) -and ($null -eq $OutputWriter)
+                    $liveTarget = if ($null -ne $OutputWriter) { $OutputWriter } else { $router.Original }
+                    $ctx = [GenshinCheck.CheckContext]::new($name, $isLow, $streamLive, $liveTarget)
+
+                    $headerBlock = [Environment]::NewLine + "===> [$name] ($($item.Reason))" + [Environment]::NewLine
+                    if ($streamLive) {
+                        & $writeVisible $headerBlock
+                    }
+
+                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                    $outcome = @{ ExitCode = 0 }
+                    [GenshinCheck.ConsoleRouter]::Current.Value = $ctx
+                    try {
+                        if (-not $Executors.ContainsKey($name)) {
+                            throw "No executor registered for check '$name'."
+                        }
+                        & $Executors[$name] $outcome
+                        $exitCode = [int]$outcome.ExitCode
+                    } catch {
+                        $exitCode = 1
+                        $ctx.WriteLine("[$name] ERROR: $($_.Exception.Message)")
+                    } finally {
+                        [GenshinCheck.ConsoleRouter]::Current.Value = $null
+                        $sw.Stop()
+                    }
+
+                    $dur = [math]::Round($sw.Elapsed.TotalSeconds, 3)
+                    $buf = $ctx.GetBufferedOutput()
+                    if ($streamLive) {
+                        $null = $capturedSb.Append($buf)
+                    } else {
+                        & $flushBufferedBlock $name $item.Reason $buf
+                    }
+
+                    if ($exitCode -eq 0) {
+                        $resultsByName[$name] = @{ Status = 'PASS'; DurationSeconds = $dur; ExitCode = 0; Output = $buf }
+                    } else {
+                        $failedCheck = $name
+                        $firstFailureCode = if ($exitCode -ne 0) { $exitCode } else { 1 }
+                        $resultsByName[$name] = @{ Status = 'FAIL'; DurationSeconds = $dur; ExitCode = $firstFailureCode; Output = $buf }
+                        break
+                    }
+                }
+                continue
+            }
+
+            # Multi-track parallel stage: one isolated Runspace per track; buffer while sibling tracks live.
+            $iss = New-WorkerInitialSessionState
+            $trackStates = New-Object System.Collections.Generic.List[object]
+            $workerScript = {
+                param($__gh_desc, $__gh_ctx, $__gh_outcome, $__gh_name, $__gh_workDir, $__gh_doneTicks)
+                function __GhImportDescriptor($__gh_d) {
+                    $__gh_rebind = {
+                        param($__gh_node, $__gh_impFn)
+                        foreach ($__gh_cn in @('CheckOrder', 'ProtectedBaselineFiles', 'RustIgnoreAttr', 'LowPriorityChecks', 'QaRunMutexName')) {
+                            $__gh_cv = Get-Variable -Name $__gh_cn -Scope Global -ErrorAction SilentlyContinue
+                            if ($null -ne $__gh_cv) {
+                                Set-Variable -Name $__gh_cn -Value $__gh_cv.Value -Scope Local
+                            }
+                        }
+                        foreach ($__gh_kv in $__gh_node.Vars.GetEnumerator()) {
+                            $__gh_val = $__gh_kv.Value
+                            if ($__gh_val -is [GenshinCheck.RebindScriptBlock]) {
+                                $__gh_val = & $__gh_impFn $__gh_val.Descriptor
+                            }
+                            Set-Variable -Name $__gh_kv.Key -Value $__gh_val -Scope Local
+                        }
+                        return [scriptblock]::Create($__gh_node.Code).GetNewClosure()
+                    }
+                    return (& $__gh_rebind $__gh_d ${function:__GhImportDescriptor})
+                }
+
+                Set-StrictMode -Version Latest
+                $ErrorActionPreference = 'Stop'
+                if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+                    $PSNativeCommandUseErrorActionPreference = $false
+                }
+                Set-Location -LiteralPath $__gh_workDir
+                [GenshinCheck.ConsoleRouter]::Current.Value = $__gh_ctx
+                try {
+                    $__gh_sb = __GhImportDescriptor $__gh_desc
+                    & $__gh_sb $__gh_outcome
+                } catch {
+                    if ($null -ne $__gh_ctx -and $__gh_ctx.IsCancelled) {
+                        $__gh_outcome.ExitCode = 130
+                    } else {
+                        $__gh_outcome.ExitCode = 1
+                        [Console]::Out.WriteLine("[$__gh_name] ERROR: $($_.Exception.Message)")
+                    }
+                } finally {
+                    [GenshinCheck.ConsoleRouter]::Current.Value = $null
+                    $__gh_doneTicks[0] = [System.Diagnostics.Stopwatch]::GetTimestamp()
+                }
+            }
+
+            try {
+                foreach ($trackObj in $stageTracks) {
+                    $rs = [runspacefactory]::CreateRunspace($iss)
+                    $rs.Open()
+                    $trackStates.Add([PSCustomObject]@{
+                        Items     = @($trackObj.Items)
+                        NextIndex = 0
+                        Runspace  = $rs
+                        ActiveJob = $null
+                        Done      = $false
+                    })
+                }
+
+                $startNextOnTrack = {
+                    param($TrackState)
+                    while ($TrackState.NextIndex -lt $TrackState.Items.Count) {
+                        $item = $TrackState.Items[$TrackState.NextIndex]
+                        $name = [string]$item.Name
+                        if (-not $Executors.ContainsKey($name)) {
+                            $resultsByName[$name] = @{ Status = 'FAIL'; DurationSeconds = 0.0; ExitCode = 1; Output = "No executor registered for check '$name'." }
+                            & $flushBufferedBlock $name $item.Reason "[$name] ERROR: No executor registered for check '$name'."
+                            $script:__gh_stageImmediateFail = @{ Name = $name; Code = 1 }
+                            $TrackState.Done = $true
+                            return
+                        }
+                        $otherAlive = $false
+                        foreach ($other in $trackStates) {
+                            if (-not [object]::ReferenceEquals($other, $TrackState) -and -not $other.Done) {
+                                $otherAlive = $true
+                                break
+                            }
+                        }
+                        $isLow = ($LowPriorityChecks -contains $name)
+                        $streamLive = (-not $Quiet) -and (-not $otherAlive) -and ($null -eq $OutputWriter)
+                        $liveTarget = if ($null -ne $OutputWriter) { $OutputWriter } else { $router.Original }
+                        $ctx = [GenshinCheck.CheckContext]::new($name, $isLow, $streamLive, $liveTarget)
+                        if ($streamLive) {
+                            & $writeVisible ([Environment]::NewLine + "===> [$name] ($($item.Reason))" + [Environment]::NewLine)
+                        }
+
+                        $desc = Export-ScriptBlockDescriptor -Sb $Executors[$name]
+                        $outcome = @{ ExitCode = 0 }
+                        $doneTicks = [long[]]@(0)
+                        $ps = [powershell]::Create()
+                        $ps.Runspace = $TrackState.Runspace
+                        $null = $ps.AddScript($workerScript).AddArgument($desc).AddArgument($ctx).AddArgument($outcome).AddArgument($name).AddArgument($workDir).AddArgument($doneTicks)
+                        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                        $ar = $ps.BeginInvoke()
+                        $TrackState.ActiveJob = [PSCustomObject]@{
+                            Track       = $TrackState
+                            Item        = $item
+                            Name        = $name
+                            Reason      = [string]$item.Reason
+                            PowerShell  = $ps
+                            AsyncResult = $ar
+                            Context     = $ctx
+                            Outcome     = $outcome
+                            DoneTicks   = $doneTicks
+                            Stopwatch   = $sw
+                            Cancelled   = $false
+                            StreamLive  = $streamLive
+                        }
+                        return
+                    }
+                    $TrackState.Done = $true
+                }
+
+                $script:__gh_stageImmediateFail = $null
+                foreach ($ts in $trackStates) {
+                    & $startNextOnTrack $ts
+                    if ($null -ne $script:__gh_stageImmediateFail) {
+                        $failedCheck = $script:__gh_stageImmediateFail.Name
+                        $firstFailureCode = $script:__gh_stageImmediateFail.Code
+                        break
+                    }
+                }
+
+                while ($null -eq $failedCheck) {
+                    $activeJobs = @($trackStates | Where-Object { $null -ne $_.ActiveJob } | ForEach-Object { $_.ActiveJob })
+                    if ($activeJobs.Count -eq 0) {
+                        break
+                    }
+                    $waitHandles = [System.Threading.WaitHandle[]]@($activeJobs | ForEach-Object { $_.AsyncResult.AsyncWaitHandle })
+                    $null = [System.Threading.WaitHandle]::WaitAny($waitHandles, 50)
+
+                    $completedJobs = @(
+                        $activeJobs |
+                            Where-Object { $_.AsyncResult.IsCompleted } |
+                            Sort-Object -Property @{ Expression = { $t = $_.DoneTicks[0]; if ($t -gt 0) { $t } else { [long]::MaxValue } } }, @{ Expression = { $orderIndex[$_.Name] } }
+                    )
+                    if ($completedJobs.Count -eq 0) {
+                        continue
+                    }
+
+                    $tracksToAdvance = New-Object System.Collections.Generic.List[object]
+                    foreach ($job in $completedJobs) {
+                        $job.Stopwatch.Stop()
+                        $dur = [math]::Round($job.Stopwatch.Elapsed.TotalSeconds, 3)
+                        $invokeErr = $null
+                        try {
+                            $null = $job.PowerShell.EndInvoke($job.AsyncResult)
+                        } catch {
+                            $invokeErr = $_.Exception.Message
+                        }
+                        if ($job.PowerShell.Streams.Error.Count -gt 0 -and [string]::IsNullOrWhiteSpace($invokeErr)) {
+                            $invokeErr = [string]$job.PowerShell.Streams.Error[0]
+                        }
+                        $job.PowerShell.Dispose()
+                        $job.Track.ActiveJob = $null
+
+                        $exitCode = [int]$job.Outcome.ExitCode
+                        if ($null -ne $invokeErr -and $exitCode -eq 0) {
+                            $exitCode = 1
+                            $job.Context.WriteLine("[$($job.Name)] ERROR: $invokeErr")
+                        }
+                        $buf = $job.Context.GetBufferedOutput()
+                        if ($job.StreamLive) {
+                            $null = $capturedSb.Append($buf)
+                        } else {
+                            & $flushBufferedBlock $job.Name $job.Reason $buf
+                        }
+
+                        if ($exitCode -eq 0) {
+                            $resultsByName[$job.Name] = @{ Status = 'PASS'; DurationSeconds = $dur; ExitCode = 0; Output = $buf }
+                            $tracksToAdvance.Add($job.Track)
+                        } else {
+                            $code = if ($exitCode -ne 0) { $exitCode } else { 1 }
+                            $resultsByName[$job.Name] = @{ Status = 'FAIL'; DurationSeconds = $dur; ExitCode = $code; Output = $buf }
+                            if ($null -eq $failedCheck) {
+                                $failedCheck = $job.Name
+                                $firstFailureCode = $code
+                                foreach ($otherTrack in $trackStates) {
+                                    $otherJob = $otherTrack.ActiveJob
+                                    if ($null -ne $otherJob) {
+                                        $otherJob.Cancelled = $true
+                                        $otherJob.Context.CancelAndKillAll()
+                                        try {
+                                            $null = $otherJob.PowerShell.BeginStop($null, $null)
+                                        } catch [System.InvalidOperationException], [System.ObjectDisposedException] {
+                                            # Safe: sibling pipeline already stopping or disposed during fail-fast cancel.
+                                            [System.Diagnostics.Debug]::WriteLine("BeginStop skipped for $($otherJob.Name): $($_.Exception.Message)")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if ($null -ne $failedCheck) {
+                        foreach ($otherTrack in $trackStates) {
+                            $otherJob = $otherTrack.ActiveJob
+                            if ($null -ne $otherJob) {
+                                try {
+                                    $null = $otherJob.AsyncResult.AsyncWaitHandle.WaitOne(10000)
+                                } catch [System.ObjectDisposedException] {
+                                    # Safe: wait handle already disposed because sibling finished before wait.
+                                    [System.Diagnostics.Debug]::WriteLine("WaitOne skipped for $($otherJob.Name): $($_.Exception.Message)")
+                                }
+                                $otherJob.Stopwatch.Stop()
+                                $cDur = [math]::Round($otherJob.Stopwatch.Elapsed.TotalSeconds, 3)
+                                try {
+                                    $null = $otherJob.PowerShell.EndInvoke($otherJob.AsyncResult)
+                                } catch [System.Management.Automation.PipelineStoppedException] {
+                                    # Safe: expected stop exception raised when sibling pipeline is aborted.
+                                    [System.Diagnostics.Debug]::WriteLine("Cancelled pipeline $($otherJob.Name) stopped cleanly.")
+                                } catch [System.InvalidOperationException], [System.ObjectDisposedException] {
+                                    # Safe: pipeline already stopped or disposed before EndInvoke.
+                                    [System.Diagnostics.Debug]::WriteLine("EndInvoke skipped for $($otherJob.Name): $($_.Exception.Message)")
+                                } catch [System.Management.Automation.RuntimeException], [System.AggregateException] {
+                                    # Safe: sibling task unwound with runtime error while being cancelled.
+                                    [Console]::Error.WriteLine("[runner] WARN: cancelled $($otherJob.Name) unwound with error: $($_.Exception.Message)")
+                                }
+                                $otherJob.PowerShell.Dispose()
+                                $otherTrack.ActiveJob = $null
+                                $cBuf = $otherJob.Context.GetBufferedOutput()
+                                $resultsByName[$otherJob.Name] = @{ Status = 'CANCELLED'; DurationSeconds = $cDur; ExitCode = $null; Output = $cBuf }
+                                if ($otherJob.StreamLive) {
+                                    $null = $capturedSb.Append($cBuf)
+                                } else {
+                                    $cancelNote = if ([string]::IsNullOrWhiteSpace($cBuf)) { "[$($otherJob.Name)] CANCELLED after $failedCheck failed." } else { $cBuf + [Environment]::NewLine + "[$($otherJob.Name)] CANCELLED after $failedCheck failed." }
+                                    & $flushBufferedBlock $otherJob.Name "$($otherJob.Reason); cancelled" $cancelNote
+                                }
+                            }
+                        }
+                        break
+                    }
+
+                    foreach ($t in $tracksToAdvance) {
+                        $t.NextIndex++
+                        & $startNextOnTrack $t
+                        if ($null -ne $script:__gh_stageImmediateFail) {
+                            $failedCheck = $script:__gh_stageImmediateFail.Name
+                            $firstFailureCode = $script:__gh_stageImmediateFail.Code
+                            break
+                        }
+                    }
+                }
+            } finally {
+                foreach ($ts in $trackStates) {
+                    if ($null -ne $ts.ActiveJob) {
+                        try {
+                            $ts.ActiveJob.Context.CancelAndKillAll()
+                        } catch [System.ObjectDisposedException], [System.InvalidOperationException] {
+                            # Safe: active job context already torn down before finally cleanup.
+                            [System.Diagnostics.Debug]::WriteLine("CancelAndKillAll skipped: $($_.Exception.Message)")
+                        }
+                        try {
+                            $null = $ts.ActiveJob.PowerShell.BeginStop($null, $null)
+                        } catch [System.InvalidOperationException], [System.ObjectDisposedException] {
+                            # Safe: pipeline already stopped or disposed before finally cleanup.
+                            [System.Diagnostics.Debug]::WriteLine("BeginStop skipped: $($_.Exception.Message)")
+                        }
+                        try {
+                            $null = $ts.ActiveJob.AsyncResult.AsyncWaitHandle.WaitOne(3000)
+                        } catch [System.ObjectDisposedException] {
+                            # Safe: wait handle closed because pipeline completed before finally wait.
+                            [System.Diagnostics.Debug]::WriteLine("WaitOne skipped: $($_.Exception.Message)")
+                        }
+                        try {
+                            $ts.ActiveJob.PowerShell.Dispose()
+                        } catch [System.ObjectDisposedException], [System.InvalidOperationException] {
+                            # Safe: pipeline already disposed during prior track unwind.
+                            [System.Diagnostics.Debug]::WriteLine("PowerShell.Dispose skipped: $($_.Exception.Message)")
+                        }
+                        $ts.ActiveJob = $null
+                    }
+                    if ($null -ne $ts.Runspace) {
+                        try {
+                            $ts.Runspace.Dispose()
+                        } catch [System.ObjectDisposedException], [System.InvalidOperationException], [System.Management.Automation.Runspaces.InvalidRunspaceStateException] {
+                            # Safe: worker runspace already closed or disposed.
+                            [System.Diagnostics.Debug]::WriteLine("Runspace.Dispose skipped: $($_.Exception.Message)")
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        [GenshinCheck.ConsoleRouter]::Current.Value = $null
+        [Console]::SetOut($prevOut)
+    }
+
+    $totalStopwatch.Stop()
+    $wallSeconds = [math]::Round($totalStopwatch.Elapsed.TotalSeconds, 3)
+
+    $rows = New-Object System.Collections.Generic.List[object]
     foreach ($item in $Plan) {
         $name = [string]$item.Name
         if (-not $item.Selected) {
@@ -846,75 +2085,41 @@ function Invoke-CheckRunner {
                 DurationSeconds = $null
                 ExitCode        = $null
             })
-            continue
-        }
-
-        if ($null -ne $failedCheck) {
+        } elseif ($resultsByName.ContainsKey($name)) {
+            $res = $resultsByName[$name]
+            $rows.Add([PSCustomObject]@{
+                Name            = $name
+                Status          = $res.Status
+                DurationSeconds = $res.DurationSeconds
+                ExitCode        = $res.ExitCode
+            })
+        } else {
             $rows.Add([PSCustomObject]@{
                 Name            = $name
                 Status          = 'NOT RUN'
                 DurationSeconds = $null
                 ExitCode        = $null
             })
-            continue
-        }
-
-        if (-not $Quiet) {
-            [Console]::Out.WriteLine('')
-            [Console]::Out.WriteLine("===> [$name] ($($item.Reason))")
-        }
-
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $outcome = @{ ExitCode = 0 }
-        try {
-            if (-not $Executors.ContainsKey($name)) {
-                throw "No executor registered for check '$name'."
-            }
-            if ($LowPriorityChecks -contains $name) {
-                Invoke-WithProcessPriority -Priority ([System.Diagnostics.ProcessPriorityClass]::BelowNormal) -Action {
-                    & $Executors[$name] $outcome
-                }
-            } else {
-                & $Executors[$name] $outcome
-            }
-            $exitCode = [int]$outcome.ExitCode
-        } catch {
-            $exitCode = 1
-            if (-not $Quiet) {
-                [Console]::Out.WriteLine("[$name] ERROR: $($_.Exception.Message)")
-            }
-        } finally {
-            $sw.Stop()
-        }
-
-        $dur = [math]::Round($sw.Elapsed.TotalSeconds, 3)
-        if ($exitCode -eq 0) {
-            $rows.Add([PSCustomObject]@{
-                Name            = $name
-                Status          = 'PASS'
-                DurationSeconds = $dur
-                ExitCode        = 0
-            })
-        } else {
-            $failedCheck = $name
-            $firstFailureCode = if ($exitCode -ne 0) { $exitCode } else { 1 }
-            $rows.Add([PSCustomObject]@{
-                Name            = $name
-                Status          = 'FAIL'
-                DurationSeconds = $dur
-                ExitCode        = $firstFailureCode
-            })
         }
     }
 
-    $totalStopwatch.Stop()
-    $totalSeconds = [math]::Round($totalStopwatch.Elapsed.TotalSeconds, 3)
-
     $ranRows = @($rows | Where-Object { $null -ne $_.DurationSeconds })
+    $sumSecondsRaw = 0.0
+    foreach ($rr in $ranRows) {
+        $sumSecondsRaw += [double]$rr.DurationSeconds
+    }
+    $sumOfStepsSeconds = [math]::Round($sumSecondsRaw, 3)
+
     $slowest = if ($ranRows.Count -gt 0) {
         $ranRows | Sort-Object -Property DurationSeconds -Descending | Select-Object -First 1
     } else {
         $null
+    }
+
+    $qaCache = if ($resultsByName.ContainsKey('qa')) {
+        Parse-QaCacheFromOutput -Text ([string]$resultsByName['qa'].Output)
+    } else {
+        [PSCustomObject]@{ Text = $null; Hits = $null; Total = $null }
     }
 
     $resultLine = if ($null -eq $failedCheck) { 'RESULT: PASS' } else { "RESULT: FAIL ($failedCheck)" }
@@ -928,7 +2133,7 @@ function Invoke-CheckRunner {
         $durStr = Format-Duration -Seconds $r.DurationSeconds
         $summaryLines.Add(('{0,-17}  {1,-12}  {2,10}' -f $r.Name, $r.Status, $durStr))
     }
-    $summaryLines.Add("Total time: $(Format-Duration -Seconds $totalSeconds)")
+    $summaryLines.Add("Wall time: $(Format-Duration -Seconds $wallSeconds)  |  Sum of steps: $(Format-Duration -Seconds $sumOfStepsSeconds)")
     if ($null -ne $slowest) {
         $summaryLines.Add("Slowest step: $($slowest.Name) ($(Format-Duration -Seconds $slowest.DurationSeconds))")
     } else {
@@ -942,61 +2147,28 @@ function Invoke-CheckRunner {
     $summaryLines.Add($resultLine)
 
     if (-not $Quiet) {
-        foreach ($line in $summaryLines) {
-            [Console]::Out.WriteLine($line)
-        }
+        $summaryBlock = ($summaryLines -join [Environment]::NewLine) + [Environment]::NewLine
+        $null = $capturedSb.Append($summaryBlock)
+        $baseWriter.Write($summaryBlock)
+        $baseWriter.Flush()
     }
 
     return [PSCustomObject]@{
-        Passed         = ($null -eq $failedCheck)
-        FailedCheck    = $failedCheck
-        ExitCode       = if ($null -eq $failedCheck) { 0 } else { $firstFailureCode }
-        ResultLine     = $resultLine
-        Rows           = @($rows.ToArray())
-        TotalSeconds   = $totalSeconds
-        SlowestName    = if ($null -ne $slowest) { $slowest.Name } else { $null }
-        SlowestSeconds = if ($null -ne $slowest) { $slowest.DurationSeconds } else { $null }
-        SummaryLines   = @($summaryLines.ToArray())
-    }
-}
-
-function Invoke-NativeStream {
-    param(
-        [string]$FilePath,
-        [string[]]$ArgumentList = @()
-    )
-
-    $global:LASTEXITCODE = 0
-    & $FilePath @ArgumentList | ForEach-Object { [Console]::Out.WriteLine([string]$_) }
-    return [int]$LASTEXITCODE
-}
-
-# CPU-heavy checks run at BelowNormal priority (children inherit it on Windows), so a game or
-# other foreground work keeps the CPU first. Browser/timing-sensitive checks stay at Normal.
-$script:LowPriorityChecks = @('clippy', 'nextest', 'frames', 'qa')
-
-function Invoke-WithProcessPriority {
-    param(
-        [System.Diagnostics.ProcessPriorityClass]$Priority,
-        [scriptblock]$Action
-    )
-    $self = [System.Diagnostics.Process]::GetCurrentProcess()
-    $previous = $self.PriorityClass
-    $changed = $false
-    try {
-        if ($previous -ne $Priority) {
-            $self.PriorityClass = $Priority
-            $changed = $true
-        }
-    } catch {
-        $changed = $false
-    }
-    try {
-        & $Action
-    } finally {
-        if ($changed) {
-            try { $self.PriorityClass = $previous } catch {}
-        }
+        Passed            = ($null -eq $failedCheck)
+        FailedCheck       = $failedCheck
+        ExitCode          = if ($null -eq $failedCheck) { 0 } else { $firstFailureCode }
+        ResultLine        = $resultLine
+        Rows              = @($rows.ToArray())
+        TotalSeconds      = $wallSeconds
+        WallSeconds       = $wallSeconds
+        SumOfStepsSeconds = $sumOfStepsSeconds
+        SlowestName       = if ($null -ne $slowest) { $slowest.Name } else { $null }
+        SlowestSeconds    = if ($null -ne $slowest) { $slowest.DurationSeconds } else { $null }
+        QaCacheText       = $qaCache.Text
+        QaCacheHits       = $qaCache.Hits
+        QaCacheTotal      = $qaCache.Total
+        SummaryLines      = @($summaryLines.ToArray())
+        CapturedOutput    = $capturedSb.ToString()
     }
 }
 
@@ -1755,6 +2927,17 @@ function Invoke-SelfTest {
     Assert-True ($parsedExtra.QaNoCache -eq $true) "Parse-ExtraArgs -QaNoCache: got=$($parsedExtra.QaNoCache)"
     $parsedExtraColon = Parse-ExtraArgs -RawArgs @('-QaJobs:2')
     Assert-True ($parsedExtraColon.QaJobs -eq 2 -and (-not $parsedExtraColon.QaNoCache)) "Parse-ExtraArgs -QaJobs:2: got jobs=$($parsedExtraColon.QaJobs) nocache=$($parsedExtraColon.QaNoCache)"
+    $parsedHistDefault = Parse-ExtraArgs -RawArgs @('-History')
+    Assert-True ($parsedHistDefault.ShowHistory -and $parsedHistDefault.HistoryCount -eq 10) "Parse-ExtraArgs -History defaults to 10: show=$($parsedHistDefault.ShowHistory) count=$($parsedHistDefault.HistoryCount)"
+    $parsedHistSpace = Parse-ExtraArgs -RawArgs @('-History', '25')
+    Assert-True ($parsedHistSpace.ShowHistory -and $parsedHistSpace.HistoryCount -eq 25) "Parse-ExtraArgs -History 25: count=$($parsedHistSpace.HistoryCount)"
+    $parsedHistColon = Parse-ExtraArgs -RawArgs @('-History:5')
+    Assert-True ($parsedHistColon.ShowHistory -and $parsedHistColon.HistoryCount -eq 5) "Parse-ExtraArgs -History:5: count=$($parsedHistColon.HistoryCount)"
+    foreach ($badHist in @(@('-History', '0'), @('-History', '-2'), @('-History:abc'))) {
+        $threw = $false
+        try { $null = Parse-ExtraArgs -RawArgs $badHist } catch { $threw = $true }
+        Assert-True $threw "Parse-ExtraArgs rejects invalid $($badHist -join ' ')"
+    }
 
     # 2. Guards evaluation tests
     $gClean = Evaluate-Guards -RustTargetExists $false -BaseIgnoreCount 26 -CurrentIgnoreCount 26 -ChangedBaselineFiles @()
@@ -1826,76 +3009,438 @@ function Invoke-SelfTest {
         }
     }
 
-    # 3. Runner tests (fake steps + seeded fault)
+    # 3. Runner tests (-Serial equivalence + parallel schedule + fail-fast + priority + buffering + history)
     $runnerPlan = (Select-CheckPlan -ChangedPaths @('rust/crates/gh-cv/src/lib.rs') -Tier 'auto').Plan
     # Selected: guards, audit, clippy, nextest, frames, qa
 
-    $passInvoked = New-Object System.Collections.Generic.List[string]
+    $passInvoked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     $passExecs = @{}
     foreach ($name in $script:CheckOrder) {
         $n = $name
         $passExecs[$n] = {
             param($outcome)
-            $passInvoked.Add($n)
+            $passInvoked.Enqueue($n)
             $outcome.ExitCode = 0
         }.GetNewClosure()
     }
-    $passRun = Invoke-CheckRunner -Plan $runnerPlan -Executors $passExecs -Quiet
-    Assert-True ($passRun.ExitCode -eq 0) "runner all-pass: ExitCode expected=0 got=$($passRun.ExitCode)"
-    Assert-True ($passRun.ResultLine -eq 'RESULT: PASS') "runner all-pass: ResultLine expected='RESULT: PASS' got='$($passRun.ResultLine)'"
-    Assert-True ($passRun.SummaryLines[-1] -eq 'RESULT: PASS') "runner all-pass: last summary line is RESULT: PASS"
-    Assert-True (($passInvoked -join ',') -eq 'guards,audit,clippy,nextest,frames,qa') "runner all-pass: invoked=[$($passInvoked -join ',')]"
+    $passRun = Invoke-CheckRunner -Plan $runnerPlan -Executors $passExecs -Quiet -Serial
+    Assert-True ($passRun.ExitCode -eq 0) "runner serial all-pass: ExitCode expected=0 got=$($passRun.ExitCode)"
+    Assert-True ($passRun.ResultLine -eq 'RESULT: PASS') "runner serial all-pass: ResultLine expected='RESULT: PASS' got='$($passRun.ResultLine)'"
+    Assert-True ($passRun.SummaryLines[-1] -eq 'RESULT: PASS') "runner serial all-pass: last summary line is RESULT: PASS"
+    Assert-True (($passInvoked.ToArray() -join ',') -eq 'guards,audit,clippy,nextest,frames,qa') "runner serial all-pass: invoked=[$($passInvoked.ToArray() -join ',')]"
 
-    # Seeded fault: flip clippy from 0 -> 1
-    $failInvoked = New-Object System.Collections.Generic.List[string]
+    # Seeded fault under -Serial: flip clippy from 0 -> 1
+    $failInvoked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     $failExecs = @{}
     foreach ($name in $script:CheckOrder) {
         $n = $name
         $failExecs[$n] = {
             param($outcome)
-            $failInvoked.Add($n)
+            $failInvoked.Enqueue($n)
             $outcome.ExitCode = if ($n -eq 'clippy') { 1 } else { 0 }
         }.GetNewClosure()
     }
-    $failRun = Invoke-CheckRunner -Plan $runnerPlan -Executors $failExecs -Quiet
-    Assert-True ($failRun.ExitCode -ne 0) "runner seeded-fault: ExitCode expected!=0 got=$($failRun.ExitCode)"
-    Assert-True ($failRun.ResultLine -eq 'RESULT: FAIL (clippy)') "runner seeded-fault: ResultLine expected='RESULT: FAIL (clippy)' got='$($failRun.ResultLine)'"
-    Assert-True ($failRun.SummaryLines[-1] -eq 'RESULT: FAIL (clippy)') "runner seeded-fault: last summary line is RESULT: FAIL (clippy)"
-    Assert-True (($failInvoked -join ',') -eq 'guards,audit,clippy') "runner seeded-fault: stopped at clippy, invoked=[$($failInvoked -join ',')]"
+    $failRun = Invoke-CheckRunner -Plan $runnerPlan -Executors $failExecs -Quiet -Serial
+    Assert-True ($failRun.ExitCode -ne 0) "runner serial seeded-fault: ExitCode expected!=0 got=$($failRun.ExitCode)"
+    Assert-True ($failRun.ResultLine -eq 'RESULT: FAIL (clippy)') "runner serial seeded-fault: ResultLine expected='RESULT: FAIL (clippy)' got='$($failRun.ResultLine)'"
+    Assert-True ($failRun.SummaryLines[-1] -eq 'RESULT: FAIL (clippy)') "runner serial seeded-fault: last summary line is RESULT: FAIL (clippy)"
+    Assert-True (($failInvoked.ToArray() -join ',') -eq 'guards,audit,clippy') "runner serial seeded-fault: stopped at clippy, invoked=[$($failInvoked.ToArray() -join ',')]"
 
     $statusByCheck = @{}
     foreach ($row in $failRun.Rows) {
         $statusByCheck[$row.Name] = $row.Status
     }
-    Assert-True ($statusByCheck['guards'] -eq 'PASS') 'runner seeded-fault: guards=PASS'
-    Assert-True ($statusByCheck['audit'] -eq 'PASS') 'runner seeded-fault: audit=PASS'
-    Assert-True ($statusByCheck['ext-i18n'] -eq 'NOT SELECTED') 'runner seeded-fault: ext-i18n=NOT SELECTED'
-    Assert-True ($statusByCheck['clippy'] -eq 'FAIL') 'runner seeded-fault: clippy=FAIL'
-    Assert-True ($statusByCheck['nextest'] -eq 'NOT RUN') 'runner seeded-fault: nextest=NOT RUN'
-    Assert-True ($statusByCheck['frames'] -eq 'NOT RUN') 'runner seeded-fault: frames=NOT RUN'
-    Assert-True ($statusByCheck['qa'] -eq 'NOT RUN') 'runner seeded-fault: qa=NOT RUN'
+    Assert-True ($statusByCheck['guards'] -eq 'PASS') 'runner serial seeded-fault: guards=PASS'
+    Assert-True ($statusByCheck['audit'] -eq 'PASS') 'runner serial seeded-fault: audit=PASS'
+    Assert-True ($statusByCheck['ext-i18n'] -eq 'NOT SELECTED') 'runner serial seeded-fault: ext-i18n=NOT SELECTED'
+    Assert-True ($statusByCheck['clippy'] -eq 'FAIL') 'runner serial seeded-fault: clippy=FAIL'
+    Assert-True ($statusByCheck['nextest'] -eq 'NOT RUN') 'runner serial seeded-fault: nextest=NOT RUN'
+    Assert-True ($statusByCheck['frames'] -eq 'NOT RUN') 'runner serial seeded-fault: frames=NOT RUN'
+    Assert-True ($statusByCheck['qa'] -eq 'NOT RUN') 'runner serial seeded-fault: qa=NOT RUN'
     Assert-True ($passRun.ResultLine -ne $failRun.ResultLine -and $passRun.ExitCode -ne $failRun.ExitCode) 'runner seeded-fault: flipping fake step flips RESULT and exit code'
 
-    # Low priority: a heavy check's child process really runs BelowNormal, a browser check's does not,
-    # and the runner's own priority is restored afterwards.
-    $prioPlan = @(
-        [PSCustomObject]@{ Name = 'qa'; Selected = $true; Reason = 'selftest' }
-        [PSCustomObject]@{ Name = 'ext-smoke'; Selected = $true; Reason = 'selftest' }
-    )
-    $childPrio = @{}
-    $probe = { (& pwsh -NoProfile -Command '[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString()' | Select-Object -Last 1) }
-    $prioExecs = @{
-        'qa'        = { param($o) $childPrio['qa'] = [string](& $probe); $o.ExitCode = 0 }.GetNewClosure()
-        'ext-smoke' = { param($o) $childPrio['ext-smoke'] = [string](& $probe); $o.ExitCode = 0 }.GetNewClosure()
+    # 3b. Parallel order & track rules (nextest never overlaps any other check)
+    $fullSelPlan = (Select-CheckPlan -ChangedPaths @('README.md') -Tier 'full' -WebBench -ProviderLive).Plan
+    $parTimings = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new()
+    $parSleeps = @{
+        'guards' = 70; 'audit' = 70; 'ext-i18n' = 70; 'multimap-unit' = 70
+        'clippy' = 40; 'nextest' = 50
+        'frames' = 50; 'blackbox' = 50; 'qa' = 50
+        'provider-fixtures' = 75; 'ext-smoke' = 75
+        'web-bench' = 35; 'provider-live' = 35
     }
-    $prioBefore = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
-    $null = Invoke-CheckRunner -Plan $prioPlan -Executors $prioExecs -Quiet -LowPriorityChecks $script:LowPriorityChecks
-    $prioAfter = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
-    Assert-True ($childPrio['qa'] -eq 'BelowNormal') "priority: qa child runs BelowNormal (got '$($childPrio['qa'])')"
-    Assert-True ($childPrio['ext-smoke'] -eq $prioBefore.ToString()) "priority: ext-smoke child keeps $prioBefore (got '$($childPrio['ext-smoke'])')"
-    Assert-True ($prioAfter -eq $prioBefore) "priority: runner restored to $prioBefore (got $prioAfter)"
+    $parExecs = @{}
+    foreach ($name in $script:CheckOrder) {
+        $n = $name
+        $ms = $parSleeps[$n]
+        $parExecs[$n] = {
+            param($o)
+            $t0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+            Start-Sleep -Milliseconds $ms
+            $t1 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+            $null = $parTimings.TryAdd($n, [PSCustomObject]@{ Start = $t0; End = $t1 })
+            $o.ExitCode = 0
+        }.GetNewClosure()
+    }
+    $parRun = Invoke-CheckRunner -Plan $fullSelPlan -Executors $parExecs -Quiet
+    Assert-True ($parRun.Passed -and $parRun.ExitCode -eq 0) "parallel full: expected PASS, got $($parRun.ResultLine)"
+    Assert-True ($parTimings.Count -eq $script:CheckOrder.Count) "parallel full: all $($script:CheckOrder.Count) checks ran (got $($parTimings.Count))"
+    $overlaps = {
+        param($a, $b)
+        return ($a.Start -lt $b.End) -and ($b.Start -lt $a.End)
+    }
+    # Stage 1 checks must overlap each other and all finish before clippy
+    $s1Names = @('guards', 'audit', 'ext-i18n', 'multimap-unit')
+    $s1OverlapCount = 0
+    for ($ai = 0; $ai -lt $s1Names.Count; $ai++) {
+        Assert-True ($parTimings[$s1Names[$ai]].End -le $parTimings['clippy'].Start) "parallel Stage 1: $($s1Names[$ai]) ended before clippy started"
+        for ($bi = $ai + 1; $bi -lt $s1Names.Count; $bi++) {
+            if (& $overlaps $parTimings[$s1Names[$ai]] $parTimings[$s1Names[$bi]]) { $s1OverlapCount++ }
+        }
+    }
+    Assert-True ($s1OverlapCount -ge 1) "parallel Stage 1: expected concurrent overlap (got $s1OverlapCount overlapping pairs)"
+    Assert-True ($parTimings['clippy'].End -le $parTimings['nextest'].Start) 'parallel Stage 2->3: clippy finished before nextest started'
+    $nextestOverlapped = $false
+    foreach ($otherName in $script:CheckOrder) {
+        if ($otherName -eq 'nextest') { continue }
+        if (& $overlaps $parTimings['nextest'] $parTimings[$otherName]) { $nextestOverlapped = $true }
+    }
+    Assert-True (-not $nextestOverlapped) 'parallel Stage 3: nextest never overlapped any other check'
+    Assert-True ($parTimings['nextest'].End -le $parTimings['frames'].Start -and $parTimings['nextest'].End -le $parTimings['provider-fixtures'].Start) 'parallel Stage 3->4: nextest ended before Stage 4 tracks'
+    Assert-True ($parTimings['frames'].End -le $parTimings['blackbox'].Start -and $parTimings['blackbox'].End -le $parTimings['qa'].Start) 'parallel Stage 4 Rust track order: frames -> blackbox -> qa'
+    Assert-True ($parTimings['provider-fixtures'].End -le $parTimings['ext-smoke'].Start) 'parallel Stage 4 Browser track order: provider-fixtures -> ext-smoke'
+    $stage4CrossOverlap = (& $overlaps $parTimings['frames'] $parTimings['provider-fixtures']) -or (& $overlaps $parTimings['blackbox'] $parTimings['ext-smoke']) -or (& $overlaps $parTimings['frames'] $parTimings['ext-smoke']) -or (& $overlaps $parTimings['blackbox'] $parTimings['provider-fixtures'])
+    Assert-True $stage4CrossOverlap 'parallel Stage 4: Rust track overlapped Browser track'
+    Assert-True ($parTimings['qa'].End -le $parTimings['web-bench'].Start -and $parTimings['ext-smoke'].End -le $parTimings['web-bench'].Start) 'parallel Stage 4->5: Stage 4 completed before web-bench'
+    Assert-True ($parTimings['web-bench'].End -le $parTimings['provider-live'].Start) 'parallel Stage 5->6: web-bench completed before provider-live'
+    $parRowNames = (@($parRun.Rows | ForEach-Object { $_.Name }) -join ',')
+    Assert-True ($parRowNames -eq ($script:CheckOrder -join ',')) "parallel summary preserves canonical order: [$parRowNames]"
+    $parSummaryJoined = $parRun.SummaryLines -join "`n"
+    Assert-True ($parSummaryJoined -match 'Wall time:\s+\d+\.\d{2}s\s+\|\s+Sum of steps:\s+\d+\.\d{2}s') 'summary prints Wall time next to Sum of steps'
+    Assert-True ($parRun.WallSeconds -lt $parRun.SumOfStepsSeconds) "parallel WallSeconds ($($parRun.WallSeconds)s) < SumOfStepsSeconds ($($parRun.SumOfStepsSeconds)s)"
+
+    # 3c. -Serial equivalence: exact canonical order, zero overlap, stop on first failure
+    $serPlan = (Select-CheckPlan -ChangedPaths @('README.md') -Tier 'auto' -ExplicitChecks @('guards,audit,frames,provider-fixtures,ext-smoke,blackbox')).Plan
+    $serTimings = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new()
+    $serOrder = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $serExecs = @{}
+    foreach ($name in @('guards', 'audit', 'frames', 'provider-fixtures', 'ext-smoke', 'blackbox')) {
+        $n = $name
+        $serExecs[$n] = {
+            param($o)
+            $serOrder.Enqueue($n)
+            $t0 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+            Start-Sleep -Milliseconds 15
+            $t1 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+            $null = $serTimings.TryAdd($n, [PSCustomObject]@{ Start = $t0; End = $t1 })
+            $o.ExitCode = 0
+        }.GetNewClosure()
+    }
+    $serRun = Invoke-CheckRunner -Plan $serPlan -Executors $serExecs -Quiet -Serial
+    Assert-True ($serRun.Passed -and ($serOrder.ToArray() -join ',') -eq 'guards,audit,frames,provider-fixtures,ext-smoke,blackbox') "serial equivalence order: [$($serOrder.ToArray() -join ',')]"
+    $serOverlap = $false
+    $serSeq = @('guards', 'audit', 'frames', 'provider-fixtures', 'ext-smoke', 'blackbox')
+    for ($si = 0; $si -lt $serSeq.Count - 1; $si++) {
+        if ($serTimings[$serSeq[$si]].End -gt $serTimings[$serSeq[$si + 1]].Start) { $serOverlap = $true }
+    }
+    Assert-True (-not $serOverlap) 'serial equivalence: zero overlap between consecutive checks'
+    $serFailExecs = @{}
+    $serFailInvoked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    foreach ($name in $serSeq) {
+        $n = $name
+        $serFailExecs[$n] = {
+            param($o)
+            $serFailInvoked.Enqueue($n)
+            $o.ExitCode = if ($n -eq 'provider-fixtures') { 9 } else { 0 }
+        }.GetNewClosure()
+    }
+    $serFailRun = Invoke-CheckRunner -Plan $serPlan -Executors $serFailExecs -Quiet -Serial
+    $serFailMap = @{}; foreach ($r in $serFailRun.Rows) { $serFailMap[$r.Name] = $r.Status }
+    Assert-True ($serFailRun.ExitCode -eq 9 -and $serFailRun.ResultLine -eq 'RESULT: FAIL (provider-fixtures)') "serial fail: got $($serFailRun.ResultLine) code=$($serFailRun.ExitCode)"
+    Assert-True (($serFailInvoked.ToArray() -join ',') -eq 'guards,audit,frames,provider-fixtures') "serial fail stopped before ext-smoke/blackbox: [$($serFailInvoked.ToArray() -join ',')]"
+    Assert-True ($serFailMap['ext-smoke'] -eq 'NOT RUN' -and $serFailMap['blackbox'] -eq 'NOT RUN') 'serial fail marks subsequent checks NOT RUN'
+
+    # 3d. Fail-fast cancellation of running sibling + child/grandchild process-tree kill + NOT RUN marking
+    $ffPlan = (Select-CheckPlan -ChangedPaths @('README.md') -Tier 'auto' -ExplicitChecks @('frames,blackbox,qa,provider-fixtures,ext-smoke')).Plan
+    $ffDir = Join-Path ([System.IO.Path]::GetTempPath()) ('gh-ff-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $ffDir | Out-Null
+    try {
+        # Direction A: provider-fixtures fails while frames runs a real child + grandchild pwsh tree
+        $childPidFile = Join-Path $ffDir 'child.pid'
+        $gcPidFile = Join-Path $ffDir 'gc.pid'
+        $readyFile = Join-Path $ffDir 'ready'
+        $gcCode = "[IO.File]::WriteAllText('$gcPidFile', [string]`$PID); [IO.File]::WriteAllText('$readyFile', '1'); Start-Sleep -Seconds 60"
+        $gcEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($gcCode))
+        $cCode = "[IO.File]::WriteAllText('$childPidFile', [string]`$PID); Start-Process -FilePath pwsh -ArgumentList @('-NoProfile','-EncodedCommand','$gcEnc') -WindowStyle Hidden; Start-Sleep -Seconds 60"
+        $cEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cCode))
+
+        $ffInvoked = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+        $ffExecsA = @{
+            'frames' = {
+                param($o)
+                $ffInvoked.Enqueue('frames')
+                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-EncodedCommand', $cEnc)
+            }.GetNewClosure()
+            'provider-fixtures' = {
+                param($o)
+                $ffInvoked.Enqueue('provider-fixtures')
+                $dl = [DateTime]::UtcNow.AddSeconds(15)
+                while (-not (Test-Path -LiteralPath $readyFile) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 20 }
+                $o.ExitCode = 7
+            }.GetNewClosure()
+            'ext-smoke' = { param($o) $ffInvoked.Enqueue('ext-smoke'); $o.ExitCode = 0 }.GetNewClosure()
+            'blackbox'  = { param($o) $ffInvoked.Enqueue('blackbox'); $o.ExitCode = 0 }.GetNewClosure()
+            'qa'        = { param($o) $ffInvoked.Enqueue('qa'); $o.ExitCode = 0 }.GetNewClosure()
+        }
+        $ffRunA = Invoke-CheckRunner -Plan $ffPlan -Executors $ffExecsA -Quiet
+        $ffMapA = @{}; foreach ($r in $ffRunA.Rows) { $ffMapA[$r.Name] = $r.Status }
+        Assert-True ($ffRunA.ExitCode -eq 7 -and $ffRunA.ResultLine -eq 'RESULT: FAIL (provider-fixtures)') "fail-fast A: expected FAIL (provider-fixtures) exit=7, got $($ffRunA.ResultLine) exit=$($ffRunA.ExitCode)"
+        Assert-True ($ffMapA['frames'] -eq 'CANCELLED') "fail-fast A: frames should be CANCELLED (got $($ffMapA['frames']))"
+        Assert-True ($ffMapA['provider-fixtures'] -eq 'FAIL') "fail-fast A: provider-fixtures should be FAIL (got $($ffMapA['provider-fixtures']))"
+        Assert-True ($ffMapA['ext-smoke'] -eq 'NOT RUN' -and $ffMapA['blackbox'] -eq 'NOT RUN' -and $ffMapA['qa'] -eq 'NOT RUN') 'fail-fast A: unstarted checks marked NOT RUN'
+        $ranSetA = @($ffInvoked.ToArray())
+        Assert-True (($ranSetA -notcontains 'ext-smoke') -and ($ranSetA -notcontains 'blackbox') -and ($ranSetA -notcontains 'qa')) 'fail-fast A: unstarted checks never invoked'
+
+        $cPid = if (Test-Path -LiteralPath $childPidFile) { [int]([IO.File]::ReadAllText($childPidFile).Trim()) } else { 0 }
+        $gPid = if (Test-Path -LiteralPath $gcPidFile) { [int]([IO.File]::ReadAllText($gcPidFile).Trim()) } else { 0 }
+        Assert-True ($cPid -gt 0 -and $gPid -gt 0) "fail-fast A: spawned child=$cPid and grandchild=$gPid"
+        Start-Sleep -Milliseconds 150
+        $cProc = if ($cPid -gt 0) { Get-Process -Id $cPid -ErrorAction SilentlyContinue } else { $null }
+        $cAlive = ($null -ne $cProc -and -not $cProc.HasExited)
+        $gProc = if ($gPid -gt 0) { Get-Process -Id $gPid -ErrorAction SilentlyContinue } else { $null }
+        $gAlive = ($null -ne $gProc -and -not $gProc.HasExited)
+        Assert-True ((-not $cAlive) -and (-not $gAlive)) "fail-fast A: killed sibling process tree (childAlive=$cAlive grandchildAlive=$gAlive)"
+
+        # Direction B: frames fails while provider-fixtures is running
+        $pfStarted = Join-Path $ffDir 'pf_started'
+        $pfSleepCode = "[IO.File]::WriteAllText('$pfStarted', '1'); Start-Sleep -Seconds 60"
+        $pfSleepEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pfSleepCode))
+        $ffExecsB = @{
+            'frames' = {
+                param($o)
+                $dl = [DateTime]::UtcNow.AddSeconds(15)
+                while (-not (Test-Path -LiteralPath $pfStarted) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 20 }
+                $o.ExitCode = 5
+            }.GetNewClosure()
+            'provider-fixtures' = {
+                param($o)
+                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-EncodedCommand', $pfSleepEnc)
+            }.GetNewClosure()
+            'ext-smoke' = { param($o) $o.ExitCode = 0 }.GetNewClosure()
+            'blackbox'  = { param($o) $o.ExitCode = 0 }.GetNewClosure()
+            'qa'        = { param($o) $o.ExitCode = 0 }.GetNewClosure()
+        }
+        $ffRunB = Invoke-CheckRunner -Plan $ffPlan -Executors $ffExecsB -Quiet
+        $ffMapB = @{}; foreach ($r in $ffRunB.Rows) { $ffMapB[$r.Name] = $r.Status }
+        Assert-True ($ffRunB.ExitCode -eq 5 -and $ffRunB.ResultLine -eq 'RESULT: FAIL (frames)') "fail-fast B: expected FAIL (frames) exit=5, got $($ffRunB.ResultLine) exit=$($ffRunB.ExitCode)"
+        Assert-True ($ffMapB['provider-fixtures'] -eq 'CANCELLED') "fail-fast B: provider-fixtures CANCELLED (got $($ffMapB['provider-fixtures']))"
+        Assert-True ($ffMapB['ext-smoke'] -eq 'NOT RUN' -and $ffMapB['blackbox'] -eq 'NOT RUN' -and $ffMapB['qa'] -eq 'NOT RUN') 'fail-fast B: unstarted checks marked NOT RUN'
+    } finally {
+        Remove-Item -LiteralPath $ffDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # 3e. Priority isolation: child-only BelowNormal on heavy checks; coordinator & parallel browser track stay Normal
+    $prioPlan = @(
+        [PSCustomObject]@{ Name = 'frames'; Selected = $true; Reason = 'selftest' }
+        [PSCustomObject]@{ Name = 'provider-fixtures'; Selected = $true; Reason = 'selftest' }
+    )
+    $prioDir = Join-Path ([System.IO.Path]::GetTempPath()) ('gh-prio-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $prioDir | Out-Null
+    try {
+        $pFramesReady = Join-Path $prioDir 'frames_ready'
+        $pBrowserReady = Join-Path $prioDir 'browser_ready'
+        $childPrio = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new()
+        $workerSelfPrio = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new()
+        $prioBefore = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
+        $prioExecs = @{
+            'frames' = {
+                param($o)
+                $null = [IO.File]::WriteAllText($pFramesReady, '1')
+                $dl = [DateTime]::UtcNow.AddSeconds(10)
+                while (-not (Test-Path -LiteralPath $pBrowserReady) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 10 }
+                $null = $workerSelfPrio.TryAdd('frames', [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString())
+                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', '[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString()')
+            }.GetNewClosure()
+            'provider-fixtures' = {
+                param($o)
+                $null = [IO.File]::WriteAllText($pBrowserReady, '1')
+                $dl = [DateTime]::UtcNow.AddSeconds(10)
+                while (-not (Test-Path -LiteralPath $pFramesReady) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 10 }
+                $null = $workerSelfPrio.TryAdd('provider-fixtures', [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString())
+                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', '[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString()')
+            }.GetNewClosure()
+        }
+        $prioWriter = New-Object System.IO.StringWriter
+        $prioRun = Invoke-CheckRunner -Plan $prioPlan -Executors $prioExecs -LowPriorityChecks $script:LowPriorityChecks -OutputWriter $prioWriter
+        $prioAfter = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
+        $prioText = $prioWriter.ToString()
+        $prioBlocks = @{}
+        $curPrioCheck = $null
+        foreach ($line in ($prioText -split "`r?`n")) {
+            if ($line -match '^===> \[([^\]]+)\]') { $curPrioCheck = $Matches[1]; continue }
+            if ($line -match '^=== Check Summary ===') { $curPrioCheck = $null; continue }
+            if ($null -ne $curPrioCheck -and -not [string]::IsNullOrWhiteSpace($line)) { $prioBlocks[$curPrioCheck] = $line.Trim() }
+        }
+        Assert-True ($prioRun.Passed) 'priority isolation run passed'
+        Assert-True ($prioBlocks['frames'] -eq 'BelowNormal') "priority: frames child runs BelowNormal (got '$($prioBlocks['frames'])')"
+        Assert-True ($prioBlocks['provider-fixtures'] -eq $prioBefore.ToString()) "priority: concurrent browser-track child stays $prioBefore (got '$($prioBlocks['provider-fixtures'])')"
+        Assert-True ($workerSelfPrio['frames'] -eq $prioBefore.ToString() -and $workerSelfPrio['provider-fixtures'] -eq $prioBefore.ToString()) "priority: coordinator/pwsh stayed $prioBefore during parallel execution"
+        Assert-True ($prioAfter -eq $prioBefore) "priority: runner stayed $prioBefore after execution (got $prioAfter)"
+
+        $normWriter = New-Object System.IO.StringWriter
+        $null = Invoke-CheckRunner -Plan $prioPlan -Executors $prioExecs -LowPriorityChecks @() -OutputWriter $normWriter
+        $normFramesLine = ''
+        $inFrames = $false
+        foreach ($line in ($normWriter.ToString() -split "`r?`n")) {
+            if ($line -match '^===> \[frames\]') { $inFrames = $true; continue }
+            if ($inFrames -and $line -match '^===>|^=== Check Summary') { break }
+            if ($inFrames -and -not [string]::IsNullOrWhiteSpace($line)) { $normFramesLine = $line.Trim() }
+        }
+        Assert-True ($normFramesLine -eq $prioBefore.ToString()) "priority (-NormalPriority): frames child keeps $prioBefore (got '$normFramesLine')"
+    } finally {
+        Remove-Item -LiteralPath $prioDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Assert-True (@(@('clippy', 'nextest', 'frames', 'qa') | Where-Object { $script:LowPriorityChecks -notcontains $_ }).Count -eq 0) 'priority: clippy, nextest, frames, qa are low-priority checks'
     Assert-True (@(@('ext-smoke', 'provider-fixtures', 'provider-live', 'blackbox', 'web-bench') | Where-Object { $script:LowPriorityChecks -contains $_ }).Count -eq 0) 'priority: browser/timing checks stay at normal priority'
+
+    # 3f. Non-interleaved buffered output across 4 concurrent Stage 1 checks
+    $bufPlan = (Select-CheckPlan -ChangedPaths @('extension/popup.js') -Tier 'auto' -ExplicitChecks @('guards,audit,ext-i18n,multimap-unit')).Plan
+    $bufExecs = @{}
+    foreach ($name in @('guards', 'audit', 'ext-i18n', 'multimap-unit')) {
+        $n = $name
+        $bufExecs[$n] = {
+            param($o)
+            for ($li = 0; $li -lt 20; $li++) {
+                [Console]::Out.WriteLine("[$n] line $li")
+                Start-Sleep -Milliseconds 3
+            }
+            $o.ExitCode = 0
+        }.GetNewClosure()
+    }
+    $bufWriter = New-Object System.IO.StringWriter
+    $bufRun = Invoke-CheckRunner -Plan $bufPlan -Executors $bufExecs -OutputWriter $bufWriter
+    Assert-True $bufRun.Passed 'buffered output run passed'
+    $blockLines = @{}
+    $activeBlock = $null
+    foreach ($ln in ($bufWriter.ToString() -split "`r?`n")) {
+        if ($ln -match '^===> \[([^\]]+)\]') {
+            $activeBlock = $Matches[1]
+            $blockLines[$activeBlock] = New-Object System.Collections.Generic.List[string]
+            continue
+        }
+        if ($ln -match '^=== Check Summary ===') {
+            $activeBlock = $null
+            continue
+        }
+        if ($null -ne $activeBlock -and -not [string]::IsNullOrWhiteSpace($ln)) {
+            $blockLines[$activeBlock].Add($ln)
+        }
+    }
+    foreach ($bn in @('guards', 'audit', 'ext-i18n', 'multimap-unit')) {
+        $gotLines = if ($blockLines.ContainsKey($bn)) { @($blockLines[$bn].ToArray()) } else { @() }
+        $allOwned = ($gotLines.Count -eq 20)
+        if ($allOwned) {
+            for ($li = 0; $li -lt 20; $li++) {
+                if ($gotLines[$li] -ne "[$bn] line $li") { $allOwned = $false; break }
+            }
+        }
+        Assert-True $allOwned "non-interleaved output [$bn]: expected 20 contiguous ordered lines, got $($gotLines.Count)"
+    }
+
+    # 3g. History line format, QA cache parsing, and -History table rendering
+    $qaParsed = Parse-QaCacheFromOutput -Text "Scenarios: pass 11 | fail 0`nTổng: 28/28 ĐẠT | thời gian: 1.9s | jobs: 6 | cache: 28/28 | baseline: tests/qa_baseline.json"
+    Assert-True ($qaParsed.Text -eq '28/28' -and $qaParsed.Hits -eq 28 -and $qaParsed.Total -eq 28) "Parse-QaCacheFromOutput extracts 28/28 (got $($qaParsed.Text))"
+    $qaParsedEmpty = Parse-QaCacheFromOutput -Text 'no cache metric printed'
+    Assert-True ($null -eq $qaParsedEmpty.Text -and $null -eq $qaParsedEmpty.Hits -and $null -eq $qaParsedEmpty.Total) 'Parse-QaCacheFromOutput returns null when cache line absent'
+
+    $qaCapPlan = @(
+        [PSCustomObject]@{ Name = 'qa'; Selected = $true; Reason = 'selftest' }
+    )
+    $qaCapExecs = @{
+        'qa' = { param($o) [Console]::Out.WriteLine('Tổng: 18/18 ĐẠT | thời gian: 2.1s | jobs: 8 | cache: 17/29 | baseline: tests/qa_baseline.json'); $o.ExitCode = 0 }
+    }
+    $qaCapRun = Invoke-CheckRunner -Plan $qaCapPlan -Executors $qaCapExecs -Quiet
+    Assert-True ($qaCapRun.QaCacheText -eq '17/29' -and $qaCapRun.QaCacheHits -eq 17 -and $qaCapRun.QaCacheTotal -eq 29) "runner parses qa cache from output (got $($qaCapRun.QaCacheText))"
+
+    $histDir = Join-Path ([System.IO.Path]::GetTempPath()) ('gh-hist-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $histDir | Out-Null
+    try {
+        $histFile = Join-Path $histDir 'check_history.jsonl'
+        for ($hi = 1; $hi -le 3; $hi++) {
+            $rec = New-CheckHistoryRecord `
+                -RunResult $qaCapRun `
+                -Tier 'full' `
+                -ExplicitChecks @() `
+                -Serial:($hi -eq 1) `
+                -GitSha ('deadbe' + $hi) `
+                -Worktree 'crew-selftest-wt' `
+                -Timestamp ("2026-12-03T01:0${hi}:00+07:00")
+            Write-CheckHistoryEntry -Record $rec -HistoryPath $histFile
+        }
+        $rawHistLines = @([System.IO.File]::ReadAllLines($histFile, [System.Text.Encoding]::UTF8) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        Assert-True ($rawHistLines.Count -eq 3) "history jsonl has 3 lines (got $($rawHistLines.Count))"
+        $histRawAll = $rawHistLines -join "`n"
+        Assert-True ($histRawAll -notmatch '[A-Za-z]:[\\/]Users[\\/]') 'history jsonl contains zero personal user paths'
+        $obj3 = $rawHistLines[2] | ConvertFrom-Json
+        Assert-True (
+            $obj3.git_sha -eq 'deadbe3' -and
+            $obj3.worktree -eq 'crew-selftest-wt' -and
+            $obj3.tier -eq 'full' -and
+            $obj3.mode -eq 'parallel' -and
+            $obj3.result -eq 'PASS' -and
+            $null -ne $obj3.wall_seconds -and
+            $null -ne $obj3.sum_seconds -and
+            $obj3.qa_cache -eq '17/29' -and
+            $obj3.qa_cache_hits -eq 17 -and
+            $obj3.qa_cache_total -eq 29 -and
+            $obj3.checks.qa.status -eq 'PASS' -and
+            $null -ne $obj3.checks.qa.seconds
+        ) 'history JSON line contains all required fields and qa cache hits'
+        $lastTwo = @(Read-CheckHistory -HistoryPath $histFile -Count 2)
+        Assert-True ($lastTwo.Count -eq 2 -and $lastTwo[0].git_sha -eq 'deadbe2' -and $lastTwo[1].git_sha -eq 'deadbe3') 'Read-CheckHistory returns last N entries'
+        $tableLines = @(Format-CheckHistoryTable -Records $lastTwo)
+        Assert-True ($tableLines.Count -eq 4 -and $tableLines[0] -match 'Timestamp' -and $tableLines[0] -match 'Wall' -and $tableLines[0] -match 'QA Cache' -and $tableLines[3] -match 'deadbe3' -and $tableLines[3] -match '17/29') 'Format-CheckHistoryTable renders header and last N rows cleanly'
+        Assert-True ($tableLines[3] -match '2026-12-03 01:03:00') "Format-CheckHistoryTable preserves ISO month/day without locale swap (got '$($tableLines[3])')"
+
+        [System.IO.File]::AppendAllText($histFile, "{not-valid-json}`n", [System.Text.UTF8Encoding]::new($false))
+        $errCapture = [System.IO.StringWriter]::new()
+        $prevErr = [Console]::Error
+        [Console]::SetError($errCapture)
+        try {
+            $validAfterCorrupt = @(Read-CheckHistory -HistoryPath $histFile -Count 10)
+        } finally {
+            [Console]::SetError($prevErr)
+        }
+        $errText = $errCapture.ToString()
+        Assert-True ($validAfterCorrupt.Count -eq 3 -and $errText -match '\[history\] skipped 1 malformed line\(s\)') "Read-CheckHistory warns and skips malformed lines (err='$($errText.Trim())')"
+    } finally {
+        Remove-Item -LiteralPath $histDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # 3h. Worker Runspace script-constant resolution (Evaluate-Guards & Count-RustIgnoreInDir)
+    $wgDir = Join-Path ([System.IO.Path]::GetTempPath()) ('gh-wg-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path (Join-Path $wgDir 'rust\src') -Force | Out-Null
+    try {
+        $wgIgn = $script:RustIgnoreAttr
+        [IO.File]::WriteAllText((Join-Path $wgDir 'rust\src\lib.rs'), "$wgIgn]`nfn x() {}`n", [Text.Encoding]::UTF8)
+        $wgPlan = (Select-CheckPlan -ChangedPaths @('README.md') -Tier 'auto').Plan
+        $wgResOut = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new()
+        $wgExecs = @{
+            'guards' = {
+                param($o)
+                $cnt = Count-RustIgnoreInDir -RustDir (Join-Path $wgDir 'rust')
+                $ev = Evaluate-Guards -RustTargetExists $false -BaseIgnoreCount 1 -CurrentIgnoreCount $cnt -ChangedBaselineFiles @()
+                $null = $wgResOut.TryAdd('cnt', $cnt)
+                $null = $wgResOut.TryAdd('passed', $ev.Passed)
+                $o.ExitCode = if ($cnt -eq 1 -and $ev.Passed) { 0 } else { 1 }
+            }.GetNewClosure()
+            'audit' = { param($o) $o.ExitCode = 0 }.GetNewClosure()
+        }
+        $wgRun = Invoke-CheckRunner -Plan $wgPlan -Executors $wgExecs -Quiet
+        Assert-True ($wgRun.Passed -and $wgResOut['cnt'] -eq 1 -and $wgResOut['passed']) "worker Runspace script constants: guards Count-RustIgnoreInDir=$($wgResOut['cnt']) Evaluate-Guards=$($wgResOut['passed'])"
+    } finally {
+        Remove-Item -LiteralPath $wgDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     # qa lock: while another process holds it, a second qa waits (here: times out); once released it enters.
     $lockName = 'Local\GenshinHelperCheckQaRun-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -1964,6 +3509,14 @@ try {
 } catch {
     [Console]::Error.WriteLine("[check.ps1] ERROR: $($_.Exception.Message)")
     exit 2
+}
+
+if ($extra.ShowHistory) {
+    $historyLines = Format-CheckHistoryTable -Records @(Read-CheckHistory -Count $extra.HistoryCount)
+    foreach ($hl in $historyLines) {
+        [Console]::Out.WriteLine($hl)
+    }
+    exit 0
 }
 
 if ($PruneWorktreeTargets) {
@@ -2056,7 +3609,24 @@ try {
 
     $notices = if ($null -ne $recommendLine) { @($recommendLine) } else { @() }
     $lowPrio = if ($NormalPriority) { @() } else { $script:LowPriorityChecks }
-    $runResult = Invoke-CheckRunner -Plan $selection.Plan -Executors $executors -NoticeLines $notices -LowPriorityChecks $lowPrio
+    $runResult = Invoke-CheckRunner -Plan $selection.Plan -Executors $executors -NoticeLines $notices -LowPriorityChecks $lowPrio -Serial:$Serial
+
+    try {
+        $headSha = ((& git -C $RepoRoot rev-parse --short HEAD 2>$null | Select-Object -First 1) -as [string])
+        if ([string]::IsNullOrWhiteSpace($headSha)) { $headSha = 'unknown' } else { $headSha = $headSha.Trim() }
+        $wtLeaf = Split-Path -Path $RepoRoot -Leaf
+        $histRec = New-CheckHistoryRecord `
+            -RunResult $runResult `
+            -Tier $Tier `
+            -ExplicitChecks $explicitChecks `
+            -Serial:$Serial `
+            -GitSha $headSha `
+            -Worktree $wtLeaf
+        Write-CheckHistoryEntry -Record $histRec
+    } catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.Security.SecurityException], [System.InvalidOperationException] {
+        # Safe: history persistence is non-critical telemetry and must not fail the gate.
+        [Console]::Error.WriteLine("[history] WARN: could not write check history: $($_.Exception.Message)")
+    }
 
     exit $runResult.ExitCode
 } catch {
