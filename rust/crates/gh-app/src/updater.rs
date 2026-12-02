@@ -183,6 +183,8 @@ impl Default for UpdaterInner {
 
 pub struct AppUpdater {
     inner: Mutex<UpdaterInner>,
+    #[cfg(test)]
+    phase_cv: std::sync::Condvar,
     download_cancel: Arc<AtomicBool>,
     allow_install_on_exit: AtomicBool,
     client_config: UpdateCheckConfig,
@@ -214,11 +216,37 @@ impl AppUpdater {
     pub fn with_config(client_config: UpdateCheckConfig, current_version: String) -> Self {
         Self {
             inner: Mutex::new(UpdaterInner::default()),
+            #[cfg(test)]
+            phase_cv: std::sync::Condvar::new(),
             download_cancel: Arc::new(AtomicBool::new(false)),
             allow_install_on_exit: AtomicBool::new(false),
             client_config,
             current_version,
         }
+    }
+
+    #[inline]
+    fn notify_state_change(&self) {
+        #[cfg(test)]
+        self.phase_cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn wait_for_inner<F: FnMut(&UpdaterInner) -> bool>(&self, timeout: Duration, mut pred: F) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while !pred(&g) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_g, _) = self
+                .phase_cv
+                .wait_timeout(g, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
+        true
     }
 
     /// Enables transparent install-on-exit (only enabled in real Installed tray sessions,
@@ -802,6 +830,7 @@ impl AppState {
             g.phase = UpdatePhase::Checking;
             g.last_error = None;
         }
+        self.updater.notify_state_change();
         self.broadcast_app_update_state();
 
         if manual {
@@ -839,6 +868,7 @@ impl AppState {
                     g.last_error = None;
                     g.checked_at = Some(unix_now_secs());
                 }
+                self.updater.notify_state_change();
 
                 self.sync_tray_update_indicator();
                 self.broadcast_app_update_state();
@@ -910,6 +940,7 @@ impl AppState {
                     }
                     g.checked_at = Some(unix_now_secs());
                 }
+                self.updater.notify_state_change();
                 self.broadcast_app_update_state();
 
                 if manual {
@@ -1024,6 +1055,7 @@ impl AppState {
         }
 
         self.updater.download_cancel.store(false, Ordering::Release);
+        self.updater.notify_state_change();
         self.broadcast_app_update_state();
 
         if show_toasts {
@@ -1111,6 +1143,7 @@ impl AppState {
                             g.verified_installer = Some(verified);
                             g.last_error = None;
                         }
+                        st.updater.notify_state_change();
                         st.sync_tray_update_indicator();
                         st.broadcast_app_update_state();
 
@@ -1142,6 +1175,7 @@ impl AppState {
                                 g.last_error = Some(err.clone());
                             }
                         }
+                        st.updater.notify_state_change();
                         st.sync_tray_update_indicator();
                         st.broadcast_app_update_state();
                         if !was_cancelled && show_toasts {
@@ -1211,6 +1245,8 @@ impl AppState {
                 g.phase = UpdatePhase::Error;
                 g.verified_installer = None;
                 g.last_error = Some(msg.clone());
+                drop(g);
+                self.updater.notify_state_change();
                 return Err(CoreError::InvalidData(msg));
             }
             if !latest_ver.is_empty() {
@@ -1228,6 +1264,7 @@ impl AppState {
                     g.phase = UpdatePhase::Error;
                     g.last_error = Some(err.clone());
                 }
+                self.updater.notify_state_change();
                 self.broadcast_app_update_state();
                 return Err(CoreError::Sync(err));
             }
@@ -1238,6 +1275,7 @@ impl AppState {
             g.phase = UpdatePhase::Installing;
             g.last_error = None;
         }
+        self.updater.notify_state_change();
         self.broadcast_app_update_state();
 
         if trigger == InstallTrigger::RestartNow {
@@ -1663,10 +1701,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Minimal spec-compliant 1024-byte unsigned PE32+ (AMD64) executable for fast
+    /// `WinVerifyTrust` acceptance tests without reading/hashing the ~32 MB test binary.
+    fn build_minimal_pe_exe() -> Vec<u8> {
+        let mut pe = vec![0u8; 0x400];
+        pe[0x00..0x02].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // COFF Header (20 bytes @ 0x84)
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // Machine: AMD64
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        pe[0x94..0x96].copy_from_slice(&0x00F0u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes()); // Characteristics: EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+        // PE32+ Optional Header (240 bytes @ 0x98..0x188)
+        pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes()); // Magic: PE32+
+        pe[0x9A] = 14; // MajorLinkerVersion
+        pe[0x9C..0xA0].copy_from_slice(&0x0200u32.to_le_bytes()); // SizeOfCode
+        pe[0xA8..0xAC].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+        pe[0xAC..0xB0].copy_from_slice(&0x1000u32.to_le_bytes()); // BaseOfCode
+        pe[0xB0..0xB8].copy_from_slice(&0x0000_0001_4000_0000u64.to_le_bytes()); // ImageBase
+        pe[0xB8..0xBC].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe[0xBC..0xC0].copy_from_slice(&0x0200u32.to_le_bytes()); // FileAlignment
+        pe[0xC0..0xC2].copy_from_slice(&6u16.to_le_bytes()); // MajorOperatingSystemVersion
+        pe[0xC8..0xCA].copy_from_slice(&6u16.to_le_bytes()); // MajorSubsystemVersion
+        pe[0xD0..0xD4].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        pe[0xD4..0xD8].copy_from_slice(&0x0200u32.to_le_bytes()); // SizeOfHeaders
+        pe[0xDC..0xDE].copy_from_slice(&3u16.to_le_bytes()); // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI
+        pe[0x104..0x108].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+        // Section Header `.text` (40 bytes @ 0x188..0x1B0)
+        pe[0x188..0x190].copy_from_slice(b".text\0\0\0");
+        pe[0x190..0x194].copy_from_slice(&0x10u32.to_le_bytes()); // VirtualSize
+        pe[0x194..0x198].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe[0x198..0x19C].copy_from_slice(&0x0200u32.to_le_bytes()); // SizeOfRawData
+        pe[0x19C..0x1A0].copy_from_slice(&0x0200u32.to_le_bytes()); // PointerToRawData
+        pe[0x1AC..0x1B0].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CODE | EXECUTE | READ
+
+        pe[0x200] = 0xC3; // ret
+        pe
+    }
+
+    struct MockReleaseServer {
+        base: String,
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        dl_hits: Arc<AtomicUsize>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockReleaseServer {
+        fn stop_and_join(mut self) -> std::thread::Result<()> {
+            self.stop.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+            self.handle.take().expect("mock server handle").join()
+        }
+    }
+
     fn spawn_mock_release_server(
         setup_name: &'static str,
         payload: Vec<u8>,
-    ) -> (String, std::thread::JoinHandle<()>) {
+    ) -> MockReleaseServer {
         let good_sha = sha256_hex(&payload);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock github");
         let addr = listener.local_addr().unwrap();
@@ -1692,10 +1788,17 @@ mod tests {
         })
         .to_string();
         let sums_body = format!("{good_sha}  {setup_name}\n");
+        let stop = Arc::new(AtomicBool::new(false));
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let dl_hits_bg = Arc::clone(&dl_hits);
 
         let srv = std::thread::spawn(move || {
-            for _ in 0..3 {
+            loop {
                 let (mut stream, _) = listener.accept().expect("accept");
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                 let mut req_buf = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -1730,6 +1833,7 @@ mod tests {
                     );
                     let _ = stream.write_all(resp.as_bytes());
                 } else if path == format!("/dl/{setup_name}") {
+                    dl_hits_bg.fetch_add(1, Ordering::Release);
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         payload.len()
@@ -1741,15 +1845,20 @@ mod tests {
             }
         });
 
-        (base, srv)
+        MockReleaseServer {
+            base,
+            addr,
+            stop,
+            dl_hits,
+            handle: Some(srv),
+        }
     }
 
     #[test]
     fn auto_mode_predownloads_in_background_and_supports_install_on_exit_and_mode_switching() {
-        let payload = std::fs::read(std::env::current_exe().expect("current test exe"))
-            .expect("read test exe");
+        let payload = build_minimal_pe_exe();
         let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
-        let (base, srv) = spawn_mock_release_server(setup_name, payload);
+        let srv = spawn_mock_release_server(setup_name, payload);
 
         let root = temp_root("auto_predl");
         let mut state_arc = make_test_state_with_db(&root, None, None, None);
@@ -1757,7 +1866,7 @@ mod tests {
             let st_mut = Arc::get_mut(&mut state_arc).expect("unique Arc in test");
             st_mut.updater = Arc::new(AppUpdater::with_config(
                 UpdateCheckConfig {
-                    api_base_url: base,
+                    api_base_url: srv.base.clone(),
                     timeout_secs: 15,
                     ..Default::default()
                 },
@@ -1773,13 +1882,18 @@ mod tests {
             .expect("background check ok");
         assert!(res.has_update);
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while state_arc.updater.phase() != UpdatePhase::ReadyToInstall
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(
+            state_arc
+                .updater
+                .wait_for_inner(Duration::from_secs(15), |g| {
+                    g.phase == UpdatePhase::ReadyToInstall
+                }),
+            "timed out waiting for ReadyToInstall, phase={:?}, err={:?}",
+            state_arc.updater.phase(),
+            state_arc.updater.inner.lock().unwrap().last_error
+        );
         assert_eq!(state_arc.updater.phase(), UpdatePhase::ReadyToInstall);
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 1);
 
         let snap = state_arc
             .handle_app_update_command(&json!({"action": "status"}))
@@ -1806,7 +1920,7 @@ mod tests {
         let persisted = PersistedUpdaterState::load_from(&state_arc.paths.updates_dir());
         assert_eq!(persisted.pending_install_version.as_deref(), Some("5.8.0"));
 
-        srv.join().expect("mock server done");
+        srv.stop_and_join().expect("mock server done");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1814,7 +1928,7 @@ mod tests {
     fn auto_mode_rejects_and_deletes_non_pe_installer_payload() {
         let payload = b"not-a-valid-pe-installer".to_vec();
         let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
-        let (base, srv) = spawn_mock_release_server(setup_name, payload);
+        let srv = spawn_mock_release_server(setup_name, payload);
 
         let root = temp_root("reject_non_pe");
         let mut state_arc = make_test_state_with_db(&root, None, None, None);
@@ -1822,7 +1936,7 @@ mod tests {
             let st_mut = Arc::get_mut(&mut state_arc).expect("unique Arc in test");
             st_mut.updater = Arc::new(AppUpdater::with_config(
                 UpdateCheckConfig {
-                    api_base_url: base,
+                    api_base_url: srv.base.clone(),
                     timeout_secs: 15,
                     ..Default::default()
                 },
@@ -1836,19 +1950,13 @@ mod tests {
             .expect("check ok");
         assert!(res.has_update);
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while state_arc
-            .updater
-            .inner
-            .lock()
-            .unwrap()
-            .last_error
-            .is_none()
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        srv.join().expect("mock server done");
+        assert!(
+            state_arc
+                .updater
+                .wait_for_inner(Duration::from_secs(15), |g| g.last_error.is_some()),
+            "timed out waiting for non-PE rejection"
+        );
+        srv.stop_and_join().expect("mock server done");
 
         let g = state_arc.updater.inner.lock().unwrap();
         assert_ne!(g.phase, UpdatePhase::ReadyToInstall);
@@ -1871,7 +1979,7 @@ mod tests {
     fn default_notify_mode_notifies_without_auto_downloading() {
         let payload = b"not-downloaded-in-notify-mode".to_vec();
         let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
-        let (base, srv) = spawn_mock_release_server(setup_name, payload);
+        let srv = spawn_mock_release_server(setup_name, payload);
 
         let root = temp_root("default_notify");
         let mut state_arc = make_test_state_with_db(&root, None, None, None);
@@ -1879,7 +1987,7 @@ mod tests {
             let st_mut = Arc::get_mut(&mut state_arc).expect("unique Arc in test");
             st_mut.updater = Arc::new(AppUpdater::with_config(
                 UpdateCheckConfig {
-                    api_base_url: base.clone(),
+                    api_base_url: srv.base.clone(),
                     timeout_secs: 15,
                     ..Default::default()
                 },
@@ -1898,7 +2006,7 @@ mod tests {
             .expect("check ok");
         assert!(res.has_update);
 
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::yield_now();
         let snap = state_arc
             .handle_app_update_command(&json!({"action": "status"}))
             .unwrap();
@@ -1908,18 +2016,69 @@ mod tests {
         assert_eq!(snap["will_install_on_exit"], false);
         assert!(!state_arc.apply_pending_update_on_exit(true));
         assert!(!state_arc.paths.updates_dir().join(setup_name).exists());
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 0);
 
-        // Drain the 2 remaining mock-server connections cleanly so srv.join() exits.
-        for path in [
-            format!("/dl/{setup_name}"),
-            "/dl/SHA256SUMS.txt".to_owned(),
-        ] {
-            let addr = base.strip_prefix("http://").unwrap_or(&base);
-            if let Ok(mut s) = std::net::TcpStream::connect(addr) {
-                let _ = s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes());
-            }
+        srv.stop_and_join().expect("mock server done");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_current_exe_passes_updater_authenticode_and_dry_run_install_path() {
+        let current_exe = std::env::current_exe().expect("current test exe");
+        let root = temp_root("real_pe_verify");
+        let mut state_arc = make_test_state_with_db(&root, None, None, None);
+        {
+            let st_mut = Arc::get_mut(&mut state_arc).expect("unique Arc in test");
+            st_mut.updater.set_allow_install_on_exit(true);
+            st_mut.config.write().unwrap().app_update_mode = "auto".to_owned();
         }
-        srv.join().expect("mock server done");
+
+        let updates_dir = state_arc.paths.updates_dir();
+        std::fs::create_dir_all(&updates_dir).expect("create updates dir");
+        let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
+        let staged_exe = updates_dir.join(setup_name);
+        std::fs::copy(&current_exe, &staged_exe).expect("copy current test exe");
+
+        let expected_sha =
+            gh_net::update_check::sha256_file(&staged_exe).expect("hash current test exe");
+        let size_bytes = std::fs::metadata(&staged_exe)
+            .expect("staged exe metadata")
+            .len();
+
+        {
+            let mut g = state_arc.updater.inner.lock().unwrap();
+            g.phase = UpdatePhase::ReadyToInstall;
+            g.latest_check = Some(UpdateCheckResult {
+                current_version: "5.7.0".to_owned(),
+                latest_version: "5.8.0".to_owned(),
+                has_update: true,
+                release_url: "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0"
+                    .to_owned(),
+                release_name: "v5.8.0".to_owned(),
+                release_notes: String::new(),
+                published_at: String::new(),
+                installer_asset: None,
+                expected_sha256: Some(expected_sha.clone()),
+                checksum_verified_present: true,
+            });
+            g.verified_installer = Some(VerifiedInstaller {
+                path: staged_exe.clone(),
+                filename: setup_name.to_owned(),
+                size_bytes,
+                sha256: expected_sha,
+                reused_cached: true,
+            });
+        }
+
+        assert!(state_arc.apply_pending_update_on_exit(true));
+        assert_eq!(state_arc.updater.phase(), UpdatePhase::Installing);
+        assert!(
+            staged_exe.is_file(),
+            "valid real PE installer must pass WinVerifyTrust and stay on disk"
+        );
+        let persisted = PersistedUpdaterState::load_from(&updates_dir);
+        assert_eq!(persisted.pending_install_version.as_deref(), Some("5.8.0"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
