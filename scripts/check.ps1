@@ -875,6 +875,10 @@ function Format-Duration {
 # CPU-heavy checks apply BelowNormal priority strictly to their child processes (their descendants
 # inherit it on Windows), keeping the coordinator and parallel browser track at Normal.
 $script:LowPriorityChecks = @('clippy', 'nextest', 'frames', 'qa')
+$script:BrowserTrackChecks = @('provider-fixtures', 'ext-smoke', 'provider-live', 'web-bench')
+$script:RustTrackChecks = @('clippy', 'nextest', 'frames', 'blackbox', 'qa')
+$script:BrowserReservedCpus = 4
+$script:MinRustCpus = 2
 
 $script:WorkerAutoVars = [System.Collections.Generic.HashSet[string]]::new(
     [string[]]@(
@@ -915,7 +919,7 @@ namespace GenshinCheck {
         }
     }
 
-    internal static class JobHelper {
+    public static class JobHelper {
         [StructLayout(LayoutKind.Sequential)]
         private struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
             public long PerProcessUserTimeLimit;
@@ -969,18 +973,81 @@ namespace GenshinCheck {
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
-        public static IntPtr CreateKillOnCloseJob() {
+        public static ulong ComputeReservedAffinityMask(ulong parentMask, int reserveCpus, int minCpus) {
+            int maxBits = IntPtr.Size * 8;
+            if (maxBits > 64) {
+                maxBits = 64;
+            }
+            int avail = 0;
+            for (int b = 0; b < maxBits; b++) {
+                if (((parentMask >> b) & 1UL) != 0) {
+                    avail++;
+                }
+            }
+            if (avail <= minCpus || reserveCpus <= 0) {
+                return 0UL;
+            }
+            int keep = Math.Max(minCpus, avail - reserveCpus);
+            if (keep >= avail) {
+                return 0UL;
+            }
+            ulong mask = 0UL;
+            int taken = 0;
+            for (int b = 0; b < maxBits && taken < keep; b++) {
+                if (((parentMask >> b) & 1UL) != 0) {
+                    mask |= (1UL << b);
+                    taken++;
+                }
+            }
+            return mask;
+        }
+
+        public static ulong ComputeReservedAffinityMask(int reserveCpus, int minCpus) {
+            ulong parentMask = unchecked((ulong)Process.GetCurrentProcess().ProcessorAffinity.ToInt64());
+            return ComputeReservedAffinityMask(parentMask, reserveCpus, minCpus);
+        }
+
+        public static IntPtr CreateJob(uint pinnedPriorityClass, ulong affinityMask) {
             IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
             if (job == IntPtr.Zero) {
                 return IntPtr.Zero;
             }
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-            info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())) {
-                CloseHandle(job);
-                return IntPtr.Zero;
+            const uint killOnClose = 0x2000u; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            const uint limitPriority = 0x0020u; // JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            const uint limitAffinity = 0x0010u; // JOB_OBJECT_LIMIT_AFFINITY
+            uint infoSize = (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+
+            uint prioFlag = (pinnedPriorityClass != 0u) ? limitPriority : 0u;
+            uint affFlag = (affinityMask != 0UL) ? limitAffinity : 0u;
+            uint[] candidates = new uint[] {
+                killOnClose | prioFlag | affFlag,
+                killOnClose | affFlag,
+                killOnClose | prioFlag,
+                killOnClose
+            };
+            for (int i = 0; i < candidates.Length; i++) {
+                uint flags = candidates[i];
+                if (i > 0 && flags == candidates[0]) {
+                    continue;
+                }
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                info.BasicLimitInformation.LimitFlags = flags;
+                if ((flags & limitPriority) != 0u) {
+                    info.BasicLimitInformation.PriorityClass = pinnedPriorityClass;
+                }
+                if ((flags & limitAffinity) != 0u) {
+                    info.BasicLimitInformation.Affinity = new UIntPtr(affinityMask);
+                }
+                if (SetInformationJobObject(job, 9, ref info, infoSize)) {
+                    return job;
+                }
             }
-            return job;
+            CloseHandle(job);
+            return IntPtr.Zero;
+        }
+
+        public static IntPtr CreateKillOnCloseJob() {
+            return CreateJob(0u, 0UL);
         }
 
         public static void AssignProcess(IntPtr job, Process proc) {
@@ -1016,6 +1083,8 @@ namespace GenshinCheck {
     public sealed class CheckContext {
         public readonly string Name;
         public readonly bool BelowNormal;
+        public readonly bool PinNormalPriority;
+        public readonly ulong AffinityMask;
         public readonly bool StreamLive;
         private readonly TextWriter _liveOut;
         private readonly StringBuilder _buffer = new StringBuilder();
@@ -1029,9 +1098,15 @@ namespace GenshinCheck {
             get { return _cancelled; }
         }
 
-        public CheckContext(string name, bool belowNormal, bool streamLive, TextWriter liveOut) {
+        public CheckContext(string name, bool belowNormal, bool streamLive, TextWriter liveOut)
+            : this(name, belowNormal, false, 0UL, streamLive, liveOut) {
+        }
+
+        public CheckContext(string name, bool belowNormal, bool pinNormalPriority, ulong affinityMask, bool streamLive, TextWriter liveOut) {
             Name = name;
             BelowNormal = belowNormal;
+            PinNormalPriority = pinNormalPriority;
+            AffinityMask = affinityMask;
             StreamLive = streamLive;
             _liveOut = liveOut;
         }
@@ -1216,7 +1291,19 @@ namespace GenshinCheck {
                 }
             }
 
-            IntPtr job = JobHelper.CreateKillOnCloseJob();
+            uint pinnedPriority = 0u;
+            ulong affinityMask = 0UL;
+            if (ctx != null) {
+                affinityMask = ctx.AffinityMask;
+                if (ctx.BelowNormal) {
+                    pinnedPriority = 0x00004000u; // BELOW_NORMAL_PRIORITY_CLASS
+                } else if (ctx.PinNormalPriority && Process.GetCurrentProcess().PriorityClass == ProcessPriorityClass.Normal) {
+                    // Prevent Chromium from demoting background tab renderers (e.g. HoYoLAB) to Idle (prio 4) under BelowNormal siblings.
+                    pinnedPriority = 0x00000020u; // NORMAL_PRIORITY_CLASS
+                }
+            }
+
+            IntPtr job = JobHelper.CreateJob(pinnedPriority, affinityMask);
             try {
                 using (Process proc = new Process()) {
                     proc.StartInfo = psi;
@@ -1735,9 +1822,10 @@ function Invoke-CheckRunner {
                     if ($null -ne $failedCheck) { break }
                     $name = [string]$item.Name
                     $isLow = ($LowPriorityChecks -contains $name)
+                    $pinNormal = ($script:BrowserTrackChecks -contains $name)
                     $streamLive = (-not $Quiet) -and ($null -eq $OutputWriter)
                     $liveTarget = if ($null -ne $OutputWriter) { $OutputWriter } else { $router.Original }
-                    $ctx = [GenshinCheck.CheckContext]::new($name, $isLow, $streamLive, $liveTarget)
+                    $ctx = [GenshinCheck.CheckContext]::new($name, $isLow, $pinNormal, [uint64]0, $streamLive, $liveTarget)
 
                     $headerBlock = [Environment]::NewLine + "===> [$name] ($($item.Reason))" + [Environment]::NewLine
                     if ($streamLive) {
@@ -1863,9 +1951,27 @@ function Invoke-CheckRunner {
                             }
                         }
                         $isLow = ($LowPriorityChecks -contains $name)
+                        $pinNormal = ($script:BrowserTrackChecks -contains $name)
+                        $browserTrackActive = $false
+                        foreach ($other in $trackStates) {
+                            if (-not [object]::ReferenceEquals($other, $TrackState) -and -not $other.Done) {
+                                $scanFrom = if ($null -ne $other.ActiveJob) { [math]::Max(0, $other.NextIndex - 1) } else { $other.NextIndex }
+                                for ($si = $scanFrom; $si -lt $other.Items.Count; $si++) {
+                                    if ($script:BrowserTrackChecks -contains [string]$other.Items[$si].Name) {
+                                        $browserTrackActive = $true
+                                        break
+                                    }
+                                }
+                                if ($browserTrackActive) { break }
+                            }
+                        }
+                        $affinityMask = [uint64]0
+                        if ($browserTrackActive -and ($script:RustTrackChecks -contains $name)) {
+                            $affinityMask = [GenshinCheck.JobHelper]::ComputeReservedAffinityMask($script:BrowserReservedCpus, $script:MinRustCpus)
+                        }
                         $streamLive = (-not $Quiet) -and (-not $otherAlive) -and ($null -eq $OutputWriter)
                         $liveTarget = if ($null -ne $OutputWriter) { $OutputWriter } else { $router.Original }
-                        $ctx = [GenshinCheck.CheckContext]::new($name, $isLow, $streamLive, $liveTarget)
+                        $ctx = [GenshinCheck.CheckContext]::new($name, $isLow, $pinNormal, $affinityMask, $streamLive, $liveTarget)
                         if ($streamLive) {
                             & $writeVisible ([Environment]::NewLine + "===> [$name] ($($item.Reason))" + [Environment]::NewLine)
                         }
@@ -3239,7 +3345,15 @@ function Invoke-SelfTest {
         Remove-Item -LiteralPath $ffDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    # 3e. Priority isolation: child-only BelowNormal on heavy checks; coordinator & parallel browser track stay Normal
+    # 3e. Priority + CPU affinity isolation: Rust-track children get BelowNormal and reserve >=4 CPUs while browser track runs; browser stays Normal without Idle demotion
+    Initialize-CheckRuntime
+    Assert-True ([GenshinCheck.JobHelper]::ComputeReservedAffinityMask([uint64]0xFFFFFF, 4, 2) -eq [uint64]0xFFFFF) 'affinity: 24 CPUs reserves 4 -> 0xFFFFF (20 CPUs)'
+    Assert-True ([GenshinCheck.JobHelper]::ComputeReservedAffinityMask([uint64]0xFF, 4, 2) -eq [uint64]0xF) 'affinity: 8 CPUs reserves 4 -> 0xF (4 CPUs)'
+    Assert-True ([GenshinCheck.JobHelper]::ComputeReservedAffinityMask([uint64]0x3F, 4, 2) -eq [uint64]0x3) 'affinity: 6 CPUs reserves 4 -> 0x3 (2 CPUs)'
+    Assert-True ([GenshinCheck.JobHelper]::ComputeReservedAffinityMask([uint64]0xF, 4, 2) -eq [uint64]0x3) 'affinity: 4 CPUs clamps at min 2 -> 0x3'
+    Assert-True ([GenshinCheck.JobHelper]::ComputeReservedAffinityMask([uint64]0x3, 4, 2) -eq [uint64]0) 'affinity: 2 CPUs returns 0 (unrestricted)'
+    Assert-True ([GenshinCheck.JobHelper]::ComputeReservedAffinityMask([uint64]0xFF00, 4, 2) -eq [uint64]0x0F00) 'affinity: preserves subset of non-contiguous parent mask'
+
     $prioPlan = @(
         [PSCustomObject]@{ Name = 'frames'; Selected = $true; Reason = 'selftest' }
         [PSCustomObject]@{ Name = 'provider-fixtures'; Selected = $true; Reason = 'selftest' }
@@ -3249,9 +3363,14 @@ function Invoke-SelfTest {
     try {
         $pFramesReady = Join-Path $prioDir 'frames_ready'
         $pBrowserReady = Join-Path $prioDir 'browser_ready'
-        $childPrio = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new()
         $workerSelfPrio = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new()
-        $prioBefore = [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass
+        $curProc = [System.Diagnostics.Process]::GetCurrentProcess()
+        $prioBefore = $curProc.PriorityClass
+        $parentMaskU64 = [uint64]$curProc.ProcessorAffinity.ToInt64()
+        $parentMaskHex = $parentMaskU64.ToString('X')
+        $expectedRustMask = [GenshinCheck.JobHelper]::ComputeReservedAffinityMask($parentMaskU64, $script:BrowserReservedCpus, $script:MinRustCpus)
+        $expectedRustHex = if ($expectedRustMask -gt 0) { $expectedRustMask.ToString('X') } else { $parentMaskHex }
+
         $prioExecs = @{
             'frames' = {
                 param($o)
@@ -3259,7 +3378,8 @@ function Invoke-SelfTest {
                 $dl = [DateTime]::UtcNow.AddSeconds(10)
                 while (-not (Test-Path -LiteralPath $pBrowserReady) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 10 }
                 $null = $workerSelfPrio.TryAdd('frames', [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString())
-                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', '[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString()')
+                $childCmd = '$c=[Diagnostics.Process]::GetCurrentProcess(); $cs="$($c.PriorityClass):0x$($c.ProcessorAffinity.ToInt64().ToString(''X''))"; pwsh -NoProfile -Command ''$g=[Diagnostics.Process]::GetCurrentProcess(); Write-Output ("grand=$($g.PriorityClass):0x$($g.ProcessorAffinity.ToInt64().ToString(''''X''''))")'' | ForEach-Object { Write-Output "$cs $_" }'
+                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $childCmd)
             }.GetNewClosure()
             'provider-fixtures' = {
                 param($o)
@@ -3267,7 +3387,8 @@ function Invoke-SelfTest {
                 $dl = [DateTime]::UtcNow.AddSeconds(10)
                 while (-not (Test-Path -LiteralPath $pFramesReady) -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 10 }
                 $null = $workerSelfPrio.TryAdd('provider-fixtures', [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString())
-                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', '[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString()')
+                $bCmd = '$b=[Diagnostics.Process]::GetCurrentProcess(); if ($b.PriorityClass -eq ''Normal'') { $b.PriorityClass = ''Idle'' }; $bFresh=[Diagnostics.Process]::GetCurrentProcess(); Write-Output "$($bFresh.PriorityClass):0x$($bFresh.ProcessorAffinity.ToInt64().ToString(''X''))"'
+                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $bCmd)
             }.GetNewClosure()
         }
         $prioWriter = New-Object System.IO.StringWriter
@@ -3281,11 +3402,31 @@ function Invoke-SelfTest {
             if ($line -match '^=== Check Summary ===') { $curPrioCheck = $null; continue }
             if ($null -ne $curPrioCheck -and -not [string]::IsNullOrWhiteSpace($line)) { $prioBlocks[$curPrioCheck] = $line.Trim() }
         }
+        $expectedFramesLine = "BelowNormal:0x$expectedRustHex grand=BelowNormal:0x$expectedRustHex"
+        $expectedBrowserLine = "$($prioBefore):0x$parentMaskHex"
         Assert-True ($prioRun.Passed) 'priority isolation run passed'
-        Assert-True ($prioBlocks['frames'] -eq 'BelowNormal') "priority: frames child runs BelowNormal (got '$($prioBlocks['frames'])')"
-        Assert-True ($prioBlocks['provider-fixtures'] -eq $prioBefore.ToString()) "priority: concurrent browser-track child stays $prioBefore (got '$($prioBlocks['provider-fixtures'])')"
+        Assert-True ($prioBlocks['frames'] -eq $expectedFramesLine) "priority+affinity: frames child+grandchild match '$expectedFramesLine' (got '$($prioBlocks['frames'])')"
+        Assert-True ($prioBlocks['provider-fixtures'] -eq $expectedBrowserLine) "priority+affinity: concurrent browser child stays pinned '$expectedBrowserLine' even after Idle request (got '$($prioBlocks['provider-fixtures'])')"
         Assert-True ($workerSelfPrio['frames'] -eq $prioBefore.ToString() -and $workerSelfPrio['provider-fixtures'] -eq $prioBefore.ToString()) "priority: coordinator/pwsh stayed $prioBefore during parallel execution"
         Assert-True ($prioAfter -eq $prioBefore) "priority: runner stayed $prioBefore after execution (got $prioAfter)"
+
+        $soloWriter = New-Object System.IO.StringWriter
+        $soloPlan = @([PSCustomObject]@{ Name = 'frames'; Selected = $true; Reason = 'selftest' })
+        $soloExecs = @{
+            'frames' = {
+                param($o)
+                $o.ExitCode = Invoke-NativeStream -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', '$p=[Diagnostics.Process]::GetCurrentProcess(); Write-Output "$($p.PriorityClass):0x$($p.ProcessorAffinity.ToInt64().ToString(''X''))"')
+            }.GetNewClosure()
+        }
+        $soloRun = Invoke-CheckRunner -Plan $soloPlan -Executors $soloExecs -LowPriorityChecks $script:LowPriorityChecks -OutputWriter $soloWriter
+        $soloFramesLine = ''
+        $inSoloFrames = $false
+        foreach ($line in ($soloWriter.ToString() -split "`r?`n")) {
+            if ($line -match '^===> \[frames\]') { $inSoloFrames = $true; continue }
+            if ($inSoloFrames -and $line -match '^===>|^=== Check Summary') { break }
+            if ($inSoloFrames -and -not [string]::IsNullOrWhiteSpace($line)) { $soloFramesLine = $line.Trim() }
+        }
+        Assert-True ($soloRun.Passed -and $soloFramesLine -eq "BelowNormal:0x$parentMaskHex") "affinity (solo Rust without browser track): keeps full mask 'BelowNormal:0x$parentMaskHex' (got '$soloFramesLine')"
 
         $normWriter = New-Object System.IO.StringWriter
         $null = Invoke-CheckRunner -Plan $prioPlan -Executors $prioExecs -LowPriorityChecks @() -OutputWriter $normWriter
@@ -3296,12 +3437,14 @@ function Invoke-SelfTest {
             if ($inFrames -and $line -match '^===>|^=== Check Summary') { break }
             if ($inFrames -and -not [string]::IsNullOrWhiteSpace($line)) { $normFramesLine = $line.Trim() }
         }
-        Assert-True ($normFramesLine -eq $prioBefore.ToString()) "priority (-NormalPriority): frames child keeps $prioBefore (got '$normFramesLine')"
+        Assert-True ($normFramesLine -like "$($prioBefore):0x*") "priority (-NormalPriority): frames child keeps $prioBefore (got '$normFramesLine')"
     } finally {
         Remove-Item -LiteralPath $prioDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     Assert-True (@(@('clippy', 'nextest', 'frames', 'qa') | Where-Object { $script:LowPriorityChecks -notcontains $_ }).Count -eq 0) 'priority: clippy, nextest, frames, qa are low-priority checks'
     Assert-True (@(@('ext-smoke', 'provider-fixtures', 'provider-live', 'blackbox', 'web-bench') | Where-Object { $script:LowPriorityChecks -contains $_ }).Count -eq 0) 'priority: browser/timing checks stay at normal priority'
+    Assert-True (@(@('provider-fixtures', 'ext-smoke', 'provider-live', 'web-bench') | Where-Object { $script:BrowserTrackChecks -notcontains $_ }).Count -eq 0) 'affinity: browser-track list covers all browser checks'
+    Assert-True ($script:RustTrackChecks -contains 'blackbox' -and $script:RustTrackChecks -contains 'frames' -and $script:RustTrackChecks -contains 'qa') 'affinity: rust-track list covers frames, blackbox, qa'
 
     # 3f. Non-interleaved buffered output across 4 concurrent Stage 1 checks
     $bufPlan = (Select-CheckPlan -ChangedPaths @('extension/popup.js') -Tier 'auto' -ExplicitChecks @('guards,audit,ext-i18n,multimap-unit')).Plan
