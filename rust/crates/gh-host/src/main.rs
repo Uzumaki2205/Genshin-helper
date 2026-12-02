@@ -20,10 +20,11 @@ const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
 /// Cap ONLY the TCP connect phase on `127.0.0.1` loopback. A listening local
 /// server completes the 3-way handshake in kernel space (`tcpip.sys`) into its
 /// listen backlog in < 1–5 ms even under heavy CPU load, whereas an unbound
-/// loopback port on Windows triggers ~2 s of SYN retries. 100 ms gives >6×
-/// margin above Windows' 15.6 ms timer tick and >20× above loopback handshake
-/// latency while cutting offline popup pings from 800 ms to 100 ms.
-const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
+/// loopback port on Windows triggers ~2 s of SYN retries. 250 ms keeps a wide
+/// margin over the 15.6 ms timer tick and loopback handshake latency on a
+/// loaded machine (a false "offline" could start a second instance that takes
+/// over the port) while cutting offline popup pings from 800 ms to 250 ms.
+const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -959,8 +960,8 @@ mod tests {
                     break;
                 }
             }
-            // Delay response beyond LOOPBACK_CONNECT_TIMEOUT (100 ms), well inside ping read timeout (800 ms).
-            std::thread::sleep(Duration::from_millis(180));
+            // Delay response beyond LOOPBACK_CONNECT_TIMEOUT (250 ms), well inside ping read timeout (800 ms).
+            std::thread::sleep(Duration::from_millis(350));
             let body = format!(r#"{{"version":"{}","engine_active":true}}"#, gh_core::APP_VERSION);
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

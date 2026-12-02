@@ -1081,7 +1081,6 @@ impl GuideMedia {
     }
 }
 
-#[cfg_attr(test, derive(Clone))]
 struct DecodedGuideBundle {
     media: GuideMedia,
     thumb: Pixmap,
@@ -1151,7 +1150,7 @@ fn build_animated_bundle_from_frames(
     })
 }
 
-fn decode_guide_bundle_uncached(bytes: &[u8]) -> Option<DecodedGuideBundle> {
+fn decode_guide_bundle(bytes: &[u8]) -> Option<DecodedGuideBundle> {
     if bytes.is_empty() {
         return None;
     }
@@ -1201,47 +1200,6 @@ fn decode_guide_bundle_uncached(bytes: &[u8]) -> Option<DecodedGuideBundle> {
             )
         }
         _ => decode_static_guide_bundle(bytes, bhash),
-    }
-}
-
-#[cfg(test)]
-fn decode_guide_bundle_test_cached(bytes: &[u8]) -> Option<DecodedGuideBundle> {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static TEST_DECODE_CACHE: RefCell<Vec<(Vec<u8>, DecodedGuideBundle)>> =
-            const { RefCell::new(Vec::new()) };
-    }
-
-    if let Some(hit) = TEST_DECODE_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(k, _)| k.as_slice() == bytes)
-            .map(|(_, bundle)| bundle.clone())
-    }) {
-        return Some(hit);
-    }
-
-    let decoded = decode_guide_bundle_uncached(bytes)?;
-    TEST_DECODE_CACHE.with(|cache| {
-        let mut guard = cache.borrow_mut();
-        if guard.len() >= 4 {
-            guard.remove(0);
-        }
-        guard.push((bytes.to_vec(), decoded.clone()));
-    });
-    Some(decoded)
-}
-
-fn decode_guide_bundle(bytes: &[u8]) -> Option<DecodedGuideBundle> {
-    #[cfg(test)]
-    {
-        decode_guide_bundle_test_cached(bytes)
-    }
-    #[cfg(not(test))]
-    {
-        decode_guide_bundle_uncached(bytes)
     }
 }
 
@@ -4076,10 +4034,6 @@ struct NavHudShared {
     render_stats: HudRenderStats,
     render_seq: u64,
     hide_ack_seq: u64,
-    #[cfg(test)]
-    render_tick_ms: u32,
-    #[cfg(test)]
-    smoother_time_scale: f64,
 }
 
 struct NavHandler {
@@ -4100,8 +4054,6 @@ struct NavHandler {
     anim_timer_active: bool,
     frame_pm_rgba: Vec<u8>,
     origin: Instant,
-    #[cfg(test)]
-    last_sim_now_s: Option<f64>,
 }
 
 impl NavHandler {
@@ -4225,7 +4177,7 @@ impl NavHandler {
 
     fn render_tick(&mut self, ctx: &mut LayeredWindowCtx<'_>, force: bool, from_render_timer: bool) {
         let now = Instant::now();
-        let elapsed_s = self.origin.elapsed().as_secs_f64();
+        let now_s = self.origin.elapsed().as_secs_f64();
 
         let (
             want_visible,
@@ -4253,8 +4205,6 @@ impl NavHandler {
             auto_fade_enabled,
             force_inv,
             resolver_update,
-            render_tick_ms,
-            smoother_time_scale,
         ) = {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             if let Some(fl) = &g.flash
@@ -4274,10 +4224,6 @@ impl NavHandler {
             } else {
                 None
             };
-            #[cfg(test)]
-            let (tick_ms, time_scale) = (g.render_tick_ms, g.smoother_time_scale);
-            #[cfg(not(test))]
-            let (tick_ms, time_scale) = (RENDER_TICK_MS, 1.0_f64);
             (
                 g.want_visible,
                 g.guidance.clone(),
@@ -4304,11 +4250,8 @@ impl NavHandler {
                 g.auto_fade_enabled,
                 force_inv,
                 res_upd,
-                tick_ms,
-                time_scale,
             )
         };
-        let now_s = elapsed_s * smoother_time_scale;
 
         self.hover_fade.set_enabled(auto_fade_enabled);
 
@@ -4342,7 +4285,7 @@ impl NavHandler {
         };
 
         if !self.render_timer_active {
-            ctx.set_timer(TIMER_RENDER, render_tick_ms);
+            ctx.set_timer(TIMER_RENDER, RENDER_TICK_MS);
             self.render_timer_active = true;
         }
 
@@ -4374,33 +4317,9 @@ impl NavHandler {
             ) {
             self.smoother.set_distance(smoothed_dist);
             self.smoother.set_target(guidance.delta_deg);
-            #[cfg(test)]
-            let delta = {
-                if smoother_time_scale > 1.0
-                    && self.smoother.value().is_some()
-                    && let Some(prev_s) = self.last_sim_now_s
-                {
-                    const SUB_DT: f64 = 1.0 / 30.0;
-                    let mut cur_s = prev_s;
-                    let mut steps = 0usize;
-                    while cur_s + 1e-6 < now_s && steps < 64 {
-                        cur_s = (cur_s + SUB_DT).min(now_s);
-                        let _ = self.smoother.step_at(cur_s);
-                        steps += 1;
-                    }
-                }
-                self.last_sim_now_s = Some(now_s);
-                self.smoother.step_at(now_s)
-            };
-            #[cfg(not(test))]
-            let delta = self.smoother.step_at(now_s);
-            delta
+            self.smoother.step_at(now_s)
         } else {
             self.smoother.reset();
-            #[cfg(test)]
-            {
-                self.last_sim_now_s = Some(now_s);
-            }
             None
         };
 
@@ -4721,10 +4640,6 @@ impl NavMiniHud {
             render_stats: HudRenderStats::default(),
             render_seq: 0,
             hide_ack_seq: 0,
-            #[cfg(test)]
-            render_tick_ms: RENDER_TICK_MS,
-            #[cfg(test)]
-            smoother_time_scale: 1.0,
         }));
         Self {
             host,
@@ -4732,16 +4647,6 @@ impl NavMiniHud {
             render_cv: Arc::new(Condvar::new()),
             image_cache: Arc::new(Mutex::new(NavHudImageCache::new())),
         }
-    }
-
-    #[cfg(test)]
-    fn with_fast_test_clock(self, render_tick_ms: u32, smoother_time_scale: f64) -> Self {
-        {
-            let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
-            g.render_tick_ms = render_tick_ms.max(1);
-            g.smoother_time_scale = smoother_time_scale.max(0.1);
-        }
-        self
     }
 
     pub fn with_position_callback(self, cb: PositionChangedCallback) -> Self {
@@ -4815,8 +4720,6 @@ impl NavMiniHud {
             anim_timer_active: false,
             frame_pm_rgba: Vec::new(),
             origin: Instant::now(),
-            #[cfg(test)]
-            last_sim_now_s: None,
         })
     }
 
@@ -5424,11 +5327,7 @@ mod tests {
             px.copy_from_slice(&rgba);
         }
         let mut out = Vec::new();
-        let enc = PngEncoder::new_with_quality(
-            &mut out,
-            image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::NoFilter,
-        );
+        let enc = PngEncoder::new(&mut out);
         enc.write_image(&buf, w, h, image::ExtendedColorType::Rgba8)
             .expect("encode synthetic PNG");
         out
@@ -6652,7 +6551,7 @@ mod tests {
         let deadline = Instant::now() + timeout;
         while !pred() {
             assert!(Instant::now() < deadline, "timed out waiting for: {msg}");
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
 
@@ -6671,14 +6570,13 @@ mod tests {
             guide_zoom_mode: GuideZoomMode::Cycle,
             screen_offset: (-20000, -20000),
             ..Default::default()
-        })
-        .with_fast_test_clock(5, 16.0);
+        });
 
         // Lazy startup invariant: no thread or HWND until update/edit
         assert!(!hud.is_thread_running());
         assert_eq!(hud.hwnd(), None);
 
-        let png = encode_synthetic_png(960, 600, [48, 96, 160, 255]);
+        let png = encode_synthetic_png(640, 400, [48, 96, 160, 255]);
         let pin_a = NavPin {
             id: "gz1".into(),
             name: "Rương Thường".into(),
@@ -6890,7 +6788,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut counts = gui_counts();
         while (counts.0 > gdi_base || counts.1 > user_base) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(50));
             counts = gui_counts();
         }
         assert!(
@@ -7476,7 +7374,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut counts = gui_counts();
         while (counts.0 > gdi_base || counts.1 > user_base) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(50));
             counts = gui_counts();
         }
         assert!(counts.0 <= gdi_base, "GDI handle leak");
