@@ -299,6 +299,14 @@ impl ServerCallbacks for AppServerCallbacks {
                     );
                     return Ok(json!(false));
                 }
+                if !pin_id.is_empty() {
+                    let mut nav = self
+                        .state
+                        .nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    nav.mark_local_only_collected(&pin_id);
+                }
                 let display_name = if !title_raw.is_empty() {
                     title_raw.clone()
                 } else {
@@ -569,15 +577,23 @@ impl ServerCallbacks for AppServerCallbacks {
         };
 
         let count = norm_pins.len();
-        {
+        let any_unmarked = {
             let mut nav = self
                 .state
                 .nav_controller
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let before = nav.collected_ids.len();
             nav.set_pins(norm_pins, filter_changed, coverage);
+            nav.collected_ids.len() < before
+        };
+        if any_unmarked {
+            if !self.state.sync_active_route_progress_update() {
+                self.state.push_lan_snapshot(true);
+            }
+        } else {
+            self.state.push_lan_snapshot(false);
         }
-        self.state.push_lan_snapshot(false);
         self.state.broadcast_active_target_state(false);
         Ok(count)
     }
@@ -2950,6 +2966,93 @@ mod tests {
             .unwrap();
         assert_eq!(handled_unmark, json!(false));
         assert_eq!(state.nav_hud.last_render_meta().subtitle, want_custom);
+
+        // local_only mark prevents subsequent /nearby_pins from auto-unmarking pin "72253".
+        cb.on_nearby_pins(&json!({
+            "map_id": 2,
+            "filter_changed": false,
+            "lat": 100.0,
+            "lng": 200.0,
+            "coverage_radius": 500.0,
+            "pins": [{
+                "id": "72253",
+                "title": "Quả Quenepa",
+                "lat": 100.0,
+                "lng": 200.0,
+                "map_id": 2
+            }]
+        }))
+        .unwrap();
+        assert!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .collected_ids
+                .contains("72253"),
+            "local_only mark must survive unmarked /nearby_pins reconciliation"
+        );
+
+        // Confirming an online mark via coverage drop and then receiving the unmarked pin in /nearby_pins restores it.
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![gh_core::nav_controller::NavPin {
+                    id: "90001".to_owned(),
+                    name: "Chest".to_owned(),
+                    lat: 105.0,
+                    lng: 205.0,
+                    map_id: 2,
+                    ..Default::default()
+                }],
+                false,
+                Some((100.0, 200.0, 500.0)),
+            );
+            nav.mark_collected(Some("90001"));
+            assert!(nav.collected_ids.contains("90001"));
+        }
+        cb.on_nearby_pins(&json!({
+            "map_id": 2,
+            "filter_changed": false,
+            "lat": 100.0,
+            "lng": 200.0,
+            "coverage_radius": 500.0,
+            "pins": []
+        }))
+        .unwrap();
+        assert!(
+            state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .collected_ids
+                .contains("90001"),
+            "missing inside coverage confirms web mark without unmarking"
+        );
+        cb.on_nearby_pins(&json!({
+            "map_id": 2,
+            "filter_changed": false,
+            "lat": 100.0,
+            "lng": 200.0,
+            "coverage_radius": 500.0,
+            "pins": [{
+                "id": "90001",
+                "title": "Chest",
+                "lat": 105.0,
+                "lng": 205.0,
+                "map_id": 2
+            }]
+        }))
+        .unwrap();
+        assert!(
+            !state
+                .nav_controller
+                .lock()
+                .unwrap()
+                .collected_ids
+                .contains("90001"),
+            "manually unmarked pin returned in /nearby_pins must be restored"
+        );
 
         state.nav_hud.close();
         state.hud_toast.close();

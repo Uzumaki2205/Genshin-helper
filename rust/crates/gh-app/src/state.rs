@@ -951,6 +951,12 @@ impl AppState {
                 };
 
                 let sent = self.broadcast_nav_mark(&resolved_pin, action);
+                if action == "mark" && !sent {
+                    self.nav_controller
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_local_only_collected(&resolved_pin.id);
+                }
                 let section_pushed = action == "mark" && self.maybe_notify_route_section_completion();
                 if !section_pushed && !self.sync_active_route_progress_update() {
                     self.push_lan_snapshot(true);
@@ -3235,6 +3241,10 @@ impl AppState {
                 &[("name", &name), ("undo", &undo_hk)],
             );
         } else {
+            self.nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_local_only_collected(&target.id);
             self.nav_flash(
                 "hud.flash.marked_local",
                 HudPalette::Success,
@@ -3758,11 +3768,33 @@ impl AppState {
     }
 
     pub fn on_lan_pins_received(&self, payload: &Value) {
-        if !self.radar_active.load(Ordering::Acquire) {
+        let radar_on = self.radar_active.load(Ordering::Acquire);
+        let has_collected = {
+            let nav = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            !nav.collected_ids.is_empty()
+        };
+        if !radar_on && !has_collected {
             return;
         }
         let (map_id, pins) = parse_radar_pins_payload(payload);
-        *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) = Some((map_id, Arc::new(pins)));
+        let any_unmarked = {
+            let mut nav = self
+                .nav_controller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nav.reconcile_web_pin_states(pins.iter().map(|p| (p.id.as_str(), p.marked)))
+        };
+        if radar_on {
+            *self.radar_pins.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((map_id, Arc::new(pins)));
+        }
+        if any_unmarked && !self.sync_active_route_progress_update() {
+            self.push_lan_snapshot(true);
+            self.broadcast_active_target_state(false);
+        }
     }
 
     /// Pre-warms overlapping underground floor PNGs asynchronously around `(world_x, world_y)`
@@ -6217,6 +6249,83 @@ mod tests {
             }
         }
         assert!(saw_sec0, "expected ROUTE_UPDATED(active_section=0)");
+
+        state.server.stop().await;
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn manual_unmark_via_lan_pins_restores_radar_and_hud_target() {
+        let seq = STATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gh_app_manual_unmark_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = make_test_state(&root);
+        state.radar_active.store(true, Ordering::Release);
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            nav.set_pins(
+                vec![NavPin {
+                    id: "pin_r1".to_owned(),
+                    name: "Luxurious Chest".to_owned(),
+                    lat: 10.0,
+                    lng: 20.0,
+                    map_id: 2,
+                    ..Default::default()
+                }],
+                true,
+                None,
+            );
+            nav.mark_collected(Some("pin_r1"));
+            assert!(nav.excluded_ids().contains("pin_r1"));
+            assert!(
+                nav.compute_guidance(10.0, 20.0, Some(0.0), 2, None, false, "TRACKING", "")
+                    .target
+                    .is_none()
+            );
+        }
+
+        // 1. Confirm pin_r1 as marked on web via /lan_pins.
+        state.on_lan_pins_received(&json!({
+            "map_id": 2,
+            "pins": [["pin_r1", 10.0, 20.0, "Luxurious Chest", "", 1, 0, ""]]
+        }));
+        assert!(state.nav_controller.lock().unwrap().collected_ids.contains("pin_r1"));
+
+        // 2. Manual unmark on web sends marked=0 -> pin returns to Radar & HUD guidance.
+        state.on_lan_pins_received(&json!({
+            "map_id": 2,
+            "pins": [["pin_r1", 10.0, 20.0, "Luxurious Chest", "", 0, 0, ""]]
+        }));
+        {
+            let mut nav = state.nav_controller.lock().unwrap();
+            assert!(!nav.collected_ids.contains("pin_r1"));
+            assert!(!nav.excluded_ids().contains("pin_r1"));
+            let g = nav.compute_guidance(10.0, 20.0, Some(0.0), 2, None, false, "TRACKING", "");
+            assert_eq!(
+                g.target
+                    .as_ref()
+                    .expect("restored pin must become HUD target again")
+                    .id,
+                "pin_r1"
+            );
+        }
+        {
+            let guard = state.radar_pins.lock().unwrap();
+            let (mid, pins) = guard.as_ref().expect("radar_pins updated");
+            assert_eq!(*mid, 2);
+            assert_eq!(pins.len(), 1);
+            assert_eq!(pins[0].id, "pin_r1");
+            assert!(!pins[0].marked);
+        }
 
         state.server.stop().await;
         state.nav_hud.close();

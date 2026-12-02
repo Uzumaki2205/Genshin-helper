@@ -30,6 +30,7 @@ pub const HEADING_ALIGN_ZERO_DEG: f64 = 105.0;
 pub const DEFAULT_PROTECT_SECONDS: f64 = 8.0;
 pub const ROLLBACK_PROTECT_SECONDS: f64 = 5.0;
 pub const DEFAULT_HOLD_DURATION_SECONDS: f64 = 1.0;
+pub const MANUAL_UNMARK_GRACE_SECS: f64 = 6.0;
 
 pub const TAKEOVER_TARGET_AHEAD_DEG: f64 = 75.0;
 pub const TAKEOVER_CAND_BEHIND_DEG: f64 = 110.0;
@@ -1172,6 +1173,9 @@ pub struct NavigationController {
 
     history_pins: HashMap<String, NavPin>,
     protected_until: BTreeMap<String, f64>,
+    collected_at: HashMap<String, f64>,
+    web_confirmed_collected: HashSet<String>,
+    local_only_collected_ids: HashSet<String>,
 }
 
 /// Serializable snapshot of `NavigationController` state captured at session recording start
@@ -1243,6 +1247,9 @@ impl NavigationController {
             last_guidance: None,
             history_pins: HashMap::new(),
             protected_until: BTreeMap::new(),
+            collected_at: HashMap::new(),
+            web_confirmed_collected: HashSet::new(),
+            local_only_collected_ids: HashSet::new(),
         }
     }
 
@@ -1373,6 +1380,9 @@ impl NavigationController {
         self.history.clear();
         self.history_pins.clear();
         self.protected_until.clear();
+        self.collected_at.clear();
+        self.web_confirmed_collected.clear();
+        self.local_only_collected_ids.clear();
         self.active_route = None;
         self.active_section_idx = 0;
         self.last_route_player_pos = None;
@@ -1386,6 +1396,7 @@ impl NavigationController {
         self.last_guidance = None;
 
         self.collected_ids = st.collected_ids.into_iter().collect();
+        self.local_only_collected_ids = self.collected_ids.clone();
         self.skipped_ids = st.skipped_ids.into_iter().collect();
         self.blacklisted_ids = st.blacklisted_ids.into_iter().collect();
         self.passed_waypoint_ids = st.passed_waypoint_ids.into_iter().collect();
@@ -1556,6 +1567,34 @@ impl NavigationController {
             .as_ref()
             .map(|rq| rq.iter().cloned().collect())
             .unwrap_or_default();
+
+        let now = (self.clock)();
+        let collected_snapshot: Vec<String> = self.collected_ids.iter().cloned().collect();
+        for pid in collected_snapshot {
+            if new_by_id.contains_key(&pid) {
+                if self.can_externally_unmark(&pid, now) {
+                    self.unmark_externally_collected(&pid);
+                }
+            } else if !reset_order
+                && !self.local_only_collected_ids.contains(&pid)
+                && let Some((c_lat, c_lng, c_rad)) = cov
+                && let Some(old) = self
+                    .pins_by_id
+                    .get(&pid)
+                    .or_else(|| self.history_pins.get(&pid))
+            {
+                let active_map = self
+                    .active_space
+                    .as_ref()
+                    .map(|sk| sk.map_id)
+                    .unwrap_or(old.map_id);
+                let inside = (old.lat - c_lat).hypot(old.lng - c_lng)
+                    <= c_rad * COVERAGE_INSIDE_FACTOR;
+                if inside && old.map_id == active_map {
+                    self.web_confirmed_collected.insert(pid);
+                }
+            }
+        }
 
         let retained = self.retained_ids();
         for pid in retained {
@@ -1818,6 +1857,7 @@ impl NavigationController {
                 .collect();
             for id in &stop_ids {
                 self.collected_ids.remove(id);
+                self.clear_collected_tracking(id);
                 self.skipped_ids.remove(id);
                 self.passed_waypoint_ids.remove(id);
             }
@@ -1830,6 +1870,7 @@ impl NavigationController {
         if let Some(rq) = self.route_queue.clone() {
             for id in &rq {
                 self.collected_ids.remove(id);
+                self.clear_collected_tracking(id);
                 self.skipped_ids.remove(id);
                 self.passed_waypoint_ids.remove(id);
             }
@@ -1888,10 +1929,14 @@ impl NavigationController {
         let mut any_unmarked = false;
         for cid in route_collectibles {
             if incoming.contains(cid.as_str()) {
-                if self.collected_ids.insert(cid) {
+                if self.collected_ids.insert(cid.clone()) {
                     changed = true;
                 }
+                self.web_confirmed_collected.insert(cid.clone());
+                self.local_only_collected_ids.remove(&cid);
+                self.collected_at.remove(&cid);
             } else if self.collected_ids.remove(&cid) {
+                self.clear_collected_tracking(&cid);
                 changed = true;
                 any_unmarked = true;
             }
@@ -1915,8 +1960,10 @@ impl NavigationController {
         self.manual_section_anchor = None;
         for raw_id in initially_marked_ids {
             let trimmed = raw_id.trim();
-            if !trimmed.is_empty() {
-                self.collected_ids.insert(trimmed.to_owned());
+            if !trimmed.is_empty() && self.collected_ids.insert(trimmed.to_owned()) {
+                self.web_confirmed_collected.insert(trimmed.to_owned());
+                self.local_only_collected_ids.remove(trimmed);
+                self.collected_at.remove(trimmed);
             }
         }
         self.passed_waypoint_ids.clear();
@@ -3186,6 +3233,7 @@ impl NavigationController {
         } else {
             None
         };
+        let now = (self.clock)();
         let current_id = self.current_target().map(|p| p.id.clone());
         if pin_id.is_some()
             && let Some(ref cur_id) = current_id
@@ -3199,6 +3247,7 @@ impl NavigationController {
                 self.clear_target_lock();
             }
             self.collected_ids.insert(target.id.clone());
+            self.record_collected_tracking(&target.id, now);
             self.history_pins.insert(target.id.clone(), target.clone());
             self.history.push(HistoryEntry {
                 action: HistoryAction::Collected,
@@ -3211,6 +3260,7 @@ impl NavigationController {
             return self.pins_by_id.get(&cur_owned);
         }
         self.collected_ids.insert(target.id.clone());
+        self.record_collected_tracking(&target.id, now);
         self.history_pins.insert(target.id.clone(), target.clone());
         self.history.push(HistoryEntry {
             action: HistoryAction::Collected,
@@ -3221,6 +3271,100 @@ impl NavigationController {
         });
         let next_id = self.advance_after_removal(&target.id, &space_key, true);
         next_id.and_then(|id| self.pins_by_id.get(&id))
+    }
+
+    fn record_collected_tracking(&mut self, pin_id: &str, now: f64) {
+        self.collected_at.insert(pin_id.to_owned(), now);
+        self.web_confirmed_collected.remove(pin_id);
+        self.local_only_collected_ids.remove(pin_id);
+    }
+
+    fn clear_collected_tracking(&mut self, pin_id: &str) {
+        self.collected_at.remove(pin_id);
+        self.web_confirmed_collected.remove(pin_id);
+        self.local_only_collected_ids.remove(pin_id);
+    }
+
+    /// Marks `pin_id` as locally collected only (e.g. offline, unauthenticated, or custom pin),
+    /// preventing external web pin sync from unmarking it automatically.
+    pub fn mark_local_only_collected(&mut self, pin_id: &str) {
+        if self.collected_ids.contains(pin_id) {
+            self.local_only_collected_ids.insert(pin_id.to_owned());
+            self.web_confirmed_collected.remove(pin_id);
+        }
+    }
+
+    fn can_externally_unmark(&self, pin_id: &str, now: f64) -> bool {
+        if !self.collected_ids.contains(pin_id) || self.local_only_collected_ids.contains(pin_id) {
+            return false;
+        }
+        if self.web_confirmed_collected.contains(pin_id) {
+            return true;
+        }
+        match self.collected_at.get(pin_id) {
+            Some(&marked_at) => (now - marked_at) >= MANUAL_UNMARK_GRACE_SECS,
+            None => true,
+        }
+    }
+
+    /// Removes `pin_id` from `collected_ids` after an external (web-side) unmark,
+    /// restoring pin metadata from `history_pins` if needed and rewinding route progress.
+    pub fn unmark_externally_collected(&mut self, pin_id: &str) -> bool {
+        if !self.collected_ids.remove(pin_id) {
+            return false;
+        }
+        self.clear_collected_tracking(pin_id);
+        if !self.pins_by_id.contains_key(pin_id)
+            && let Some(hist_pin) = self.history_pins.get(pin_id).cloned()
+        {
+            self.pins_by_id.insert(pin_id.to_owned(), hist_pin);
+            self.pin_order.push(pin_id.to_owned());
+        }
+        for idx in (0..self.history.len()).rev() {
+            if self.history[idx].action == HistoryAction::Collected
+                && self.history[idx].pin_id == pin_id
+            {
+                self.history.remove(idx);
+                break;
+            }
+        }
+        if let Some(ref rq) = self.route_queue
+            && rq.iter().any(|id| id == pin_id)
+        {
+            self.route_index = 0;
+            let _ = self.sync_route_index_forward();
+        }
+        true
+    }
+
+    /// Reconciles local `collected_ids` against authoritative web marked states
+    /// `(pin_id, is_marked)` (for example from `/lan_pins`). Returns `true` if any
+    /// previously collected pin was externally unmarked.
+    pub fn reconcile_web_pin_states<'a, I>(&mut self, states: I) -> bool
+    where
+        I: IntoIterator<Item = (&'a str, bool)>,
+    {
+        let now = (self.clock)();
+        let mut to_unmark: Vec<String> = Vec::new();
+        for (pin_id, is_marked) in states {
+            if !self.collected_ids.contains(pin_id)
+                || self.local_only_collected_ids.contains(pin_id)
+            {
+                continue;
+            }
+            if is_marked {
+                self.web_confirmed_collected.insert(pin_id.to_owned());
+            } else if self.can_externally_unmark(pin_id, now) {
+                to_unmark.push(pin_id.to_owned());
+            }
+        }
+        let mut any_unmarked = false;
+        for pid in to_unmark {
+            if self.unmark_externally_collected(&pid) {
+                any_unmarked = true;
+            }
+        }
+        any_unmarked
     }
 
     pub fn undo(&mut self) -> Option<&NavPin> {
@@ -3243,6 +3387,7 @@ impl NavigationController {
             }
             HistoryAction::Collected => {
                 self.collected_ids.remove(&entry.pin_id);
+                self.clear_collected_tracking(&entry.pin_id);
             }
         }
         self.active_space = Some(entry.space_key.clone());
@@ -3269,6 +3414,7 @@ impl NavigationController {
             self.pin_order.push(pin_id.to_owned());
         }
         self.collected_ids.remove(pin_id);
+        self.clear_collected_tracking(pin_id);
         let mut matched_entry: Option<HistoryEntry> = None;
         for idx in (0..self.history.len()).rev() {
             if self.history[idx].action == HistoryAction::Collected
@@ -5285,5 +5431,93 @@ mod tests {
                 lock_cleared: false,
             }
         );
+    }
+
+    #[test]
+    fn manual_unmark_reconciles_nearby_pins_with_grace_and_confirmation() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(100));
+        let clock_ref = now.clone();
+        let mut nav = NavigationController::with_clock(move || {
+            clock_ref.load(std::sync::atomic::Ordering::Relaxed) as f64
+        });
+        let p1 = NavPin {
+            id: "pin_1".to_owned(),
+            name: "Anemoculus 1".to_owned(),
+            lat: 10.0,
+            lng: 20.0,
+            map_id: 2,
+            ..Default::default()
+        };
+        let p2 = NavPin {
+            id: "pin_2".to_owned(),
+            name: "Anemoculus 2".to_owned(),
+            lat: 30.0,
+            lng: 40.0,
+            map_id: 2,
+            ..Default::default()
+        };
+        nav.set_pins(vec![p1.clone(), p2.clone()], true, Some((10.0, 20.0, 200.0)));
+        nav.mark_collected(Some("pin_1"));
+        assert!(nav.collected_ids.contains("pin_1"));
+
+        // 1. Stale /nearby_pins 1s after mark must NOT flicker pin_1 back.
+        now.store(101, std::sync::atomic::Ordering::Relaxed);
+        nav.set_pins(vec![p1.clone(), p2.clone()], false, Some((10.0, 20.0, 200.0)));
+        assert!(nav.collected_ids.contains("pin_1"));
+
+        // 2. Once web confirms pin_1 is gone from unmarked /nearby_pins inside coverage,
+        // manually unmarking pin_1 restores it immediately even before grace expires.
+        nav.set_pins(vec![p2.clone()], false, Some((10.0, 20.0, 200.0)));
+        assert!(nav.collected_ids.contains("pin_1"));
+        now.store(102, std::sync::atomic::Ordering::Relaxed);
+        nav.set_pins(vec![p1.clone(), p2.clone()], false, Some((10.0, 20.0, 200.0)));
+        assert!(!nav.collected_ids.contains("pin_1"));
+        assert!(nav.current_target().is_some());
+
+        // 3. Re-mark pin_1 and let grace expire without an intermediate drop;
+        // stale skip/blacklist stay unaffected.
+        nav.mark_collected(Some("pin_1"));
+        nav.skipped_ids.insert("pin_2".to_owned());
+        now.store(109, std::sync::atomic::Ordering::Relaxed);
+        nav.set_pins(vec![p1.clone(), p2.clone()], false, Some((10.0, 20.0, 200.0)));
+        assert!(!nav.collected_ids.contains("pin_1"));
+        assert!(nav.skipped_ids.contains("pin_2"));
+
+        // 4. Local-only marks stay collected even after grace expires.
+        nav.mark_collected(Some("pin_1"));
+        nav.mark_local_only_collected("pin_1");
+        now.store(120, std::sync::atomic::Ordering::Relaxed);
+        nav.set_pins(vec![p1, p2], false, Some((10.0, 20.0, 200.0)));
+        assert!(nav.collected_ids.contains("pin_1"));
+    }
+
+    #[test]
+    fn manual_unmark_reconciles_lan_pins_and_ignores_skipped() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(50));
+        let clock_ref = now.clone();
+        let mut nav = NavigationController::with_clock(move || {
+            clock_ref.load(std::sync::atomic::Ordering::Relaxed) as f64
+        });
+        let p1 = NavPin {
+            id: "lan_1".to_owned(),
+            name: "Dendroculus".to_owned(),
+            lat: 10.0,
+            lng: 20.0,
+            map_id: 2,
+            ..Default::default()
+        };
+        nav.set_pins(vec![p1], true, None);
+        nav.mark_collected(Some("lan_1"));
+
+        // Stale unmarked status at +1s ignored.
+        now.store(51, std::sync::atomic::Ordering::Relaxed);
+        assert!(!nav.reconcile_web_pin_states([("lan_1", false)]));
+        assert!(nav.collected_ids.contains("lan_1"));
+
+        // Confirmed marked=true -> then manual unmark=false immediately restores at +2s.
+        assert!(!nav.reconcile_web_pin_states([("lan_1", true)]));
+        now.store(52, std::sync::atomic::Ordering::Relaxed);
+        assert!(nav.reconcile_web_pin_states([("lan_1", false)]));
+        assert!(!nav.collected_ids.contains("lan_1"));
     }
 }
