@@ -51,6 +51,9 @@ const PREV_BONUS_MAX_TERRAIN_DEFICIT: f64 = 0.08;
 
 pub(crate) const WEAK_MATCH_TERRAIN_CHECK_THRESH: f64 = 0.28;
 const WEAK_MATCH_TERRAIN_REJECT_THRESH: f64 = 0.12;
+const GIANT_CAVE_MAX_SURF_FRAC: f64 = 0.30;
+const GIANT_CAVE_MAX_TEX_SURF_FRAC: f64 = 0.10;
+const SURFACE_TEXTURE_SOBEL_MIN: f32 = 8.0;
 const VOTE_UNHINTED_MIN_TERRAIN_SCORE: f64 = 0.15;
 const TERRAIN_GUARD_MIN_ALT_SCORE: f64 = 0.30;
 const TERRAIN_GUARD_MIN_MARGIN: f64 = 0.12;
@@ -1731,7 +1734,7 @@ impl MapLocator {
             }
         }
 
-        let t_cov = self.score_terrain_alignment_with_coverage_ug(
+        let t_cov = self.score_terrain_alignment_with_details_ug(
             Some(frame_gray),
             map_id,
             scale,
@@ -1749,10 +1752,11 @@ impl MapLocator {
             probe_screen,
             total_floors,
         );
-        if let Some((ts, surf_frac)) = t_cov {
+        if let Some((ts, surf_frac, tex_surf_frac)) = t_cov {
+            let low_surface = has_low_visible_surface(surf_frac, tex_surf_frac);
             if inliers.len() <= 2 {
                 let giant_cave_ok =
-                    surf_frac < 0.30 && cave_align.is_some_and(|(iou, delta, _)| iou >= 0.65 && delta >= 40.0);
+                    low_surface && cave_align.is_some_and(|(iou, delta, _)| iou >= 0.65 && delta >= 40.0);
                 if ts < 0.16 && !giant_cave_ok {
                     return false;
                 }
@@ -1765,7 +1769,7 @@ impl MapLocator {
                 }
             } else if inliers.len() == 3 {
                 let giant_cave_ok =
-                    surf_frac < 0.30 && cave_align.is_some_and(|(iou, delta, _)| iou >= 0.60 && delta >= 35.0);
+                    low_surface && cave_align.is_some_and(|(iou, delta, _)| iou >= 0.60 && delta >= 35.0);
                 if ts < WEAK_MATCH_TERRAIN_REJECT_THRESH && !giant_cave_ok {
                     return false;
                 }
@@ -3284,6 +3288,82 @@ impl MapLocator {
         Some((scale, tx, ty, rmse))
     }
 
+    fn compute_non_cave_textured_surface_frac(
+        &self,
+        map_id: i32,
+        sub_origin: (f64, f64),
+        raster_meta: [f64; 5],
+        eroded_non_bright: &[u8],
+        qg: &Array2<f32>,
+    ) -> f64 {
+        let [tx0, ty0, z, orig_x, orig_y] = raster_meta;
+        let pow2z = 2.0f64.powf(z);
+        let (sub_x0_f, sub_y0_f) = sub_origin;
+        let (sub_ch, sub_cw) = qg.dim();
+        let n_total = sub_ch * sub_cw;
+        if n_total == 0 || eroded_non_bright.len() != n_total || !pow2z.is_finite() || pow2z <= 0.0 {
+            return 1.0;
+        }
+        let wx_a = (sub_x0_f + tx0 * 256.0) / pow2z - orig_x;
+        let wx_b = (sub_x0_f + sub_cw as f64 + tx0 * 256.0) / pow2z - orig_x;
+        let wy_a = (sub_y0_f + ty0 * 256.0) / pow2z - orig_y;
+        let wy_b = (sub_y0_f + sub_ch as f64 + ty0 * 256.0) / pow2z - orig_y;
+        let wx_min = wx_a.min(wx_b);
+        let wx_max = wx_a.max(wx_b);
+        let wy_min = wy_a.min(wy_b);
+        let wy_max = wy_a.max(wy_b);
+
+        let groups = self.groups_for_map(map_id);
+        let mut overlaps = Vec::new();
+        for g in groups {
+            for fl in &g.floors {
+                let Some(ov) = &fl.overlay else {
+                    continue;
+                };
+                let (min_x, max_x, min_y, max_y) = ov.bounds();
+                if max_x < wx_min || min_x > wx_max || max_y < wy_min || min_y > wy_max {
+                    continue;
+                }
+                let span_x = ov.r_x - ov.l_x;
+                let span_y = ov.r_y - ov.l_y;
+                if span_x == 0.0 || span_y == 0.0 {
+                    continue;
+                }
+                let mask_key = format!("{map_id}_{}_{}", g.id, fl.id);
+                if let Some(al) = self.shared.cave_masks.get(&mask_key) {
+                    overlaps.push((ov, min_x, max_x, min_y, max_y, span_x, span_y, al));
+                }
+            }
+        }
+
+        let xs_w: Vec<f64> = (0..sub_cw)
+            .map(|x| (sub_x0_f + x as f64 + 0.5 + tx0 * 256.0) / pow2z - orig_x)
+            .collect();
+        let mut tex_non_cave = 0usize;
+        for y in 0..sub_ch {
+            let wy = (sub_y0_f + y as f64 + 0.5 + ty0 * 256.0) / pow2z - orig_y;
+            let row = y * sub_cw;
+            for (x, &wx) in xs_w.iter().enumerate() {
+                if eroded_non_bright[row + x] == 0 || qg[[y, x]] < SURFACE_TEXTURE_SOBEL_MIN {
+                    continue;
+                }
+                let in_cave = overlaps.iter().any(|&(ov, min_x, max_x, min_y, max_y, span_x, span_y, al)| {
+                    if !(min_x..=max_x).contains(&wx) || !(min_y..=max_y).contains(&wy) {
+                        return false;
+                    }
+                    let (mh, mw) = al.dim();
+                    let mx = (((wx - ov.l_x) / span_x * mw as f64) as isize).clamp(0, mw as isize - 1) as usize;
+                    let my = (((wy - ov.l_y) / span_y * mh as f64) as isize).clamp(0, mh as isize - 1) as usize;
+                    al.is_nonzero(my, mx)
+                });
+                if !in_cave {
+                    tex_non_cave += 1;
+                }
+            }
+        }
+        tex_non_cave as f64 / n_total as f64
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn match_terrain_patch_ug(
         &self,
@@ -3294,7 +3374,7 @@ impl MapLocator {
         ty: f64,
         search_pad: usize,
         is_underground: bool,
-    ) -> Option<(Array2<f32>, f64, f64, usize, usize, f64, f64)> {
+    ) -> Option<(Array2<f32>, f64, f64, usize, usize, f64, f64, f64)> {
         if scale <= 0.0 {
             return None;
         }
@@ -3391,10 +3471,18 @@ impl MapLocator {
         }
 
         let mut qg = sobel_magnitude_u8_f32(q_sub).ok()?;
-        let surface_kept_frac = if is_underground {
-            mask_bright_cave_sobel(q_sub, &mut qg)
+        let (surface_kept_frac, tex_surf_frac) = if is_underground {
+            let (kept_frac, eroded) = mask_bright_cave_sobel_with_mask(q_sub, &mut qg);
+            let tex_frac = self.compute_non_cave_textured_surface_frac(
+                map_id,
+                (sub_x0_f, sub_y0_f),
+                raster.meta,
+                &eroded,
+                &qg,
+            );
+            (kept_frac, tex_frac)
         } else {
-            1.0
+            (1.0, 1.0)
         };
         let rg = sobel_magnitude_u8_f32(roi).ok()?;
         let res = fast_match_template_ccoeff_f32(rg.view(), qg.view())?;
@@ -3406,7 +3494,27 @@ impl MapLocator {
             ry_a,
             pow2z,
             surface_kept_frac,
+            tex_surf_frac,
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_terrain_alignment_with_details_ug(
+        &self,
+        frame_gray: Option<ArrayView2<'_, u8>>,
+        map_id: i32,
+        scale: f64,
+        tx: f64,
+        ty: f64,
+        search_pad: usize,
+        is_underground: bool,
+    ) -> Option<(f64, f64, f64)> {
+        let fg = frame_gray?;
+        let (res, _, _, _, _, _, surface_kept_frac, tex_surf_frac) =
+            self.match_terrain_patch_ug(fg, map_id, scale, tx, ty, search_pad, is_underground)?;
+        min_max_loc_f32(res.view())
+            .ok()
+            .map(|(_, mx, _, _)| (mx as f64, surface_kept_frac, tex_surf_frac))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3420,12 +3528,16 @@ impl MapLocator {
         search_pad: usize,
         is_underground: bool,
     ) -> Option<(f64, f64)> {
-        let fg = frame_gray?;
-        let (res, _, _, _, _, _, surface_kept_frac) =
-            self.match_terrain_patch_ug(fg, map_id, scale, tx, ty, search_pad, is_underground)?;
-        min_max_loc_f32(res.view())
-            .ok()
-            .map(|(_, mx, _, _)| (mx as f64, surface_kept_frac))
+        self.score_terrain_alignment_with_details_ug(
+            frame_gray,
+            map_id,
+            scale,
+            tx,
+            ty,
+            search_pad,
+            is_underground,
+        )
+        .map(|(sc, sf, _)| (sc, sf))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3520,7 +3632,7 @@ impl MapLocator {
         let Some(fg) = frame_gray else {
             return (tx, ty, false);
         };
-        let Some((res, x0_f, y0_f, rx_a, ry_a, pow2z, _)) =
+        let Some((res, x0_f, y0_f, rx_a, ry_a, pow2z, _, _)) =
             self.match_terrain_patch_ug(fg, map_id, scale, tx, ty, search_pad, is_underground)
         else {
             return (tx, ty, false);
@@ -3952,6 +4064,26 @@ impl MapLocator {
                 frame_h.max(1) as f64 * 0.5,
             ));
             for (_, h3) in top_3p.into_iter().take(12) {
+                if is_underground
+                    && map_id == 2
+                    && ug_total_floors >= 2
+                    && let Some(fg) = frame_gray
+                    && !self.passes_underground_weak_match_guard(
+                        fg,
+                        map_id,
+                        &h3.inliers,
+                        h3.scale,
+                        [h3.tx, h3.ty],
+                        probe_screen,
+                        ug_total_floors,
+                        target_area_id,
+                        strict_scale,
+                        80.0,
+                        200.0,
+                    )
+                {
+                    continue;
+                }
                 let t_bonus = self.score_terrain_alignment_ug(
                     frame_gray,
                     map_id,
@@ -4059,7 +4191,7 @@ impl MapLocator {
                 let mut scored_2p = Vec::with_capacity(20);
                 for (g_sc, inl_2p, sc_2p, t_2p) in hyps_2p.into_iter().take(20) {
                     let t_cov = if terrain_available {
-                        self.score_terrain_alignment_with_coverage_ug(
+                        self.score_terrain_alignment_with_details_ug(
                             frame_gray,
                             map_id,
                             sc_2p,
@@ -4071,7 +4203,7 @@ impl MapLocator {
                     } else {
                         None
                     };
-                    let t_sc = t_cov.map_or(0.0, |(s, _)| s);
+                    let t_sc = t_cov.map_or(0.0, |(s, _, _)| s);
                     scored_2p.push((g_sc, inl_2p, sc_2p, t_2p, t_sc, t_cov));
                 }
                 let best_t_sc = scored_2p
@@ -4120,12 +4252,13 @@ impl MapLocator {
                                 st,
                             )
                         });
-                        if let Some((ts, surf_frac)) = t_cov {
-                            let giant_cave_ok = surf_frac < 0.30
+                        if let Some((ts, surf_frac, tex_surf_frac)) = t_cov {
+                            let low_surface = has_low_visible_surface(surf_frac, tex_surf_frac);
+                            let giant_cave_ok = low_surface
                                 && cave_align
                                     .is_some_and(|(iou, delta, _)| iou >= 0.65 && delta >= 40.0);
-                            if (surf_frac >= 0.30 && ts < 0.16)
-                                || (surf_frac < 0.30 && ts < 0.14 && !giant_cave_ok)
+                            if (!low_surface && ts < 0.16)
+                                || (low_surface && ts < 0.14 && !giant_cave_ok)
                             {
                                 continue;
                             }
@@ -4458,6 +4591,7 @@ impl MapLocator {
             player_wy: f64,
             t_sc: f64,
             surf_frac: f64,
+            tex_surf_frac: f64,
             cave_iou: f64,
             cave_delta: f64,
             score: f64,
@@ -4465,8 +4599,8 @@ impl MapLocator {
 
         let mut hyps: Vec<Hyp1pUg<'a>> = Vec::with_capacity(stage1.len());
         for h1 in stage1 {
-            let (t_sc, surf_frac) = if terrain_ok {
-                self.score_terrain_alignment_with_coverage_ug(
+            let (t_sc, surf_frac, tex_surf_frac) = if terrain_ok {
+                self.score_terrain_alignment_with_details_ug(
                     Some(frame_gray),
                     map_id,
                     strict_scale,
@@ -4475,9 +4609,9 @@ impl MapLocator {
                     12,
                     true,
                 )
-                .unwrap_or((0.0, 1.0))
+                .unwrap_or((0.0, 1.0, 1.0))
             } else {
-                (0.0, 1.0)
+                (0.0, 1.0, 1.0)
             };
             let mut score = h1.cave_iou * 450.0 + if h1.fmatch { 80.0 } else { 0.0 };
             if terrain_ok {
@@ -4495,6 +4629,7 @@ impl MapLocator {
                 player_wy: h1.player_wy,
                 t_sc,
                 surf_frac,
+                tex_surf_frac,
                 cave_iou: h1.cave_iou,
                 cave_delta: h1.cave_delta,
                 score,
@@ -4504,7 +4639,7 @@ impl MapLocator {
         hyps.sort_by(|a, b| b.score.total_cmp(&a.score));
 
         let best = &hyps[0];
-        let min_margin = if best.surf_frac >= 0.30 {
+        let min_margin = if !has_low_visible_surface(best.surf_frac, best.tex_surf_frac) {
             if best.t_sc < 0.25 || best.cave_iou < 0.45 || best.cave_delta < 35.0 {
                 return None;
             }
@@ -6131,6 +6266,11 @@ pub(crate) fn should_terrain_guard_override(
     (wp_wx - alt_wx).hypot(wp_wy - alt_wy) >= TERRAIN_GUARD_MIN_SHIFT_W
 }
 
+#[inline]
+fn has_low_visible_surface(surf_frac: f64, tex_surf_frac: f64) -> bool {
+    surf_frac < GIANT_CAVE_MAX_SURF_FRAC || tex_surf_frac < GIANT_CAVE_MAX_TEX_SURF_FRAC
+}
+
 fn adaptive_cave_brightness_thresh(frame_gray: ArrayView2<'_, u8>) -> u8 {
     let (h, w) = frame_gray.dim();
     if h == 0 || w == 0 {
@@ -6151,21 +6291,27 @@ fn adaptive_cave_brightness_thresh(frame_gray: ArrayView2<'_, u8>) -> u8 {
     if samples.is_empty() {
         return 115;
     }
-    let mid = samples.len() / 2;
-    let (_, med, _) = samples.select_nth_unstable(mid);
-    ((*med as f64) + 40.0).clamp(95.0, 130.0).round_ties_even() as u8
+    // Use p20 so giant layered cities covering 50-80% of the screen stay anchored to dark exterior.
+    let p20_idx = samples.len() / 5;
+    let (_, p20, _) = samples.select_nth_unstable(p20_idx);
+    ((*p20 as f64) + 40.0).clamp(95.0, 130.0).round_ties_even() as u8
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn mask_bright_cave_sobel(q_gray: ArrayView2<'_, u8>, qg: &mut Array2<f32>) -> f64 {
+    mask_bright_cave_sobel_with_mask(q_gray, qg).0
+}
+
+fn mask_bright_cave_sobel_with_mask(q_gray: ArrayView2<'_, u8>, qg: &mut Array2<f32>) -> (f64, Vec<u8>) {
     let (h, w) = q_gray.dim();
     let n_total = h * w;
     if n_total == 0 {
-        return 0.0;
+        return (0.0, Vec::new());
     }
     let mut vals: Vec<u8> = q_gray.iter().copied().collect();
-    let mid = vals.len() / 2;
-    let (_, med, _) = vals.select_nth_unstable(mid);
-    let thr = ((*med as f64) + 40.0).clamp(95.0, 130.0).round_ties_even() as u8;
+    let p20_idx = vals.len() / 5;
+    let (_, p20, _) = vals.select_nth_unstable(p20_idx);
+    let thr = ((*p20 as f64) + 40.0).clamp(95.0, 130.0).round_ties_even() as u8;
 
     let mut keep = vec![0u8; n_total];
     for y in 0..h {
@@ -6205,7 +6351,7 @@ fn mask_bright_cave_sobel(q_gray: ArrayView2<'_, u8>, qg: &mut Array2<f32>) -> f
 
     let kept_frac = kept as f64 / n_total as f64;
     if kept * 4 < n_total {
-        return kept_frac;
+        return (kept_frac, eroded);
     }
     for y in 0..h {
         let row = y * w;
@@ -6215,7 +6361,7 @@ fn mask_bright_cave_sobel(q_gray: ArrayView2<'_, u8>, qg: &mut Array2<f32>) -> f
             }
         }
     }
-    kept_frac
+    (kept_frac, eroded)
 }
 
 fn compress_chain_simple_local(pts: &[Point2i]) -> Vec<Point2i> {
@@ -9215,6 +9361,155 @@ mod tests {
                 200.0,
             ),
             "guard must reject 2-inlier underground false lock when visible terrain disagrees (ts={ts:.3}, surf_frac={surf_frac:.3})"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn adaptive_cave_brightness_thresh_ignores_giant_cave_covering_68_percent() {
+        let mut fg = Array2::<u8>::from_elem((500, 800), 50u8);
+        // Paint a bright giant cave covering 68% of the frame (rows 0..340 out of 500)
+        for y in 0..340usize {
+            for x in 0..800usize {
+                fg[[y, x]] = 155;
+            }
+        }
+        let thr = adaptive_cave_brightness_thresh(fg.view());
+        assert!(
+            thr <= 100,
+            "p20 threshold must stay anchored to dark exterior (~90-95), got {thr}"
+        );
+    }
+
+    #[test]
+    fn passes_underground_weak_match_guard_accepts_giant_cave_with_overlapping_dark_caves_and_flat_fog() {
+        let base = make_temp_dir("ug_guard_giant_cave_network");
+        let mm_path = base.join("multimap.json");
+        std::fs::write(
+            &mm_path,
+            r#"{
+                "version": "4.0.0",
+                "maps": {
+                    "2": {
+                        "id": 2,
+                        "name": "Teyvat",
+                        "waypoints": [
+                            {"id": 1, "label_id": 3, "is_primary": true, "x_pos": 1900.0, "y_pos": 700.0, "area_id": 16, "point_group": {"group_id": 99, "floor_id": 991}},
+                            {"id": 2, "label_id": 3, "is_primary": true, "x_pos": 2350.0, "y_pos": 720.0, "area_id": 16, "point_group": {"group_id": 99, "floor_id": 991}}
+                        ],
+                        "point_groups": [
+                            {
+                                "id": 99,
+                                "name": "MainCityCave",
+                                "floors": [
+                                    {
+                                        "id": 991,
+                                        "floor_name": "B1",
+                                        "floor_name_short": "B1",
+                                        "overlay": {"url": "", "l_x": 1400.0, "l_y": 200.0, "r_x": 2600.0, "r_y": 1100.0}
+                                    }
+                                ]
+                            },
+                            {
+                                "id": 98,
+                                "name": "AdjacentDarkCave",
+                                "floors": [
+                                    {
+                                        "id": 981,
+                                        "floor_name": "B1",
+                                        "floor_name_short": "B1",
+                                        "overlay": {"url": "", "l_x": 1100.0, "l_y": 100.0, "r_x": 2800.0, "r_y": 650.0}
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cm_path = base.join("cave_masks.npz");
+        let mut main_mask = vec![0u8; 120 * 90];
+        for y in 15..75usize {
+            for x in 15..105usize {
+                main_mask[y * 120 + x] = 255;
+            }
+        }
+        let mut adj_mask = vec![255u8; 100 * 60];
+        // Leave bottom edge clear
+        for y in 55..60usize {
+            for x in 0..100usize {
+                adj_mask[y * 100 + x] = 0;
+            }
+        }
+        let mut npz = NpzArchive::new();
+        npz.arrays
+            .insert("2_99_991".to_owned(), NpyArray::from_u8(vec![90, 120], main_mask).unwrap());
+        npz.arrays
+            .insert("2_98_981".to_owned(), NpyArray::from_u8(vec![60, 100], adj_mask).unwrap());
+        npz.write_file_atomic(&cm_path).unwrap();
+
+        let mut loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(mm_path),
+                terrain_npz_path: Some(base.join("absent_t.npz")),
+                cave_masks_npz_path: Some(cm_path),
+                ui_anchors_npz_path: Some(base.join("absent_u.npz")),
+                legacy_underground_db_path: None,
+            },
+            None,
+        );
+        // Terrain has rich edges on the surface, but the in-game frame has adjacent dark cave (~40%)
+        // + flat fog (<8 Sobel on ~25%) + bright active cave (~45%), so uncorrelated Sobel fails yet
+        // non-cave textured surface is < 10%.
+        let raster = Arc::new(build_synthetic_terrain_raster(900, 2200));
+        let mut tmap = BTreeMap::new();
+        tmap.insert(2, Arc::clone(&raster));
+        loc.set_terrain_data(tmap);
+
+        let mut fg = Array2::<u8>::from_elem((1400, 2000), 50u8);
+        // Adjacent dark cave (tx=1000 => wx 1100..2800 maps to x 100..1800, y 100..650) with bright rim edges
+        for y in 180..580usize {
+            for x in 180..1800usize {
+                fg[[y, x]] = if ((x + y) / 14) % 2 == 0 { 68 } else { 42 };
+            }
+        }
+        // Bright active city cave (wx 1550..2450 => x 550..1450, wy 350..950 => y 350..950)
+        for y in 350..950usize {
+            for x in 550..1450usize {
+                fg[[y, x]] = 185;
+            }
+        }
+
+        let m2 = loc.map_meta(2).unwrap();
+        let inl = vec![
+            ((900.0, 700.0, 400), &m2.waypoints[0]),
+            ((1350.0, 720.0, 400), &m2.waypoints[1]),
+        ];
+        let (ts, surf_frac, tex_surf_frac) = loc
+            .score_terrain_alignment_with_details_ug(Some(fg.view()), 2, 1.0, 1000.0, 0.0, 12, true)
+            .expect("terrain details");
+        assert!(
+            surf_frac >= GIANT_CAVE_MAX_SURF_FRAC && tex_surf_frac < GIANT_CAVE_MAX_TEX_SURF_FRAC,
+            "expected dark cave + fog to produce surf_frac={surf_frac:.3}>=0.30 & tex_surf_frac={tex_surf_frac:.3}<0.10 (ts={ts:.3})"
+        );
+        assert!(
+            loc.passes_underground_weak_match_guard(
+                fg.view(),
+                2,
+                &inl,
+                1.0,
+                [1000.0, 0.0],
+                (1000.0, 700.0),
+                2,
+                Some(16),
+                Some(1.0),
+                80.0,
+                200.0,
+            ),
+            "guard must accept matching giant city cave when remaining visible surface has <10% texture"
         );
 
         let _ = std::fs::remove_dir_all(&base);

@@ -963,13 +963,16 @@ pub fn apply_tick_output(
                 match locate_res {
                     Some((PendingLocateKind::AutoSync, res_opt)) => match res_opt {
                         None => {
-                            let mut sm = state
-                                .state_machine
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if sm.retries() == 0 {
-                                sm.request_retry();
-                            }
+                            let retrying = {
+                                let mut sm = state
+                                    .state_machine
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                sm.retries() == 0 && sm.request_retry()
+                            };
+                            tracing::info!(
+                                "[Auto-Sync M] Locate returned None (player arrow not detected); retry={retrying}"
+                            );
                         }
                         Some(res) if res.has_world_coords => {
                             let dx_norm = (res.pixel_x - width as f64 * 0.5).abs()
@@ -977,20 +980,30 @@ pub fn apply_tick_output(
                             let dy_norm = (res.pixel_y - height as f64 * 0.5).abs()
                                 / (height as f64 * 0.5).max(1.0);
                             let inliers = res.inliers_count.unwrap_or(0);
-                            if dx_norm > 0.65 || dy_norm > 0.65 {
-                                tracing::info!(
-                                    "[Auto-Sync M] Skipped: player arrow off-center ({dx_norm:.2}, {dy_norm:.2}) — user is panning."
-                                );
-                            } else if res.map_id == Some(2) && inliers < 2 {
+                            let should_retry_low_inliers = if res.map_id == Some(2) && inliers < 2 {
                                 let mut sm = state
                                     .state_machine
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
-                                if sm.retries() < MAX_RETRIES {
-                                    sm.request_retry();
-                                }
+                                sm.retries() < MAX_RETRIES && sm.request_retry()
+                            } else {
+                                false
+                            };
+                            if dx_norm > 0.65 || dy_norm > 0.65 {
+                                tracing::info!(
+                                    "[Auto-Sync M] Skipped: player arrow off-center ({dx_norm:.2}, {dy_norm:.2}) — user is panning."
+                                );
+                            } else if should_retry_low_inliers {
+                                tracing::info!(
+                                    "[Auto-Sync M] Map 2 low-inlier ({inliers}) match — retrying to let waypoints settle."
+                                );
                             } else {
                                 let mid = res.map_id.unwrap_or(2);
+                                if mid == 2 && inliers < 2 {
+                                    tracing::info!(
+                                        "[Auto-Sync M] Accepted guarded Map 2 match with {inliers} inliers after retries."
+                                    );
+                                }
                                 let lang = get_language();
                                 let payload = build_sync_position_only_payload(&res, &lang);
                                 if emit_ui {
@@ -1019,12 +1032,18 @@ pub fn apply_tick_output(
                                 }
                             }
                         }
-                        Some(_) => {
-                            state
+                        Some(res) => {
+                            let retrying = state
                                 .state_machine
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .request_retry();
+                            tracing::info!(
+                                "[Auto-Sync M] Locate failed (no world coords, ug={}, region={:?}, retry={retrying}): {}",
+                                res.is_underground,
+                                res.region_text,
+                                res.reason.as_deref().unwrap_or("unknown"),
+                            );
                         }
                     },
                     Some((PendingLocateKind::PendingVerify, v_res_opt)) => {
@@ -3877,5 +3896,159 @@ mod tests {
         assert_eq!(minimap_loop_target_interval_s(false, 3), MINIMAP_PAUSED_TICK_S);
         assert_eq!(minimap_loop_target_interval_s(false, 100), MINIMAP_PAUSED_TICK_S);
         assert_eq!(minimap_loop_target_interval_s(true, 10), MINIMAP_TICK_S);
+    }
+
+    #[test]
+    fn auto_sync_m_retries_low_inliers_on_map2_then_accepts_after_max_retries() {
+        use gh_cv::map_state::{MAX_RETRIES, MapOpenCheck, MapStepResult};
+
+        for inliers_n in [1usize, 0usize] {
+            let tmp = std::env::temp_dir().join(format!(
+                "gh_autosync_low_inl_{}_{}",
+                inliers_n,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+            let state = crate::state::make_test_state(&tmp);
+            let mut rt = LoopRuntimeState::new();
+            let mut hide_mmap_overlay = || {};
+            let ctx = PostTickContext {
+                game_rect: RectI32 {
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+                route_needs_mmap: false,
+                overlay_mode: MMapOverlayMode::Off,
+                session_rec_active: false,
+                enable_ui_side_effects: false,
+            };
+            let cfg = state.config.read().expect("config lock poisoned").clone();
+            let full_frame = Some(Arc::new(FrameBuf::new_zeroed(64, 64, PixelFormat::Bgr8)));
+
+            let mk_locate = |inliers_count: usize| LocateResult {
+                detected: true,
+                has_world_coords: true,
+                map_id: Some(2),
+                map_name: Some("Teyvat".to_owned()),
+                area_id: Some(16),
+                area_name: Some("Snezhnaya".to_owned()),
+                world_x: Some(-5208.9),
+                world_y: Some(-7901.1),
+                lat: Some(-7901.1),
+                lng: Some(-5208.9),
+                pixel_x: 1280.0,
+                pixel_y: 720.0,
+                heading: 24.0,
+                scale: Some(0.5026),
+                inliers_count: Some(inliers_count),
+                rmse: Some(0.0),
+                is_underground: true,
+                in_game_is_underground: Some(true),
+                floor_idx: 1,
+                total_floors: 3,
+                active_floor_idx: 1,
+                surface_idx: 0,
+                floor_name: "B1".to_owned(),
+                floor_short: "B1".to_owned(),
+                hoyolab_floor_name: Some("Novokitezhgrad".to_owned()),
+                group_id: Some(235),
+                group_name: Some("Novokitezhgrad".to_owned()),
+                floor_id: Some(349),
+                has_layers: true,
+                zoom_ratio_t: Some(0.88),
+                candidates: None,
+                inliers: None,
+                slider_res: None,
+                region_text: None,
+                target_map_id: None,
+                target_area_id: None,
+                slot_types: None,
+                reason: None,
+                debug_included: false,
+            };
+
+            let step_res = Some(MapStepResult {
+                state: MapState::SyncedIdle,
+                should_auto_sync: true,
+                scene_cut: None,
+                bhatt_dist: None,
+                check: MapOpenCheck {
+                    is_open: true,
+                    anchor_count: 1,
+                    slider_strict_ok: true,
+                    slider_ccoeff: 0.99,
+                    slider_res: None,
+                    gear_score: 0.95,
+                    close_score: 0.95,
+                },
+            });
+
+            // Attempts 0..MAX_RETRIES retry cleanly without emitting a premature sync
+            for attempt in 0..MAX_RETRIES {
+                let s = apply_tick_output(
+                    &state,
+                    &mut rt,
+                    &cfg,
+                    &ctx,
+                    TickOutput {
+                        mode: TickMode::MapM,
+                        full_frame: full_frame.clone(),
+                        map_pre_state: Some(MapState::Settling),
+                        step_res: step_res.clone(),
+                        pose: None,
+                        view: None,
+                        overlay_capture_safe: false,
+                        tick_ts: 1.0 + attempt as f64,
+                        session_frame: None,
+                        session_capture_path: None,
+                        active_gamepad_hud: None,
+                    },
+                    Some((PendingLocateKind::AutoSync, Some(mk_locate(inliers_n)))),
+                    &mut hide_mmap_overlay,
+                );
+                assert!(!s.map_m_synced, "attempt {attempt} must wait for retry");
+                let sm = state.state_machine.lock().unwrap_or_else(|e| e.into_inner());
+                assert_eq!(sm.retries(), attempt + 1);
+                assert_eq!(sm.state(), MapState::Settling);
+            }
+
+            // Final attempt after MAX_RETRIES accepts guarded 0/1-inlier Map 2 match and schedules verify
+            let s_final = apply_tick_output(
+                &state,
+                &mut rt,
+                &cfg,
+                &ctx,
+                TickOutput {
+                    mode: TickMode::MapM,
+                    full_frame,
+                    map_pre_state: Some(MapState::Settling),
+                    step_res,
+                    pose: None,
+                    view: None,
+                    overlay_capture_safe: false,
+                    tick_ts: 5.0,
+                    session_frame: None,
+                    session_capture_path: None,
+                    active_gamepad_hud: None,
+                },
+                Some((PendingLocateKind::AutoSync, Some(mk_locate(inliers_n)))),
+                &mut hide_mmap_overlay,
+            );
+            assert!(
+                s_final.map_m_synced,
+                "inliers={inliers_n} guarded Map 2 result must sync once MAX_RETRIES exhausted"
+            );
+            assert!(s_final.pending_verify_scheduled);
+            assert_eq!(
+                s_final.map_m_anchor,
+                Some((2, -5208.9, -7901.1, true))
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

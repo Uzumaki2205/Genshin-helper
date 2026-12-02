@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "snezhnaya_20261202_161506_mmap_ug",
+  "description": "Teyvat (Map 2) Area 16 Novokitezhgrad B1 (Group 235 Floor 349) underground M-Map (2560x1440) where overlapping cave overlays + dark fog left <6% textured surface and giant cave coverage previously tripped surf_frac>=0.30 veto.",
+  "notes": "Copied from local diagnostic report diag_20261202_161506/01_game.png (2560x1440). Ground truth near (-5208.9, -7901.1) from waypoints 106193 & 106186 + arrow (1279.4, 719.4).",
+  "image": "scratch/frame_fixtures/snezhnaya_20261202_161506.png",
+  "width": 2560,
+  "height": 1440,
+  "is_gamepad": false,
+  "mmap_locate": {
+    "expected_map_id": 2,
+    "expected_world_x": -5208.9,
+    "expected_world_y": -7901.1,
+    "pos_tolerance_w": 40.0,
+    "perturb_seeds": [161506, 261506]
+  }
+}
