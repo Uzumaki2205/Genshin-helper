@@ -286,14 +286,34 @@ impl MMapViewEngine {
 
     /// Synchronous, zero-thread constructor for deterministic offline replay (`gh-sim`).
     /// Runs `ViewRegistrar::register` inline inside [`Self::step`] using the exact same
-    /// registration & verdict logic as the live worker thread.
+    /// registration & verdict logic as the live worker thread (preserving [`ViewTracker::new`]).
     pub fn new_sync<R: ViewRegistrar>(registrar: Arc<R>) -> Self {
         Self::with_config_sync(registrar, TrackerConfig::default())
     }
 
     pub fn with_config_sync<R: ViewRegistrar>(registrar: Arc<R>, cfg: TrackerConfig) -> Self {
+        Self::with_config_sync_with_tracker(registrar, ViewTracker::new(cfg))
+    }
+
+    /// Opt-in synchronous constructor whose [`ViewTracker`] runs inside the caller's Rayon pool
+    /// (used by `gh-sim qa` bounded-worker replay so worker pools are not oversubscribed).
+    pub fn new_sync_in_current_pool<R: ViewRegistrar>(registrar: Arc<R>) -> Self {
+        Self::with_config_sync_in_current_pool(registrar, TrackerConfig::default())
+    }
+
+    pub fn with_config_sync_in_current_pool<R: ViewRegistrar>(
+        registrar: Arc<R>,
+        cfg: TrackerConfig,
+    ) -> Self {
+        Self::with_config_sync_with_tracker(registrar, ViewTracker::new_in_current_pool(cfg))
+    }
+
+    fn with_config_sync_with_tracker<R: ViewRegistrar>(
+        registrar: Arc<R>,
+        tracker: ViewTracker,
+    ) -> Self {
         let shared = Arc::new(Shared {
-            tracker: Mutex::new(ViewTracker::new(cfg)),
+            tracker: Mutex::new(tracker),
             busy: AtomicBool::new(false),
             active: AtomicBool::new(false),
             epoch: AtomicU64::new(0),

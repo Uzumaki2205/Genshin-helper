@@ -109,6 +109,7 @@ pub fn run_web_scenario(opts: &WebScenarioOptions) -> Result<WebScenarioFile, St
             ug_dir: None,
             paimon_cache_path: None,
             ffmpeg_path: opts.ffmpeg_path.clone(),
+            ffmpeg_threads: None,
             max_frames: None,
             drift_threshold_w: DEFAULT_DRIFT_THRESHOLD_W,
             verify_mmap_view: false,

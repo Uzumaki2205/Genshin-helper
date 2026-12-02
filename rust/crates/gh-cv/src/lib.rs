@@ -2,6 +2,8 @@
 //!
 //! Acyclic dependency: depends ONLY on `gh-core`.
 
+pub use rayon;
+
 pub mod global_relocator;
 pub mod heading360;
 pub mod image_io;

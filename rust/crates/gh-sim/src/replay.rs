@@ -112,6 +112,7 @@ pub struct ReplayOptions {
     pub ug_dir: Option<PathBuf>,
     pub paimon_cache_path: Option<PathBuf>,
     pub ffmpeg_path: Option<PathBuf>,
+    pub ffmpeg_threads: Option<usize>,
     pub max_frames: Option<usize>,
     pub drift_threshold_w: f64,
     pub verify_mmap_view: bool,
@@ -799,7 +800,7 @@ fn build_offline_replay_state(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
         mmap_view: if enable_mmap_view {
-            Some(Arc::new(MMapViewEngine::new_sync(Arc::new(
+            Some(Arc::new(MMapViewEngine::new_sync_in_current_pool(Arc::new(
                 LocatorRegistrar::new(Arc::clone(&stack.locator)),
             ))))
         } else {
@@ -1529,7 +1530,7 @@ pub fn run_replay_with_context(
                 .first()
                 .map(|r| (r.frame_w.max(1) as u32, r.frame_h.max(1) as u32))
                 .ok_or_else(|| "video session meta.jsonl has no records".to_owned())?;
-            let ff_threads = ctx.and_then(|c| c.ffmpeg_threads);
+            let ff_threads = opts.ffmpeg_threads.or_else(|| ctx.and_then(|c| c.ffmpeg_threads));
             video_decoder = Some(VideoPipeDecoder::spawn(
                 ffmpeg_abs,
                 &video_path,
@@ -2178,6 +2179,7 @@ mod tests {
             ug_dir: None,
             paimon_cache_path: None,
             ffmpeg_path: None,
+            ffmpeg_threads: None,
             max_frames: None,
             drift_threshold_w: DEFAULT_DRIFT_THRESHOLD_W,
             verify_mmap_view: false,
@@ -2268,6 +2270,7 @@ mod tests {
             ug_dir: None,
             paimon_cache_path: None,
             ffmpeg_path: None,
+            ffmpeg_threads: None,
             max_frames: None,
             drift_threshold_w: DEFAULT_DRIFT_THRESHOLD_W,
             verify_mmap_view: false,
@@ -2307,6 +2310,7 @@ mod tests {
             ug_dir: None,
             paimon_cache_path: None,
             ffmpeg_path: None,
+            ffmpeg_threads: None,
             max_frames: None,
             drift_threshold_w: DEFAULT_DRIFT_THRESHOLD_W,
             verify_mmap_view: false,
@@ -2500,6 +2504,7 @@ mod tests {
             ug_dir: None,
             paimon_cache_path: None,
             ffmpeg_path: Some(ffmpeg_abs),
+            ffmpeg_threads: None,
             max_frames: None,
             drift_threshold_w: DEFAULT_DRIFT_THRESHOLD_W,
             verify_mmap_view: false,
@@ -2812,6 +2817,7 @@ mod tests {
                 ug_dir: None,
                 paimon_cache_path: None,
                 ffmpeg_path: None,
+                ffmpeg_threads: None,
                 max_frames: None,
                 drift_threshold_w: DEFAULT_DRIFT_THRESHOLD_W,
                 verify_mmap_view: false,
@@ -3156,6 +3162,7 @@ mod tests {
             ug_dir: None,
             paimon_cache_path: None,
             ffmpeg_path: None,
+            ffmpeg_threads: None,
             max_frames: None,
             drift_threshold_w: DEFAULT_DRIFT_THRESHOLD_W,
             verify_mmap_view: false,
@@ -3206,6 +3213,7 @@ mod tests {
             ug_dir: None,
             paimon_cache_path: None,
             ffmpeg_path: None,
+            ffmpeg_threads: None,
             max_frames: None,
             drift_threshold_w: DEFAULT_DRIFT_THRESHOLD_W,
             verify_mmap_view: false,

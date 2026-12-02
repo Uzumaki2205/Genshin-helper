@@ -20,9 +20,17 @@ use gh_net::hd_assets::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PRODUCTION_TILE_CACHE_CAPACITY: usize = 72;
+
+/// Measured phase timings from loading [`SharedTrackingAssets`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SharedTrackingLoadTimings {
+    pub dataset_load_s: f64,
+    pub relocator_index_s: f64,
+    pub relocator_cache_hit: bool,
+}
 
 /// Preloaded read-only map datasets and global relocator index shared across replay workers.
 pub struct SharedTrackingAssets {
@@ -40,6 +48,15 @@ impl SharedTrackingAssets {
         global_index_path: Option<PathBuf>,
         sync_relocator_warmup: bool,
     ) -> Self {
+        Self::load_for_data_dir_timed(data_dir, global_index_path, sync_relocator_warmup).0
+    }
+
+    pub fn load_for_data_dir_timed(
+        data_dir: &Path,
+        global_index_path: Option<PathBuf>,
+        sync_relocator_warmup: bool,
+    ) -> (Self, SharedTrackingLoadTimings) {
+        let ds_t0 = Instant::now();
         let locator_template = MapLocator::with_paths(
             LocatorPaths {
                 db_path: Some(data_dir.join("multimap_v4.json")),
@@ -56,6 +73,9 @@ impl SharedTrackingAssets {
         } else {
             MapScreenStateMachine::with_anchors_path(None)
         };
+        let dataset_load_s = ds_t0.elapsed().as_secs_f64();
+
+        let reloc_t0 = Instant::now();
         let global_relocator = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_npz(
             locator_template.terrain_data(),
             Some(data_dir.join("terrain_n2_v4.npz")),
@@ -69,14 +89,23 @@ impl SharedTrackingAssets {
             global_relocator.warmup_async();
             global_relocator.is_ready()
         };
-        Self {
+        let relocator_index_s = reloc_t0.elapsed().as_secs_f64();
+        let relocator_cache_hit = global_relocator.loaded_from_cache();
+
+        let assets = Self {
             data_dir: data_dir.to_path_buf(),
             data_source: "custom".to_owned(),
             locator_template,
             state_machine_template,
             global_relocator,
             relocator_ready,
-        }
+        };
+        let timings = SharedTrackingLoadTimings {
+            dataset_load_s,
+            relocator_index_s,
+            relocator_cache_hit,
+        };
+        (assets, timings)
     }
 }
 

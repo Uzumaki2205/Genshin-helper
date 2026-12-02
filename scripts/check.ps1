@@ -2355,6 +2355,7 @@ function Invoke-LockedBuildAndCopy {
     }
     $mutex = [System.Threading.Mutex]::new($false, "Local\GenshinHelperCheckBuild-$hash")
     $acquired = $false
+    $lockSw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         try {
             $acquired = $mutex.WaitOne(0)
@@ -2365,15 +2366,21 @@ function Invoke-LockedBuildAndCopy {
         } catch [System.Threading.AbandonedMutexException] {
             $acquired = $true
         }
+        $lockSw.Stop()
+        $buildLockWaitSeconds = [math]::Round($lockSw.Elapsed.TotalSeconds, 3)
         if (-not $acquired) {
             [Console]::Out.WriteLine("[$Label] FAIL: build lock for $targetDir still held after 30 min.")
-            return @{ ExitCode = 1 }
+            return @{ ExitCode = 1; BuildLockWaitSeconds = $buildLockWaitSeconds; BuildSeconds = 0.0; CopySeconds = 0.0 }
         }
 
+        $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
         $rc = Invoke-NativeStream -FilePath 'cargo' -ArgumentList $BuildArgs
+        $buildSw.Stop()
+        $buildSeconds = [math]::Round($buildSw.Elapsed.TotalSeconds, 3)
         if ($rc -ne 0) {
-            return @{ ExitCode = $rc }
+            return @{ ExitCode = $rc; BuildLockWaitSeconds = $buildLockWaitSeconds; BuildSeconds = $buildSeconds; CopySeconds = 0.0 }
         }
+        $copySw = [System.Diagnostics.Stopwatch]::StartNew()
         $copyDir = Join-Path ([System.IO.Path]::GetTempPath()) ('gh-check-bin-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
         New-Item -ItemType Directory -Path $copyDir | Out-Null
         $exes = New-Object System.Collections.Generic.List[string]
@@ -2382,13 +2389,22 @@ function Invoke-LockedBuildAndCopy {
             if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
                 [Console]::Out.WriteLine("[$Label] FAIL: built exe not found at $src")
                 Remove-Item -LiteralPath $copyDir -Recurse -Force -ErrorAction SilentlyContinue
-                return @{ ExitCode = 1 }
+                $copySw.Stop()
+                return @{ ExitCode = 1; BuildLockWaitSeconds = $buildLockWaitSeconds; BuildSeconds = $buildSeconds; CopySeconds = [math]::Round($copySw.Elapsed.TotalSeconds, 3) }
             }
             $dst = Join-Path $copyDir (Split-Path -Path $rel -Leaf)
             Copy-Item -LiteralPath $src -Destination $dst
             $exes.Add($dst)
         }
-        return @{ ExitCode = 0; CopyDir = $copyDir; Exes = $exes.ToArray() }
+        $copySw.Stop()
+        return @{
+            ExitCode             = 0
+            CopyDir              = $copyDir
+            Exes                 = $exes.ToArray()
+            BuildLockWaitSeconds = $buildLockWaitSeconds
+            BuildSeconds         = $buildSeconds
+            CopySeconds          = [math]::Round($copySw.Elapsed.TotalSeconds, 3)
+        }
     } finally {
         if ($acquired) {
             $mutex.ReleaseMutex()
@@ -2636,23 +2652,35 @@ function Build-RealExecutors {
             if ($QaNoCache) {
                 $qaArgs.Add('--no-cache')
             }
+            $reusedBuild = ($null -ne $stateRef.Build)
             $bin = & $getSharedSimExe 'qa'
             if ($bin.ExitCode -ne 0) {
                 $outcome.ExitCode = $bin.ExitCode
                 return
             }
             $qaLock = $null
+            $qaLockWaitS = 0.0
+            $qaRunS = 0.0
             try {
+                $qaLockSw = [System.Diagnostics.Stopwatch]::StartNew()
                 $qaLock = Enter-QaRunLock -Label 'qa'
+                $qaLockSw.Stop()
+                $qaLockWaitS = [math]::Round($qaLockSw.Elapsed.TotalSeconds, 3)
                 if ($null -eq $qaLock) {
                     [Console]::Out.WriteLine('[qa] FAIL: another qa replay still held the machine-wide qa lock after 60 min.')
                     $outcome.ExitCode = 1
                     return
                 }
+                $qaRunSw = [System.Diagnostics.Stopwatch]::StartNew()
                 $outcome.ExitCode = Invoke-NativeStream -FilePath $bin.Exes[0] -ArgumentList @($qaArgs.ToArray())
+                $qaRunSw.Stop()
+                $qaRunS = [math]::Round($qaRunSw.Elapsed.TotalSeconds, 3)
             } finally {
                 Exit-QaRunLock -Mutex $qaLock
             }
+            $buildTag = if ($reusedBuild) { ('{0:F2}s (reused)' -f $bin.BuildSeconds) } else { ('{0:F2}s' -f $bin.BuildSeconds) }
+            $copyTag = if ($reusedBuild) { ('{0:F2}s (reused)' -f $bin.CopySeconds) } else { ('{0:F2}s' -f $bin.CopySeconds) }
+            [Console]::Out.WriteLine(('[qa] outer phases: build={0} | sandbox_copy={1} | build_lock={2:F2}s | qa_lock={3:F2}s | gh_sim={4:F2}s' -f $buildTag, $copyTag, $bin.BuildLockWaitSeconds, $qaLockWaitS, $qaRunS))
         }.GetNewClosure()
 
         'web-bench' = {
