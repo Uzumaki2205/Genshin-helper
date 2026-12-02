@@ -15,7 +15,7 @@
 //   GH_COORD_TRANSFORM_PATH=<path.js>   Override coord_transform.js (for seeded-fault proofs)
 // Exit code: 0 iff fail === 0, 1 on fail/error, 2 if Chromium not found.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +41,18 @@ const CDP_CALL_TIMEOUT_MS = 15000;
 const HTTP_TIMEOUT_MS = 10000;
 const WATCHDOG_MS = Number(process.env.GH_FIXTURE_WATCHDOG_MS) || 120000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitUntil(predicate, { timeoutMs = 2000, pollMs = 10, label = '' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const val = await predicate();
+    if (val) return val;
+    if (Date.now() >= deadline) {
+      const what = label || String(predicate).slice(0, 120);
+      throw new Error(`waitUntil timed out after ${timeoutMs} ms waiting for: ${what}`);
+    }
+    await sleep(pollMs);
+  }
+}
 let abortRun = null;
 
 function findChrome() {
@@ -365,6 +377,27 @@ function buildMockBridgeAndMapScript() {
       }, window.location.origin);
     }
     window.__ghSendServerEvent = sendServerEvent;
+
+    async function waitUntil(predicate, opts) {
+      const o = typeof opts === 'string' ? { label: opts } : (opts || {});
+      const timeoutMs = Number.isFinite(o.timeoutMs) ? o.timeoutMs : 2000;
+      const pollMs = Number.isFinite(o.pollMs) ? o.pollMs : 5;
+      const label = o.label || '';
+      const deadline = Date.now() + timeoutMs;
+      let attempt = 0;
+      while (true) {
+        const val = await predicate();
+        if (val) return val;
+        if (Date.now() >= deadline) {
+          const what = label || String(predicate).slice(0, 120);
+          throw new Error('waitUntil timed out after ' + timeoutMs + ' ms waiting for: ' + what);
+        }
+        // Yield immediately on first two ticks for postMessage / microtask chains, then poll at pollMs.
+        await new Promise((r) => setTimeout(r, attempt < 2 ? 0 : pollMs));
+        attempt += 1;
+      }
+    }
+    window.__ghWaitUntil = waitUntil;
   `;
 }
 
@@ -814,20 +847,49 @@ async function main() {
   const sessions = [];
 
   const killAndClean = async () => {
-    for (const c of sessions) c.close();
-    if (process.platform === 'win32' && proc.pid) {
-      spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
-    } else if (!proc.killed && proc.exitCode === null) {
-      proc.kill();
+    const openSession = sessions.find((c) => c.ws.readyState === WebSocket.OPEN);
+    if (openSession && proc.exitCode === null) {
+      // Close Chromium gracefully via CDP first; cap wait so Windows AV/kernel teardown cannot stall the suite.
+      openSession.send('Browser.close', {}, 600).catch((e) => console.warn('[WARN] Browser.close: ' + (e && e.message ? e.message : e)));
+      await Promise.race([procExited, sleep(600)]);
     }
-    await Promise.race([procExited, sleep(2000)]);
-    await sleep(250);
+    for (const c of sessions) c.close();
+    if (proc.exitCode === null) {
+      if (process.platform === 'win32' && proc.pid) {
+        spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+      } else if (!proc.killed) {
+        proc.kill();
+      }
+      await Promise.race([procExited, sleep(250)]);
+    }
     if (existsSync(profile)) {
       try {
-        rmSync(profile, { recursive: true, force: true, maxRetries: 15, retryDelay: 250 });
+        rmSync(profile, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
       } catch (e) {
-        console.warn(`[WARN] could not remove temp profile ${profile}: ${e && e.code ? e.code : e}`);
+        // On Windows, AV/kernel handle teardown can briefly hold profile SQLite/lockfile handles EBUSY;
+        // stale unlocked gh_provider_fixtures_* dirs are swept below on subsequent runs.
+        if (!e || (e.code !== 'EBUSY' && e.code !== 'EPERM' && e.code !== 'ENOTEMPTY')) {
+          console.warn(`[WARN] could not remove temp profile ${profile}: ${e && e.code ? e.code : e}`);
+        }
       }
+    }
+    // Best-effort sweep of stale unlocked temp profiles from earlier runs (> 15s old).
+    try {
+      const cutoff = Date.now() - 15000;
+      for (const entry of readdirSync(tmpdir())) {
+        if (!entry.startsWith('gh_provider_fixtures_')) continue;
+        const full = join(tmpdir(), entry);
+        if (full === profile) continue;
+        try {
+          if (statSync(full).mtimeMs < cutoff) {
+            rmSync(full, { recursive: true, force: true });
+          }
+        } catch (e) {
+          console.warn('[WARN] stale profile sweep: ' + (e && e.code ? e.code : e));
+        }
+      }
+    } catch (e) {
+      console.warn('[WARN] stale profile sweep: ' + (e && e.code ? e.code : e));
     }
   };
 
@@ -859,13 +921,17 @@ async function main() {
   }
 
   try {
-    let port = null;
-    for (let i = 0; i < 150 && !port; i++) {
-      await sleep(100);
+    const port = await waitUntil(() => {
       const f = join(profile, 'DevToolsActivePort');
-      if (existsSync(f)) port = readFileSync(f, 'utf8').split('\n')[0].trim();
-    }
-    if (!port) throw new Error('Chromium did not expose a DevTools port');
+      if (!existsSync(f)) return null;
+      try {
+        const first = readFileSync(f, 'utf8').split('\n')[0].trim();
+        return first || null;
+      } catch (e) {
+        if (e && (e.code === 'ENOENT' || e.code === 'EBUSY')) return null;
+        throw e;
+      }
+    }, { timeoutMs: 15000, pollMs: 10, label: 'Chromium DevToolsActivePort' });
     const http = (p, method = 'GET') => fetch(`http://127.0.0.1:${port}${p}`, { method, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) }).then((r) => r.json());
 
     const pageTarget = await http('/json/new?about:blank', 'PUT');
@@ -907,17 +973,25 @@ async function main() {
     });
     await page.send('Fetch.enable', { patterns: [{ urlPattern: 'http://*' }, { urlPattern: 'https://*' }] });
 
-    const navigateAndLoad = async (url) => {
+    const navigateAndLoad = async (url, { waitBridge = false, settleMs = 0 } = {}) => {
       const loaded = page.waitForEvent('Page.loadEventFired', 15000);
       await page.send('Page.navigate', { url });
       await loaded;
-      await sleep(150);
+      if (waitBridge) {
+        await waitUntil(() => page.eval('Boolean(window.__GH_BRIDGE__)'), {
+          timeoutMs: 5000,
+          pollMs: 10,
+          label: `__GH_BRIDGE__ on ${url}`
+        });
+      } else if (settleMs > 0) {
+        await sleep(settleMs);
+      }
     };
 
     // =========================================================================
     // 1. AppSample Offline Fixture Suite (a, b, c, e, f, g)
     // =========================================================================
-    await navigateAndLoad(APPSAMPLE_URL);
+    await navigateAndLoad(APPSAMPLE_URL, { waitBridge: true });
 
     // (a) Provider registration & SDK contract
     const regRes = await page.eval(`(() => {
@@ -947,7 +1021,10 @@ async function main() {
       if (!b) return { ok: false, reason: 'missing __GH_BRIDGE__' };
       const ctx = b.getContext();
       const mapId = b.getCurrentMapId();
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(() => {
+        const p = window.__ghRequests.map((r) => r.path);
+        return p.includes('/calibrate_provider') && p.includes('/nearby_pins') && p.includes('/lan_pins');
+      }, { label: 'AppSample initial /calibrate_provider, /nearby_pins, /lan_pins' });
       const reqPaths = window.__ghRequests.map((r) => r.path);
       const hasCal = reqPaths.includes('/calibrate_provider');
       const hasNearby = reqPaths.includes('/nearby_pins');
@@ -957,6 +1034,7 @@ async function main() {
       const calSwap = calReq?.body?.swap_lat_lng;
 
       // Send SYNC_POSITION_ONLY (Mondstadt mainland vector: cx=1500, cy=-2000 -> lat=0.3711837162, lng=0.6514836004)
+      const setViewBefore = window.__ghSetViewCalls.length;
       window.__ghSendServerEvent({
         type: 'SYNC_POSITION_ONLY',
         map_id: 2,
@@ -967,11 +1045,15 @@ async function main() {
         zoom_ratio_t: 0.5,
         has_world_coords: true
       });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghSetViewCalls.length > setViewBefore && Boolean(window.__ghLastLeafletMarker),
+        { label: 'AppSample SYNC_POSITION_ONLY setView and player marker' }
+      );
       const setView = window.__ghSetViewCalls[window.__ghSetViewCalls.length - 1] || null;
       const markerAfterSync = window.__ghLastLeafletMarker ? window.__ghLastLeafletMarker.getLatLng() : null;
 
       // Send LIVE_POSITION (slight step) -> triggers panTo & updates arrow/cone CSS vars
+      const panToBefore = window.__ghPanToCalls.length;
       window.__ghSendServerEvent({
         type: 'LIVE_POSITION',
         map_id: 2,
@@ -981,7 +1063,10 @@ async function main() {
         camera_heading: 225,
         is_underground: false
       });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghPanToCalls.length > panToBefore && Boolean(document.querySelector('.gh-player-marker-wrap')),
+        { label: 'AppSample LIVE_POSITION panTo and player marker wrap' }
+      );
       const panTo = window.__ghPanToCalls[window.__ghPanToCalls.length - 1] || null;
       const wrap = document.querySelector('.gh-player-marker-wrap');
       const cssDir = wrap ? wrap.style.getPropertyValue('--gh-dir').trim() : null;
@@ -1172,6 +1257,7 @@ async function main() {
       let capOk = false;
       let jumpOk = false;
       let diag = {};
+      let tryFailed = false;
       try {
         const mondFwd = CT.forward(tf, 1500, -2000);
         const snezFwd = CT.forward(tf, -4977, -7600);
@@ -1217,9 +1303,15 @@ async function main() {
           });
         }
 
+        const reqBeforeBig = window.__ghRequests.filter((r) => r.path === '/lan_pins').length;
         h.catalog.allMarkers = bigMarkers;
         h.store.setState({ markers: bigMarkers, types: ['o17', 'o44', 'o45', 'o269', 'o77', 'o836'], found: bigFound });
-        await new Promise((r) => setTimeout(r, 360));
+        await waitUntil(
+          () => window.__ghRequests.filter((r) => r.path === '/lan_pins').length > reqBeforeBig,
+          { label: 'AppSample /lan_pins after bigMarkers setState' }
+        );
+        // Required throttle window: pushNearbyPins enforces minInterval = 300ms for LIVE_POSITION (moved > 15).
+        await new Promise((r) => setTimeout(r, 340));
 
         const reqBeforeSnez = window.__ghRequests.filter((r) => r.path === '/lan_pins').length;
         window.__ghSendServerEvent({
@@ -1230,7 +1322,10 @@ async function main() {
           heading: 90,
           camera_heading: 90
         });
-        await new Promise((r) => setTimeout(r, 120));
+        await waitUntil(
+          () => window.__ghRequests.filter((r) => r.path === '/lan_pins').length > reqBeforeSnez,
+          { label: 'AppSample /lan_pins after Snezhnaya LIVE_POSITION' }
+        );
 
         const lanAfterSnez = window.__ghRequests.filter((r) => r.path === '/lan_pins');
         const snezReq = lanAfterSnez.length > reqBeforeSnez ? lanAfterSnez[lanAfterSnez.length - 1].body : null;
@@ -1251,7 +1346,9 @@ async function main() {
         );
 
         // Teleport back to Mondstadt immediately (< 2500 ms) -> movedFar bypasses throttle and updates firstId
-        await new Promise((r) => setTimeout(r, 360));
+        // Required throttle window: pushNearbyPins enforces minInterval = 300ms for LIVE_POSITION (moved > 15);
+        // stays well under the 2500ms LAN snapshot throttle so movedFar bypass is still exercised.
+        await new Promise((r) => setTimeout(r, 340));
         const reqBeforeJump = lanAfterSnez.length;
         window.__ghSendServerEvent({
           type: 'LIVE_POSITION',
@@ -1261,7 +1358,10 @@ async function main() {
           heading: 0,
           camera_heading: 0
         });
-        await new Promise((r) => setTimeout(r, 120));
+        await waitUntil(
+          () => window.__ghRequests.filter((r) => r.path === '/lan_pins').length > reqBeforeJump,
+          { label: 'AppSample /lan_pins after Mondstadt LIVE_POSITION' }
+        );
         const lanAfterJump = window.__ghRequests.filter((r) => r.path === '/lan_pins');
         const jumpReq = lanAfterJump.length > reqBeforeJump ? lanAfterJump[lanAfterJump.length - 1].body : null;
         jumpOk = Boolean(
@@ -1277,10 +1377,19 @@ async function main() {
           r269,
           hasAll5: Boolean(r44 && r45 && r269 && r77 && r836)
         };
+      } catch (e) {
+        tryFailed = true;
+        throw e;
       } finally {
+        const reqBeforeRestore = window.__ghRequests.filter((r) => r.path === '/lan_pins').length;
         h.catalog.allMarkers = origAllMarkers;
         h.store.setState({ markers: origMarkers, types: origTypes, found: origFound });
-        await new Promise((r) => setTimeout(r, 80));
+        if (!tryFailed) {
+          await waitUntil(
+            () => window.__ghRequests.filter((r) => r.path === '/lan_pins').length > reqBeforeRestore,
+            { label: 'AppSample /lan_pins after restoring origMarkers' }
+          );
+        }
       }
 
       return { ok: schemaOk && capOk && jumpOk, schemaOk, capOk, jumpOk, diag };
@@ -1292,10 +1401,16 @@ async function main() {
       const h = window.__ghFixtureHandles;
       const beforeNav = window.__ghRequests.filter((r) => r.path === '/nav_command').length;
       h.renderInfoWindow('18596');
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => document.getElementById('gh-popup-navigate-btn')?.dataset.ghPinId === 'appsample:18596',
+        { label: 'AppSample popup navigate button for appsample:18596' }
+      );
       const navBtn = document.getElementById('gh-popup-navigate-btn');
       if (navBtn) navBtn.click();
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghRequests.filter((r) => r.path === '/nav_command').slice(beforeNav).some((r) => r.body && r.body.action === 'lock_target'),
+        { label: 'AppSample /nav_command lock_target request' }
+      );
 
       const navReqs = window.__ghRequests.filter((r) => r.path === '/nav_command').slice(beforeNav);
       const lockReq = navReqs.find((r) => r.body && r.body.action === 'lock_target');
@@ -1305,7 +1420,10 @@ async function main() {
       // Cleanup lock & popup
       window.__ghSendServerEvent({ type: 'TARGET_LOCK_UPDATED', locked_target: null });
       h.renderInfoWindow(null);
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => !document.getElementById('gh-popup-navigate-btn') && !document.getElementById('gh-target-lock-pill')?.classList.contains('is-visible'),
+        { label: 'AppSample popup and target lock cleanup' }
+      );
       return { ok, pin };
     })()`);
     record('appsample_popup_underground_floor', asPopupFloorRes.ok, JSON.stringify(asPopupFloorRes));
@@ -1316,7 +1434,10 @@ async function main() {
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'appsample:301', name: 'Anemoculus', map_id: 2, lat: -550, lng: -1050 }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-target-lock-pill')?.classList.contains('is-visible')),
+        { label: 'AppSample lock pill visible for appsample:301' }
+      );
       const pill = document.getElementById('gh-target-lock-pill');
       const visibleOwn = Boolean(pill && pill.classList.contains('is-visible'));
 
@@ -1325,7 +1446,10 @@ async function main() {
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'hoyolab:123', name: 'HoYo Pin', map_id: 2, lat: 0, lng: 0 }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(pill && !pill.classList.contains('is-visible')),
+        { label: 'AppSample lock pill cleared on hoyolab:123' }
+      );
       const clearedOnHoyolab = Boolean(pill && !pill.classList.contains('is-visible'));
 
       // Re-lock own pin, then foreign kongying:456 clears pill
@@ -1333,13 +1457,19 @@ async function main() {
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'appsample:301', name: 'Anemoculus', map_id: 2, lat: -550, lng: -1050 }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(pill && pill.classList.contains('is-visible')),
+        { label: 'AppSample lock pill re-visible for appsample:301' }
+      );
       const relocked = Boolean(pill && pill.classList.contains('is-visible'));
       window.__ghSendServerEvent({
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'kongying:456', name: 'KY Pin', map_id: 2, lat: 0, lng: 0 }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(pill && !pill.classList.contains('is-visible')),
+        { label: 'AppSample lock pill cleared on kongying:456' }
+      );
       const clearedOnKongying = Boolean(pill && !pill.classList.contains('is-visible'));
 
       // Re-lock own pin, then null clears pill
@@ -1347,12 +1477,18 @@ async function main() {
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'appsample:301', name: 'Anemoculus', map_id: 2, lat: -550, lng: -1050 }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(pill && pill.classList.contains('is-visible')),
+        { label: 'AppSample lock pill re-visible before null clear' }
+      );
       window.__ghSendServerEvent({
         type: 'TARGET_LOCK_UPDATED',
         locked_target: null
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(pill && !pill.classList.contains('is-visible')),
+        { label: 'AppSample lock pill cleared on null' }
+      );
       const clearedOnNull = Boolean(pill && !pill.classList.contains('is-visible'));
 
       return {
@@ -1375,7 +1511,10 @@ async function main() {
         target_provider: 'appsample',
         target: { id: 'appsample:301', name: 'Anemoculus', map_id: 2, lat: canon301.lat, lng: canon301.lng, mode: 'auto', is_locked: false, is_route_stop: false }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(h.map.getPane('ghTargetPane')?.querySelector('.gh-target-reticle-wrap.is-auto[data-target-id="appsample:301"]')),
+        { label: 'AppSample auto target reticle for appsample:301' }
+      );
       const pane = h.map.getPane('ghTargetPane');
       const wrap1 = pane ? pane.querySelector('.gh-target-reticle-wrap') : null;
       const autoOk = Boolean(
@@ -1394,7 +1533,10 @@ async function main() {
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'appsample:302', name: 'Locked Chest', map_id: 2, lat: canon301.lat, lng: canon301.lng }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(pane?.querySelector('.gh-target-reticle-wrap.is-locked[data-target-id="appsample:302"]')),
+        { label: 'AppSample locked target reticle for appsample:302' }
+      );
       const wrap2 = pane ? pane.querySelector('.gh-target-reticle-wrap') : null;
       const lockOk = Boolean(
         wrap2 &&
@@ -1410,7 +1552,10 @@ async function main() {
         target_provider: 'appsample',
         target: { id: 'appsample:301', name: 'Route Stop', map_id: 2, lat: canon301.lat, lng: canon301.lng, mode: 'route', is_locked: false, is_route_stop: true, accent: '#fde047' }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(pane?.querySelector('.gh-target-reticle-wrap.is-route')),
+        { label: 'AppSample route target reticle' }
+      );
       const wrap3 = pane ? pane.querySelector('.gh-target-reticle-wrap') : null;
       const routeOk = Boolean(
         wrap3 &&
@@ -1424,7 +1569,10 @@ async function main() {
         target_provider: 'appsample',
         target: { id: 'appsample:301', name: 'Enka Pin', map_id: 7, lat: 10, lng: 20, mode: 'auto', is_locked: false, is_route_stop: false }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(pane && !pane.querySelector('.gh-target-reticle-wrap') && window.__GH_BRIDGE__.getActiveTarget()?.map_id === 7),
+        { label: 'AppSample reticle hidden on map_id=7 mismatch' }
+      );
       const hiddenOnMismatch = Boolean(pane && !pane.querySelector('.gh-target-reticle-wrap') && window.__GH_BRIDGE__.getActiveTarget()?.map_id === 7);
 
       // 5. Foreign provider and null clear cleanly
@@ -1433,16 +1581,23 @@ async function main() {
         target_provider: 'appsample',
         target: { id: 'appsample:301', name: 'Back', map_id: 2, lat: canon301.lat, lng: canon301.lng, mode: 'auto', is_locked: false, is_route_stop: false }
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(pane?.querySelector('.gh-target-reticle-wrap[data-target-id="appsample:301"]')),
+        { label: 'AppSample reticle restored on map_id=2 before foreign clear' }
+      );
       window.__ghSendServerEvent({
         type: 'NAV_TARGET_UPDATED',
         target_provider: 'hoyolab',
         target: { id: 'hoyolab:123', name: 'HoYo', map_id: 2, lat: 0, lng: 0, mode: 'auto' }
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => !document.querySelector('.gh-target-reticle-wrap') && window.__GH_BRIDGE__.getActiveTarget() === null,
+        { label: 'AppSample reticle cleared on foreign hoyolab target' }
+      );
       const clearedForeign = Boolean(!document.querySelector('.gh-target-reticle-wrap') && window.__GH_BRIDGE__.getActiveTarget() === null);
 
       window.__ghSendServerEvent({ type: 'NAV_TARGET_UPDATED', target: null });
+      // negative settle: verify target=null keeps reticle absent and activeTarget null
       await new Promise((r) => setTimeout(r, 40));
       const clearedNull = Boolean(!document.querySelector('.gh-target-reticle-wrap') && window.__GH_BRIDGE__.getActiveTarget() === null);
 
@@ -1463,7 +1618,8 @@ async function main() {
       window.__ghSendServerEvent({ type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', target_provider: 'kongying', _seq: 12 });
       window.__ghSendServerEvent({ type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', owner_tab_id: 'other_tab_xyz', _seq: 13 });
       window.__ghSendServerEvent({ type: 'GH_CMD_EXPORT_PINS', _seq: 14 });
-      await new Promise((r) => setTimeout(r, 120));
+      // negative settle: verify foreign/mismatched NAV_MARK_PIN and GH_CMD_EXPORT_PINS emit zero /action_feedback or export requests
+      await new Promise((r) => setTimeout(r, 80));
       const afterIgnoredFeedback = window.__ghRequests.filter((r) => r.path === '/action_feedback').length;
       const afterIgnoredExport = window.__ghRequests.slice(beforeTotal).filter((r) => r.path.includes('export')).length;
 
@@ -1476,7 +1632,10 @@ async function main() {
         owner_tab_id: window.__GH_BRIDGE__.tabId,
         _seq: 15
       });
-      await new Promise((r) => setTimeout(r, 150));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 15) && Boolean(document.getElementById('gh-mini-toast')?.classList.contains('is-visible')),
+        { label: 'AppSample guest NAV_MARK_PIN seq=15 feedback and mini toast' }
+      );
       const feedbacks = window.__ghRequests.filter((r) => r.path === '/action_feedback');
       const lastFb = feedbacks[feedbacks.length - 1] || null;
       const toastEl = document.getElementById('gh-mini-toast');
@@ -1514,6 +1673,7 @@ async function main() {
       window.__ghSendServerEvent({ type: 'LAN_FOCUS_PIN', pin_id: '18596', map_id: 2, lat: canon.lat, lng: canon.lng });
       window.__ghSendServerEvent({ type: 'LAN_FOCUS_PIN', pin_id: 'appsample:18596', map_id: 2, lat: canon.lat, lng: canon.lng, target_provider: 'kongying' });
       window.__ghSendServerEvent({ type: 'LAN_FOCUS_PIN', pin_id: 'appsample:18596', map_id: 2, lat: canon.lat, lng: canon.lng, owner_tab_id: 'wrong_tab' });
+      // negative settle: verify ignored LAN_FOCUS_PIN events do not call setView or open popup (focusPin delay is 25-80ms)
       await new Promise((r) => setTimeout(r, 120));
       const ignoredOk = window.__ghSetViewCalls.length === baseViews && !document.querySelector('[data-testid="info-window"]');
 
@@ -1528,7 +1688,10 @@ async function main() {
         target_provider: 'appsample',
         owner_tab_id: window.__GH_BRIDGE__.tabId
       });
-      await new Promise((r) => setTimeout(r, 150));
+      await waitUntil(
+        () => window.__ghSetViewCalls.length > baseViews && document.querySelector('[data-testid="info-window"]')?.getAttribute('data-marker-id') === '18596' && Boolean(document.getElementById('gh-recenter-btn')?.classList.contains('is-visible')),
+        { label: 'AppSample LAN_FOCUS_PIN setView, info-window 18596, and recenter btn' }
+      );
 
       const lastView = window.__ghSetViewCalls[window.__ghSetViewCalls.length - 1];
       const expLl = CT.canonicalToLeaflet(tf, canon.lat, canon.lng);
@@ -1558,7 +1721,10 @@ async function main() {
         target_provider: 'appsample',
         owner_tab_id: window.__GH_BRIDGE__.tabId
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => h.store.getState().overlay?.floorId === 10 && h.adapter.activeOverlayIds.includes(10),
+        { label: 'AppSample LAN_SET_FLOOR floor 10' }
+      );
       const ugSt = h.store.getState().overlay;
       const ugIds = [...h.adapter.activeOverlayIds];
       const ugOk = Boolean(ugSt && ugSt.mode === 'group' && ugSt.groupId === 84 && ugSt.floorId === 10 && ugIds.length === 1 && ugIds[0] === 10);
@@ -1570,7 +1736,10 @@ async function main() {
         target_provider: 'appsample',
         owner_tab_id: window.__GH_BRIDGE__.tabId
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => h.store.getState().overlay?.mode === 'none' && h.adapter.activeOverlayIds.length === 0,
+        { label: 'AppSample LAN_SET_FLOOR surface reset' }
+      );
       const surfSt = h.store.getState().overlay;
       const surfOk = Boolean(surfSt && surfSt.mode === 'none' && h.adapter.activeOverlayIds.length === 0);
 
@@ -1580,6 +1749,7 @@ async function main() {
         floor_id: '5',
         target_provider: 'kongying'
       });
+      // negative settle: verify mismatched target_provider LAN_SET_FLOOR is ignored
       await new Promise((r) => setTimeout(r, 50));
       const ignoredOk = h.store.getState().overlay.mode === 'none';
 
@@ -1612,7 +1782,10 @@ async function main() {
         active_edges: [[0, 1]],
         active_stops: [stop0, stop1]
       });
-      await new Promise((r) => setTimeout(r, 60));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-route-bar') && document.getElementById('gh-tsp-route-svg')?.querySelector('.gh-route-leg')),
+        { label: 'AppSample ROUTE_UPDATED route bar and SVG' }
+      );
 
       const bar = document.getElementById('gh-route-bar');
       const svg = document.getElementById('gh-tsp-route-svg');
@@ -1630,17 +1803,26 @@ async function main() {
 
       // Switch to Enkanomiya (map 7) -> route SVG clears automatically
       h.store.__setMapKey('enkanomiya');
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => !document.getElementById('gh-tsp-route-svg'),
+        { label: 'AppSample route SVG cleared on switch to Enkanomiya' }
+      );
       const clearedOnSwitch = !document.getElementById('gh-tsp-route-svg');
 
       // Switch back to Teyvat (map 2) -> route SVG redraws
       h.store.__setMapKey('teyvat');
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-tsp-route-svg')?.querySelector('.gh-route-leg')),
+        { label: 'AppSample route SVG redrawn on return to Teyvat' }
+      );
       const redrawnOnReturn = Boolean(document.getElementById('gh-tsp-route-svg')?.querySelector('.gh-route-leg'));
 
       // Route deactivation clears bar & SVG
       window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', active: false });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => !document.getElementById('gh-route-bar') && !document.getElementById('gh-tsp-route-svg') && !document.body.classList.contains('gh-has-route-bar'),
+        { label: 'AppSample route bar and SVG cleared on inactive' }
+      );
       const clearedOnInactive = !document.getElementById('gh-route-bar') && !document.getElementById('gh-tsp-route-svg') && !document.body.classList.contains('gh-has-route-bar');
 
       return { ok: drawnCoordsOk && clearedOnSwitch && redrawnOnReturn && clearedOnInactive, drawnCoordsOk, clearedOnSwitch, redrawnOnReturn, clearedOnInactive };
@@ -1671,7 +1853,10 @@ async function main() {
       const fitStart = window.__ghFitBoundsCalls.length;
 
       window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_IMPORT', fit: true });
-      await new Promise((r) => setTimeout(r, 100));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-route-bar')?.textContent.includes('Popup Imported') && document.getElementById('gh-tsp-route-svg')?.querySelector('.gh-route-leg') && window.__ghFitBoundsCalls.length > fitStart),
+        { label: 'AppSample GH_CMD_ROUTE_IMPORT bar, SVG, and fitBounds' }
+      );
       const importOk = Boolean(
         document.getElementById('gh-route-bar')?.textContent.includes('Popup Imported') &&
         document.getElementById('gh-tsp-route-svg')?.querySelector('.gh-route-leg') &&
@@ -1679,7 +1864,10 @@ async function main() {
       );
 
       window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_EXPORT' });
-      await new Promise((r) => setTimeout(r, 100));
+      await waitUntil(
+        () => window.__ghDownloads.length > dlStart,
+        { label: 'AppSample GH_CMD_ROUTE_EXPORT download' }
+      );
       const dl = window.__ghDownloads[window.__ghDownloads.length - 1] || null;
       const exportOk = Boolean(
         window.__ghDownloads.length > dlStart &&
@@ -1688,7 +1876,10 @@ async function main() {
       );
 
       window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_CLEAR' });
-      await new Promise((r) => setTimeout(r, 60));
+      await waitUntil(
+        () => !document.getElementById('gh-route-bar') && !document.getElementById('gh-tsp-route-svg'),
+        { label: 'AppSample GH_CMD_ROUTE_CLEAR' }
+      );
       const clearOk = !document.getElementById('gh-route-bar') && !document.getElementById('gh-tsp-route-svg');
       window.__ghMockRouteState = { ok: true, active: false };
 
@@ -1715,13 +1906,21 @@ async function main() {
         active_edges: [],
         active_stops: [{ id: 'appsample:301', kind: 'collectible', lat: -2000, lng: 1500, collected: false }]
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-route-bar')?.textContent.includes('Guest Route')),
+        { label: 'AppSample Guest Route bar rendered' }
+      );
       const syncRouteCallsBefore = window.__ghRequests.filter((r) => r.path === '/route' && r.body?.action === 'sync_marked').length;
       window.__ghSendServerEvent({
         type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', is_route_stop: true,
         name: 'Guest Chest', target_provider: 'appsample', owner_tab_id: tid, _seq: 410
       });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 410),
+        { label: 'AppSample guest route NAV_MARK_PIN feedback seq=410' }
+      );
+      // negative settle: verify guest route mark does not emit /route sync_marked
+      await new Promise((r) => setTimeout(r, 40));
       const fbGuestRoute = window.__ghRequests.filter((r) => r.path === '/action_feedback').find((r) => r.body?.seq === 410)?.body || null;
       const guestRouteSyncSkipped = window.__ghRequests.filter((r) => r.path === '/route' && r.body?.action === 'sync_marked').length === syncRouteCallsBefore;
 
@@ -1735,7 +1934,10 @@ async function main() {
         type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', is_route_stop: true,
         name: 'Signed Chest', target_provider: 'appsample', owner_tab_id: tid, _seq: 411
       });
-      await new Promise((r) => setTimeout(r, 320));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 411),
+        { label: 'AppSample signed-in foundPending NAV_MARK_PIN feedback seq=411' }
+      );
       const fbSignedOk = window.__ghRequests.filter((r) => r.path === '/action_feedback').find((r) => r.body?.seq === 411)?.body || null;
       const markedOk = st.found.has('301') && fbSignedOk?.status === 'ok';
 
@@ -1748,13 +1950,19 @@ async function main() {
         type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', is_route_stop: true,
         name: 'Silent Fail Route', target_provider: 'appsample', owner_tab_id: tid, _seq: 412
       });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 412),
+        { label: 'AppSample silent-fail route NAV_MARK_PIN feedback seq=412' }
+      );
       const fbSilentRoute = window.__ghRequests.filter((r) => r.path === '/action_feedback').find((r) => r.body?.seq === 412)?.body || null;
       window.__ghSendServerEvent({
         type: 'NAV_MARK_PIN', pin_id: 'appsample:301', action: 'mark', is_route_stop: false,
         name: 'Silent Fail Normal', target_provider: 'appsample', owner_tab_id: tid, _seq: 413
       });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 413),
+        { label: 'AppSample silent-fail normal NAV_MARK_PIN feedback seq=413' }
+      );
       const fbSilentNormal = window.__ghRequests.filter((r) => r.path === '/action_feedback').find((r) => r.body?.seq === 413)?.body || null;
 
       h.progress.toggleFound = origToggle;
@@ -1762,7 +1970,10 @@ async function main() {
       st.user = null;
       st.types = ['o5', 'o17'];
       window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', active: false });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => !document.getElementById('gh-route-bar'),
+        { label: 'AppSample route bar cleared in smart_mark cleanup' }
+      );
 
       return {
         ok: fbGuestRoute?.status === 'local_only' && fbGuestRoute?.reason === 'not_logged_in' &&
@@ -1791,7 +2002,10 @@ async function main() {
         has_world_coords: true,
         summary: { app_version: '5.7.0', os_label: 'Windows 11' }
       });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => document.getElementById('gh-diag-note-modal')?.getAttribute('data-folder') === 'diag_as_001',
+        { label: 'AppSample diagnostic modal diag_as_001' }
+      );
 
       const modal = document.getElementById('gh-diag-note-modal');
       const modalOk = Boolean(modal && modal.getAttribute('data-folder') === 'diag_as_001' && document.getElementById('gh-note-title')?.textContent.includes('Diagnostic Capture Saved'));
@@ -1802,7 +2016,10 @@ async function main() {
       const tagOk = Boolean(input && input.value.includes('[Wrong Position]') && input.value.includes('extra test note'));
 
       document.getElementById('gh-note-save')?.click();
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghRequests.filter((r) => r.path === '/save_diagnostic_note').length > saveReqsBefore && window.__ghRequests.filter((r) => r.path === '/open_diagnostics').length > openReqsBefore,
+        { label: 'AppSample /save_diagnostic_note and /open_diagnostics after Save & Zip' }
+      );
       const zipSaveReq = window.__ghRequests.slice(saveReqsBefore).find((r) => r.path === '/save_diagnostic_note');
       const zipOpenReq = window.__ghRequests.slice(openReqsBefore).find((r) => r.path === '/open_diagnostics');
       const zipFlowOk = Boolean(
@@ -1811,8 +2028,12 @@ async function main() {
         zipOpenReq?.body?.ensure_zip === true
       );
 
+      const saveBeforeOnly = window.__ghRequests.filter((r) => r.path === '/save_diagnostic_note').length;
       document.getElementById('gh-note-save-only')?.click();
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghRequests.filter((r) => r.path === '/save_diagnostic_note').length > saveBeforeOnly && !document.getElementById('gh-diag-note-modal'),
+        { label: 'AppSample /save_diagnostic_note and modal close after Save Note' }
+      );
       const saveReqsAfter = window.__ghRequests.filter((r) => r.path === '/save_diagnostic_note');
       const noteOnlyReq = saveReqsAfter[saveReqsAfter.length - 1];
       const saveOnlyOk = Boolean(
@@ -1864,11 +2085,17 @@ async function main() {
         zip_name: 'diag_lang_as.zip',
         has_world_coords: true
       });
-      await new Promise((r) => setTimeout(r, 150));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-recenter-btn') && document.querySelector('#gh-target-lock-pill button') && document.getElementById('gh-popup-navigate-btn') && document.getElementById('gh-route-bar') && document.getElementById('gh-diag-note-modal') && document.getElementById('gh-mini-toast')),
+        { label: 'AppSample all overlays visible before language switch' }
+      );
 
       // Switch EN -> VI
       window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'vi' });
-      await new Promise((r) => setTimeout(r, 60));
+      await waitUntil(
+        () => window.__GH_BRIDGE__.getLanguage() === 'vi',
+        { label: 'AppSample language switched to vi' }
+      );
       const viSnap = {
         lang: window.__GH_BRIDGE__.getLanguage(),
         recenter: document.getElementById('gh-recenter-btn')?.textContent || '',
@@ -1894,7 +2121,10 @@ async function main() {
 
       // Switch VI -> EN
       window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'en' });
-      await new Promise((r) => setTimeout(r, 60));
+      await waitUntil(
+        () => window.__GH_BRIDGE__.getLanguage() === 'en',
+        { label: 'AppSample language switched to en' }
+      );
       const enSnap = {
         lang: window.__GH_BRIDGE__.getLanguage(),
         recenter: document.getElementById('gh-recenter-btn')?.textContent || '',
@@ -1924,6 +2154,10 @@ async function main() {
       window.__ghSendServerEvent({ type: 'TARGET_LOCK_UPDATED', locked_target: null });
       h.renderInfoWindow(null);
       window.__GH_BRIDGE__.recenter();
+      await waitUntil(
+        () => !document.getElementById('gh-diag-note-modal') && !document.getElementById('gh-route-bar') && !document.getElementById('gh-target-lock-pill')?.classList.contains('is-visible') && !document.getElementById('gh-popup-navigate-btn'),
+        { label: 'AppSample language test overlay cleanup' }
+      );
 
       return { ok: viOk && enOk, viOk, enOk, viSnap, enSnap };
     })()`);
@@ -1960,12 +2194,18 @@ async function main() {
 
       // Ensure a stale Navigate button from a collectible popup is removed when switching to a route popup
       h.renderInfoWindow(String(cols[0].id));
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-popup-navigate-btn')),
+        { label: 'AppSample collectible popup navigate button' }
+      );
       const hadCollectibleNavBtn = Boolean(document.getElementById('gh-popup-navigate-btn'));
 
       const reqStart = window.__ghRequests.length;
       h.store.setState({ community: [routeRec], shownRouteId: '100000076' });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.slice(reqStart).some((r) => r.path === '/route' && r.body && r.body.action === 'load') && Boolean(document.getElementById('gh-route-bar')?.textContent.includes('Aberrant Chimeric Monsters')),
+        { label: 'AppSample native route /route load and route bar' }
+      );
 
       const afterShowReqs = window.__ghRequests.slice(reqStart);
       const loadReq = afterShowReqs.find((r) => r.path === '/route' && r.body && r.body.action === 'load');
@@ -1995,11 +2235,15 @@ async function main() {
 
       // Route popup must never show the single-pin Navigate button, and toggling related markers preserves inspection
       h.renderInfoWindow('100000076');
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => !document.getElementById('gh-popup-navigate-btn'),
+        { label: 'AppSample stale navigate button removed on route popup' }
+      );
       const noRouteNavBtn = hadCollectibleNavBtn && !document.getElementById('gh-popup-navigate-btn');
       const prevTypes = Array.isArray(h.store.getState().types) ? h.store.getState().types : [];
       h.store.setState({ types: [...new Set([...prevTypes, String(cols[0].type)])] });
-      await new Promise((r) => setTimeout(r, 60));
+      // negative settle: verify toggling related markers preserves route inspection
+      await new Promise((r) => setTimeout(r, 40));
 
       // Pressing M (SYNC_POSITION_ONLY) or minimap tick far from route keeps route view pinned (does not snap back to player)
       const setViewBeforeFar = window.__ghSetViewCalls.length;
@@ -2012,6 +2256,7 @@ async function main() {
         heading: 90,
         zoom_ratio_t: 0.5
       });
+      // negative settle: verify far SYNC_POSITION_ONLY while inspecting route does not call setView/panTo
       await new Promise((r) => setTimeout(r, 40));
       const noSnapOnFarM = (
         window.__ghSetViewCalls.length === setViewBeforeFar &&
@@ -2029,7 +2274,10 @@ async function main() {
           lng: anchorStop.lng + 20,
           heading: 0
         });
-        await new Promise((r) => setTimeout(r, 40));
+        await waitUntil(
+          () => window.__GH_BRIDGE__.isRouteInspecting() === false && window.__ghPanToCalls.length > panBeforeFar,
+          { label: 'AppSample smart re-attach on MINIMAP_POSITION near route anchor' }
+        );
       }
       const reattachedOk = (
         window.__GH_BRIDGE__.isRouteInspecting() === false &&
@@ -2042,7 +2290,10 @@ async function main() {
       const nextFound = new Set(h.store.getState().found);
       nextFound.add(String(cols[0].id));
       h.store.setState({ found: nextFound });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.slice(reqMarkStart).some((r) => r.path === '/route' && r.body && r.body.action === 'sync_marked'),
+        { label: 'AppSample /route sync_marked after store found update' }
+      );
       const syncMarkedReq = window.__ghRequests.slice(reqMarkStart).find((r) => r.path === '/route' && r.body && r.body.action === 'sync_marked');
       const markSyncOk = Boolean(
         syncMarkedReq &&
@@ -2054,7 +2305,10 @@ async function main() {
       const reqStopStart = window.__ghRequests.length;
       const applyBeforeStop = h.getApplyRoutesCalls();
       bar?.querySelector('.is-stop')?.click();
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.slice(reqStopStart).some((r) => r.path === '/route' && r.body && r.body.action === 'clear') && !document.getElementById('gh-route-bar') && h.store.getState().shownRouteId === null,
+        { label: 'AppSample route Stop button /route clear and native route close' }
+      );
       const stopClearReq = window.__ghRequests.slice(reqStopStart).find((r) => r.path === '/route' && r.body && r.body.action === 'clear');
       await window.__GH_BRIDGE__.syncNativeRoute?.();
       const reloadedAfterStop = window.__ghRequests.slice(reqStopStart).some((r) => r.path === '/route' && r.body && r.body.action === 'load');
@@ -2070,11 +2324,17 @@ async function main() {
       // Re-selecting reloads the route, and GH_CMD_ROUTE_CLEAR (Popup Stop) also closes the native AppSample route UI
       const reqHideStart = window.__ghRequests.length;
       h.store.setState({ shownRouteId: '100000076' });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.slice(reqHideStart).some((r) => r.path === '/route' && r.body && r.body.action === 'load') && Boolean(document.getElementById('gh-route-bar')),
+        { label: 'AppSample native route re-selected /route load and bar' }
+      );
       const reselectedLoad = window.__ghRequests.slice(reqHideStart).some((r) => r.path === '/route' && r.body && r.body.action === 'load');
       const applyBeforeCmdClear = h.getApplyRoutesCalls();
       window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'GH_CMD_ROUTE_CLEAR' }, window.location.origin);
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => h.store.getState().shownRouteId === null && h.getApplyRoutesCalls() > applyBeforeCmdClear && !document.getElementById('gh-route-bar') && !document.body.classList.contains('gh-appsample-native-route'),
+        { label: 'AppSample GH_CMD_ROUTE_CLEAR closes native route and bar' }
+      );
       const hideOk = Boolean(
         reselectedLoad &&
         h.store.getState().shownRouteId === null &&
@@ -2099,20 +2359,24 @@ async function main() {
     // =========================================================================
     // 2. Kongying v3 Offline Fixture Suite (b, c, e, f, g)
     // =========================================================================
-    await navigateAndLoad(KONGYING_URL);
+    await navigateAndLoad(KONGYING_URL, { waitBridge: true });
 
     const kyBootRes = await page.eval(`(async () => {
       const b = window.__GH_BRIDGE__;
       if (!b) return { ok: false, reason: 'missing __GH_BRIDGE__' };
       const ctx = b.getContext();
       const mapId = b.getCurrentMapId();
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(() => {
+        const p = window.__ghRequests.map((r) => r.path);
+        return p.includes('/calibrate_provider') && p.includes('/nearby_pins') && p.includes('/lan_pins');
+      }, { label: 'Kongying initial /calibrate_provider, /nearby_pins, /lan_pins' });
       const reqPaths = window.__ghRequests.map((r) => r.path);
       const calReq = window.__ghRequests.find((r) => r.path === '/calibrate_provider');
       const calAnchorCount = calReq?.body?.anchors?.length || 0;
       const calSwap = calReq?.body?.swap_lat_lng;
 
       // SYNC_POSITION_ONLY at canonical (1000, -500) -> expected Leaflet [2863.049838, -4598.8319915] (swap_lat_lng=true)
+      const setViewBefore = window.__ghSetViewCalls.length;
       window.__ghSendServerEvent({
         type: 'SYNC_POSITION_ONLY',
         map_id: 2,
@@ -2123,7 +2387,10 @@ async function main() {
         zoom_ratio_t: 0.5,
         has_world_coords: true
       });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghSetViewCalls.length > setViewBefore && Boolean(document.querySelector('#gh-player-marker-dom .gh-player-marker-wrap')),
+        { label: 'Kongying SYNC_POSITION_ONLY setView and DOM player marker' }
+      );
       const setView = window.__ghSetViewCalls[window.__ghSetViewCalls.length - 1] || null;
       const domMarker = document.getElementById('gh-player-marker-dom');
       const wrap = domMarker ? domMarker.querySelector('.gh-player-marker-wrap') : null;
@@ -2131,6 +2398,7 @@ async function main() {
       const cssRot = wrap ? wrap.style.getPropertyValue('--gh-rot').trim() : null;
 
       // LIVE_POSITION panTo
+      const panToBefore = window.__ghPanToCalls.length;
       window.__ghSendServerEvent({
         type: 'LIVE_POSITION',
         map_id: 2,
@@ -2139,7 +2407,10 @@ async function main() {
         heading: 120,
         camera_heading: 150
       });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghPanToCalls.length > panToBefore,
+        { label: 'Kongying LIVE_POSITION panTo' }
+      );
       const panTo = window.__ghPanToCalls[window.__ghPanToCalls.length - 1] || null;
       const cssDirLive = wrap ? wrap.style.getPropertyValue('--gh-dir').trim() : null;
       const cssRotLive = wrap ? wrap.style.getPropertyValue('--gh-rot').trim() : null;
@@ -2220,14 +2491,20 @@ async function main() {
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'kongying:1288', name: 'Chest', map_id: 2, lat: 243, lng: -155 }
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-target-lock-pill')?.classList.contains('is-visible')),
+        { label: 'Kongying lock pill visible for kongying:1288' }
+      );
       const pill = document.getElementById('gh-target-lock-pill');
       const lockedOwn = Boolean(pill && pill.classList.contains('is-visible'));
       window.__ghSendServerEvent({
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'appsample:301', name: 'Foreign', map_id: 2, lat: 0, lng: 0 }
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(pill && !pill.classList.contains('is-visible')),
+        { label: 'Kongying lock pill cleared on appsample:301' }
+      );
       const clearedForeign = Boolean(pill && !pill.classList.contains('is-visible'));
 
       // Ignored foreign/mismatched events
@@ -2237,7 +2514,8 @@ async function main() {
       window.__ghSendServerEvent({ type: 'NAV_MARK_PIN', pin_id: 'kongying:1288', action: 'mark', target_provider: 'appsample', _seq: 22 });
       window.__ghSendServerEvent({ type: 'NAV_MARK_PIN', pin_id: 'kongying:1288', action: 'mark', owner_tab_id: 'wrong_tab', _seq: 23 });
       window.__ghSendServerEvent({ type: 'GH_CMD_EXPORT_PINS', _seq: 24 });
-      await new Promise((r) => setTimeout(r, 120));
+      // negative settle: verify foreign/mismatched NAV_MARK_PIN and GH_CMD_EXPORT_PINS emit zero /action_feedback and leave marked_layers null
+      await new Promise((r) => setTimeout(r, 80));
       const ignoredOk = window.__ghRequests.filter((r) => r.path === '/action_feedback').length === beforeFb &&
         localStorage.getItem('marked_layers') === null;
 
@@ -2250,7 +2528,10 @@ async function main() {
         owner_tab_id: window.__GH_BRIDGE__.tabId,
         _seq: 25
       });
-      await new Promise((r) => setTimeout(r, 140));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 25),
+        { label: 'Kongying NAV_MARK_PIN mark seq=25 feedback' }
+      );
       const afterMarkRaw = localStorage.getItem('marked_layers');
       const afterMarkList = JSON.parse(afterMarkRaw || '[]').map(String);
       const fbMark = window.__ghRequests.filter((r) => r.path === '/action_feedback').slice(-1)[0] || null;
@@ -2264,7 +2545,10 @@ async function main() {
         owner_tab_id: window.__GH_BRIDGE__.tabId,
         _seq: 26
       });
-      await new Promise((r) => setTimeout(r, 140));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 26),
+        { label: 'Kongying NAV_MARK_PIN unmark seq=26 feedback' }
+      );
       const afterUnmarkRaw = localStorage.getItem('marked_layers');
       const afterUnmarkList = JSON.parse(afterUnmarkRaw || '[]').map(String);
       const fbUnmark = window.__ghRequests.filter((r) => r.path === '/action_feedback').slice(-1)[0] || null;
@@ -2286,7 +2570,10 @@ async function main() {
         owner_tab_id: window.__GH_BRIDGE__.tabId,
         _seq: 27
       });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 27),
+        { label: 'Kongying filter-off route NAV_MARK_PIN mark seq=27 feedback' }
+      );
       const filterOffMarkOk = JSON.parse(localStorage.getItem('marked_layers') || '[]').map(String).includes('1288') &&
         window.__ghRequests.filter((r) => r.path === '/action_feedback').slice(-1)[0]?.body?.status === 'ok';
       window.__ghSendServerEvent({
@@ -2298,7 +2585,10 @@ async function main() {
         owner_tab_id: window.__GH_BRIDGE__.tabId,
         _seq: 28
       });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghRequests.some((r) => r.path === '/action_feedback' && r.body?.seq === 28),
+        { label: 'Kongying filter-off route NAV_MARK_PIN unmark seq=28 feedback' }
+      );
       const filterOffUnmarkOk = !JSON.parse(localStorage.getItem('marked_layers') || '[]').map(String).includes('1288') &&
         window.__ghRequests.filter((r) => r.path === '/action_feedback').slice(-1)[0]?.body?.status === 'ok';
       h.mainStore.selected_item_list = prevItems;
@@ -2324,7 +2614,10 @@ async function main() {
         target_provider: 'kongying',
         target: { id: 'kongying:1288', name: 'Chest', map_id: 2, lat: canon.lat, lng: canon.lng, mode: 'auto', is_locked: false, is_route_stop: false }
       });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => Boolean(document.querySelector('#gh-target-reticle-dom .gh-target-reticle-wrap.is-auto')),
+        { label: 'Kongying auto target reticle DOM element' }
+      );
       const pane = h.map.getPane('ghTargetPane');
       const domEl = document.getElementById('gh-target-reticle-dom');
       const wrap = domEl ? domEl.querySelector('.gh-target-reticle-wrap') : null;
@@ -2343,7 +2636,10 @@ async function main() {
       // Map pan repositions DOM reticle via 'move' listener
       h.map.panTo([1321.0, -3604.0], { animate: false });
       h.map.emit('move');
-      await new Promise((r) => setTimeout(r, 30));
+      await waitUntil(
+        () => Boolean(domEl && domEl.style.transform && domEl.style.transform !== tfBefore),
+        { label: 'Kongying DOM target reticle repositioned on map move' }
+      );
       const tfAfter = domEl ? domEl.style.transform : '';
       const movedOk = Boolean(tfBefore && tfAfter && tfBefore !== tfAfter);
 
@@ -2352,7 +2648,10 @@ async function main() {
         type: 'TARGET_LOCK_UPDATED',
         locked_target: { id: 'kongying:1288', name: 'Chest', map_id: 2, lat: canon.lat, lng: canon.lng }
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(document.querySelector('#gh-target-reticle-dom .gh-target-reticle-wrap.is-locked')),
+        { label: 'Kongying locked target reticle' }
+      );
       const wrapLock = document.querySelector('#gh-target-reticle-dom .gh-target-reticle-wrap');
       const lockOk = Boolean(wrapLock && wrapLock.classList.contains('is-locked'));
 
@@ -2362,7 +2661,10 @@ async function main() {
         target_provider: 'kongying',
         target: { id: 'kongying:1288', name: 'Route Stop', map_id: 2, lat: canon.lat, lng: canon.lng, mode: 'route', is_locked: false, is_route_stop: true, accent: '#38bdf8' }
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(document.querySelector('#gh-target-reticle-dom .gh-target-reticle-wrap.is-route')),
+        { label: 'Kongying route target reticle' }
+      );
       const wrapRoute = document.querySelector('#gh-target-reticle-dom .gh-target-reticle-wrap');
       const routeOk = Boolean(
         wrapRoute &&
@@ -2376,7 +2678,10 @@ async function main() {
         target_provider: 'appsample',
         target: { id: 'appsample:301', name: 'Foreign', map_id: 2, lat: 0, lng: 0, mode: 'auto' }
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => !document.getElementById('gh-target-reticle-dom') && window.__GH_BRIDGE__.getActiveTarget() === null,
+        { label: 'Kongying target reticle cleared on foreign appsample target' }
+      );
       const clearedForeign = Boolean(!document.getElementById('gh-target-reticle-dom') && window.__GH_BRIDGE__.getActiveTarget() === null);
 
       return {
@@ -2397,6 +2702,7 @@ async function main() {
       // Foreign/mismatched ignored
       window.__ghSendServerEvent({ type: 'LAN_FOCUS_PIN', pin_id: 'appsample:301', map_id: 2, lat: canon.lat, lng: canon.lng });
       window.__ghSendServerEvent({ type: 'LAN_FOCUS_PIN', pin_id: 'kongying:1288', map_id: 2, lat: canon.lat, lng: canon.lng, target_provider: 'appsample' });
+      // negative settle: verify foreign/mismatched LAN_FOCUS_PIN does not call setView or open popup (focusPin delay is 25ms)
       await new Promise((r) => setTimeout(r, 80));
       const ignoredOk = window.__ghSetViewCalls.length === baseViews && !h.vm.popup_window_show;
 
@@ -2410,7 +2716,10 @@ async function main() {
         target_provider: 'kongying',
         owner_tab_id: window.__GH_BRIDGE__.tabId
       });
-      await new Promise((r) => setTimeout(r, 120));
+      await waitUntil(
+        () => window.__ghSetViewCalls.length > baseViews && h.vm.popup_window_show && document.getElementById('popup_window')?.getAttribute('data-marker-id') === '1288',
+        { label: 'Kongying LAN_FOCUS_PIN setView and popup_window 1288' }
+      );
       const lastView = window.__ghSetViewCalls[window.__ghSetViewCalls.length - 1];
       const expLl = CT.canonicalToLeaflet(tf, canon.lat, canon.lng);
       const viewOk = Boolean(lastView && Math.abs(lastView.lat - expLl[0]) < 1e-3 && Math.abs(lastView.lng - expLl[1]) < 1e-3);
@@ -2420,16 +2729,23 @@ async function main() {
       // LAN_SET_FLOOR: documented no-op when underground_show=false; binary toggle when underground_show=true
       h.setUndergroundShow(false);
       window.__ghSendServerEvent({ type: 'LAN_SET_FLOOR', floor_id: '10', target_provider: 'kongying', owner_tab_id: window.__GH_BRIDGE__.tabId });
+      // negative settle: verify LAN_SET_FLOOR is a no-op when underground_show is false
       await new Promise((r) => setTimeout(r, 40));
       const noopWhenHidden = h.vm.underground_opacity === false;
 
       h.setUndergroundShow(true);
       window.__ghSendServerEvent({ type: 'LAN_SET_FLOOR', floor_id: '10', target_provider: 'kongying', owner_tab_id: window.__GH_BRIDGE__.tabId });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => h.vm.underground_opacity === true,
+        { label: 'Kongying LAN_SET_FLOOR enables underground_opacity' }
+      );
       const ugOn = h.vm.underground_opacity === true;
 
       window.__ghSendServerEvent({ type: 'LAN_SET_FLOOR', floor_id: '0', target_provider: 'kongying', owner_tab_id: window.__GH_BRIDGE__.tabId });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => h.vm.underground_opacity === false,
+        { label: 'Kongying LAN_SET_FLOOR resets underground_opacity to surface' }
+      );
       const surfBack = h.vm.underground_opacity === false;
 
       return {
@@ -2463,7 +2779,10 @@ async function main() {
           { id: 'kongying:1193', kind: 'collectible', lat: -450, lng: 1050, collected: false }
         ]
       });
-      await new Promise((r) => setTimeout(r, 60));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-route-bar') && document.querySelector('#gh-tsp-route-svg .gh-route-leg')),
+        { label: 'Kongying ROUTE_UPDATED route bar and SVG' }
+      );
       const leg = document.querySelector('#gh-tsp-route-svg .gh-route-leg');
       const fromParts = leg ? leg.getAttribute('data-leaflet-from').split(',').map(Number) : [];
       const toParts = leg ? leg.getAttribute('data-leaflet-to').split(',').map(Number) : [];
@@ -2477,24 +2796,36 @@ async function main() {
       // Area switch to Chasm UG (map 9) clears SVG; switching back to Mondstadt (map 2) redraws
       h.setAreaCode('A:LY:CENGYAN_UG');
       window.__GH_BRIDGE__.syncRouteOverlay();
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => !document.getElementById('gh-tsp-route-svg'),
+        { label: 'Kongying route SVG cleared on Chasm UG area switch' }
+      );
       const clearedOnAreaSwitch = !document.getElementById('gh-tsp-route-svg');
       h.setAreaCode('A:MD:MENGDE');
       window.__GH_BRIDGE__.syncRouteOverlay();
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(document.querySelector('#gh-tsp-route-svg .gh-route-leg')),
+        { label: 'Kongying route SVG redrawn on Mondstadt area return' }
+      );
       const redrawnOnAreaReturn = Boolean(document.querySelector('#gh-tsp-route-svg .gh-route-leg'));
 
       // LANGUAGE_UPDATED VI <-> EN while route bar, lock pill & recenter btn are visible
       window.__ghSendServerEvent({ type: 'TARGET_LOCK_UPDATED', locked_target: { id: 'kongying:1288', name: 'Chest', map_id: 2, lat: -500, lng: 1000 } });
       window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'vi' });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => window.__GH_BRIDGE__.getLanguage() === 'vi' && Boolean(document.querySelector('#gh-target-lock-pill button')),
+        { label: 'Kongying lock pill and language switched to vi' }
+      );
       const langViOk = Boolean(
         document.getElementById('gh-route-bar')?.textContent.includes('Xem tuyến') &&
         document.getElementById('gh-recenter-btn')?.textContent.includes('Bám lại vị trí') &&
         document.querySelector('#gh-target-lock-pill button')?.textContent === 'Hủy'
       );
       window.__ghSendServerEvent({ type: 'LANGUAGE_UPDATED', language: 'en' });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => window.__GH_BRIDGE__.getLanguage() === 'en',
+        { label: 'Kongying language switched to en' }
+      );
       const langEnOk = Boolean(
         document.getElementById('gh-route-bar')?.textContent.includes('View Route') &&
         document.getElementById('gh-recenter-btn')?.textContent.includes('Re-center') &&
@@ -2505,11 +2836,17 @@ async function main() {
       window.__ghMockRouteExportDoc = { filename: 'ky_route.ghroute.json', doc: { schema: 1, title: 'KY Route' } };
       const dlStart = window.__ghDownloads.length;
       window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_EXPORT' });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghDownloads.length > dlStart,
+        { label: 'Kongying GH_CMD_ROUTE_EXPORT download' }
+      );
       const exportOk = window.__ghDownloads.length > dlStart && window.__ghDownloads[window.__ghDownloads.length - 1].filename === 'ky_route.ghroute.json';
 
       window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_CLEAR' });
-      await new Promise((r) => setTimeout(r, 50));
+      await waitUntil(
+        () => !document.getElementById('gh-route-bar') && !document.getElementById('gh-tsp-route-svg'),
+        { label: 'Kongying GH_CMD_ROUTE_CLEAR' }
+      );
       const clearOk = !document.getElementById('gh-route-bar') && !document.getElementById('gh-tsp-route-svg');
 
       window.__ghMockRouteState = {
@@ -2525,17 +2862,30 @@ async function main() {
         active_stops: [{ id: 'kongying:1288', kind: 'collectible', lat: -500, lng: 1000, collected: false }]
       };
       window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_IMPORT', fit: true });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-route-bar')?.textContent.includes('KY Reimported')),
+        { label: 'Kongying GH_CMD_ROUTE_IMPORT route bar KY Reimported' }
+      );
       const importOk = Boolean(document.getElementById('gh-route-bar')?.textContent.includes('KY Reimported'));
       window.__ghSendServerEvent({ type: 'GH_CMD_ROUTE_CLEAR' });
+      await waitUntil(
+        () => !document.getElementById('gh-route-bar'),
+        { label: 'Kongying route bar cleared after reimport cleanup' }
+      );
       window.__ghMockRouteState = { ok: true, active: false };
 
       // DIAGNOSTIC_CAPTURED modal + Escape close
       window.__ghSendServerEvent({ type: 'DIAGNOSTIC_CAPTURED', folder_name: 'diag_ky_001', has_world_coords: false, reason: 'Low landmarks' });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => document.getElementById('gh-diag-note-modal')?.getAttribute('data-folder') === 'diag_ky_001',
+        { label: 'Kongying diagnostic modal diag_ky_001' }
+      );
       const diagShown = Boolean(document.getElementById('gh-diag-note-modal')?.getAttribute('data-folder') === 'diag_ky_001');
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => !document.getElementById('gh-diag-note-modal'),
+        { label: 'Kongying diagnostic modal closed on Escape' }
+      );
       const diagEscClosed = !document.getElementById('gh-diag-note-modal');
 
       return {
@@ -2558,11 +2908,18 @@ async function main() {
       const nbStart = window.__ghRequests.length;
       const origItems = h.mainStore.selected_item_list;
       h.setSelectedItems([{ id: 16, name: '华丽的宝箱' }]);
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghRequests.slice(nbStart).some((r) => r.path === '/nearby_pins'),
+        { label: 'Kongying Pinia $subscribe /nearby_pins request' }
+      );
       const subNbReq = window.__ghRequests.slice(nbStart).find((r) => r.path === '/nearby_pins');
       const subscribeOk = Boolean(subNbReq && subNbReq.body && subNbReq.body.filter_changed === true);
+      const nbRestoreStart = window.__ghRequests.length;
       h.setSelectedItems(origItems);
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => window.__ghRequests.slice(nbRestoreStart).some((r) => r.path === '/nearby_pins'),
+        { label: 'Kongying /nearby_pins after restoring origItems' }
+      );
 
       // 3. Active route sync_marked on localStorage marked_layers change + storage event
       window.__ghSendServerEvent({
@@ -2581,11 +2938,17 @@ async function main() {
           { id: 'kongying:1193', kind: 'collectible', lat: -450, lng: 1050, collected: false }
         ]
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => Boolean(document.getElementById('gh-route-bar')?.textContent.includes('KY Sync Marked Route')),
+        { label: 'Kongying KY Sync Marked Route bar rendered' }
+      );
       const rtStart = window.__ghRequests.length;
       localStorage.setItem('marked_layers', JSON.stringify([1288]));
       window.dispatchEvent(new StorageEvent('storage', { key: 'marked_layers', newValue: '[1288]' }));
-      await new Promise((r) => setTimeout(r, 80));
+      await waitUntil(
+        () => window.__ghRequests.slice(rtStart).some((r) => r.path === '/route' && r.body && r.body.action === 'sync_marked'),
+        { label: 'Kongying /route sync_marked after marked_layers storage event' }
+      );
       const syncMarkedReq = window.__ghRequests.slice(rtStart).find((r) => r.path === '/route' && r.body && r.body.action === 'sync_marked');
       const syncMarkedOk = Boolean(
         syncMarkedReq &&
@@ -2595,7 +2958,10 @@ async function main() {
       );
       localStorage.removeItem('marked_layers');
       window.__ghSendServerEvent({ type: 'ROUTE_UPDATED', active: false });
-      await new Promise((r) => setTimeout(r, 30));
+      await waitUntil(
+        () => !document.getElementById('gh-route-bar'),
+        { label: 'Kongying route bar cleared after sync_marked test' }
+      );
 
       // 4. getOpenPopupPin reads extra.underground.is_underground (hiddenFlag === 0)
       const extraUgLayer = {
@@ -2615,7 +2981,10 @@ async function main() {
       };
       h.bxLayers.push(extraUgLayer);
       h.openPopupForMarker('99551');
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(
+        () => document.getElementById('gh-popup-navigate-btn')?._ghPin?.id === 'kongying:99551',
+        { label: 'Kongying popup navigate button for underground pin 99551' }
+      );
       const navBtn = document.getElementById('gh-popup-navigate-btn');
       const ugPopupPin = navBtn && navBtn._ghPin ? navBtn._ghPin : null;
       const ugPopupOk = Boolean(
@@ -2657,7 +3026,10 @@ async function main() {
         });
         const lanBefore = window.__ghRequests.length;
         window.__ghSendServerEvent({ type: 'SYNC_POSITION_ONLY', map_id: 2, lat: -490, lng: 1010, heading: 0, zoom_ratio_t: 0.5 });
-        await new Promise((r) => setTimeout(r, 120));
+        await waitUntil(
+          () => window.__ghRequests.slice(lanBefore).some((r) => r.path === '/lan_pins'),
+          { label: 'Kongying /lan_pins after SYNC_POSITION_ONLY with >2000 markers' }
+        );
         const lanAfter = window.__ghRequests.slice(lanBefore).filter((r) => r.path === '/lan_pins').slice(-1)[0]?.body;
         const pinIds = Array.isArray(lanAfter?.pins) ? lanAfter.pins.map((p) => p[0]) : [];
         capOk = Boolean(lanAfter && pinIds.length === 2000 && pinIds.includes('kongying:799999'));
@@ -2677,7 +3049,10 @@ async function main() {
       try {
         const lanIconStart = window.__ghRequests.length;
         window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'GH_CMD_REFRESH_PINS' }, window.location.origin);
-        await new Promise((r) => setTimeout(r, 100));
+        await waitUntil(
+          () => window.__ghRequests.slice(lanIconStart).some((r) => r.path === '/lan_pins'),
+          { label: 'Kongying /lan_pins after GH_CMD_REFRESH_PINS' }
+        );
         const lanIconReq = window.__ghRequests.slice(lanIconStart).filter((r) => r.path === '/lan_pins').slice(-1)[0]?.body;
         const iconUrls = Array.isArray(lanIconReq?.icon_urls) ? lanIconReq.icon_urls : [];
         const kyRow = Array.isArray(lanIconReq?.pins) ? lanIconReq.pins.find((r) => r[0] === 'kongying:888001') : null;
@@ -2701,7 +3076,8 @@ async function main() {
     // =========================================================================
     // 3. HoYoLAB Isolation Suite (d)
     // =========================================================================
-    await navigateAndLoad(HOYOLAB_URL);
+    // negative settle: verify HoYoLAB early-exit does not inject bridge/styles asynchronously
+    await navigateAndLoad(HOYOLAB_URL, { settleMs: 50 });
 
     const hlRes = await page.eval(`(() => {
       return {
