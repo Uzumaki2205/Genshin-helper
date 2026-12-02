@@ -47,13 +47,39 @@ atexit.register(_atexit_cleanup)
 
 
 def allocate_free_port(host: str = "127.0.0.1") -> int:
-    """Allocates an ephemeral unused TCP port, never returning 8765 or 8766."""
-    for _ in range(32):
+    """Allocates an ephemeral unused TCP port, never returning 8765 or 8766.
+
+    When GH_BLACKBOX_PORT_MOD > 1 and GH_BLACKBOX_PORT_REM are set, prefers a
+    port matching `port % mod == rem` so parallel workers stay in disjoint port
+    residue classes even for short-lived unbound ports.
+    """
+    port_mod = 0
+    port_rem = 0
+    raw_mod = os.environ.get("GH_BLACKBOX_PORT_MOD", "").strip()
+    raw_rem = os.environ.get("GH_BLACKBOX_PORT_REM", "").strip()
+    if raw_mod:
+        try:
+            parsed_mod = int(raw_mod)
+            parsed_rem = int(raw_rem) if raw_rem else 0
+            if parsed_mod > 1:
+                port_mod = parsed_mod
+                port_rem = parsed_rem % parsed_mod
+        except ValueError:
+            port_mod = 0
+
+    max_attempts = max(64, port_mod * 16) if port_mod > 1 else 32
+    fallback_port: Optional[int] = None
+    for _ in range(max_attempts):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind((host, 0))
             port = int(sock.getsockname()[1])
-        if port not in FORBIDDEN_DEFAULT_PORTS:
+        if port in FORBIDDEN_DEFAULT_PORTS:
+            continue
+        if port_mod <= 1 or (port % port_mod) == port_rem:
             return port
+        fallback_port = port
+    if fallback_port is not None:
+        return fallback_port
     raise RuntimeError("Unable to allocate an ephemeral non-default port")
 
 
@@ -466,6 +492,7 @@ class BackendSandbox:
     ) -> Dict[str, str]:
         env = os.environ.copy()
         env.pop("GENSHIN_HELPER_DEV_ROOT", None)
+        env.pop("CARGO_MANIFEST_DIR", None)
         env["APPDATA"] = str(self.appdata)
         env["LOCALAPPDATA"] = str(self.localappdata)
         env["GENSHIN_HELPER_DATA_DIR"] = str(self.data_dir)
