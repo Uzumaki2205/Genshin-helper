@@ -82,6 +82,15 @@ const PHASE_PEAK_MIN_PSR: f64 = 4.8;
 const PHASE_PEAK_MIN_RATIO: f64 = 1.35;
 const PHASE_PEAK_EXCLUSION_RADIUS: usize = 5;
 
+const PAIMON_LESS_MIN_BORDER_COH: f64 = 0.55;
+const PAIMON_LESS_MIN_CYAN_FRAC: f64 = 0.05;
+const PAIMON_LESS_MAX_CYAN_FRAC: f64 = 0.40;
+const PAIMON_LESS_MIN_ARROW_CONF: f64 = 0.60;
+const PAIMON_LESS_MIN_STREAK: u8 = 5;
+const PAIMON_LESS_MIN_DURATION_S: f64 = 0.25;
+const PAIMON_MISSING_ALT_PROBE_INITIAL: u32 = 2;
+const PAIMON_MISSING_ALT_PROBE_PERIOD: u32 = 6;
+
 #[derive(Debug, Clone, Copy)]
 struct PhaseCorrelatePeak {
     dx: f64,
@@ -1827,6 +1836,9 @@ pub struct HybridMinimapTracker {
     paimon_last_xy_1080: Option<(i32, i32, bool, bool)>,
     paimon_check_tick: usize,
     paimon_bootstrap_streak: usize,
+    paimon_missing_streak: u32,
+    paimon_hidden_live_streak: u8,
+    paimon_hidden_live_since_ts: Option<f64>,
     layout_cache: HashMap<(u32, u32, bool), UiLayout>,
     hud_frame_size: Option<(u32, u32, bool)>,
     active_gamepad_hud: bool,
@@ -1976,6 +1988,9 @@ impl HybridMinimapTracker {
             paimon_last_xy_1080: None,
             paimon_check_tick: 0,
             paimon_bootstrap_streak: 0,
+            paimon_missing_streak: 0,
+            paimon_hidden_live_streak: 0,
+            paimon_hidden_live_since_ts: None,
             layout_cache: HashMap::new(),
             hud_frame_size: None,
             active_gamepad_hud: false,
@@ -2671,6 +2686,23 @@ impl HybridMinimapTracker {
         }
     }
 
+    /// Detects a genuine active circular minimap when the Paimon Esc badge is absent
+    /// (e.g., story quests where Paimon herself is the playable character).
+    /// Cheap cyan-center pre-filter runs first so menus/cutscenes/synthetic grayscale
+    /// minimaps exit immediately without polar arrow correlation.
+    fn is_live_minimap_without_paimon(&self, mm_bgr: ArrayView3<'_, u8>) -> bool {
+        let cyan_frac = Self::center_cyan_arrow_frac(mm_bgr);
+        if !(PAIMON_LESS_MIN_CYAN_FRAC..=PAIMON_LESS_MAX_CYAN_FRAC).contains(&cyan_frac) {
+            return false;
+        }
+        let (border_ok, coh) = self.gate.check_border_stateless(mm_bgr);
+        if !border_ok || coh < PAIMON_LESS_MIN_BORDER_COH {
+            return false;
+        }
+        let arrow = extract_player_arrow_360(mm_bgr);
+        arrow.heading_deg.is_some() && arrow.confidence >= PAIMON_LESS_MIN_ARROW_CONF
+    }
+
     fn compute_pivot_offset_frac(
         is_gp: bool,
         scale_ui: f64,
@@ -2840,6 +2872,9 @@ impl HybridMinimapTracker {
         self.cal_dy_px = 0;
         self.cal_locked = false;
         self.alt_layout_gate_streak = 0;
+        self.paimon_missing_streak = 0;
+        self.paimon_hidden_live_streak = 0;
+        self.paimon_hidden_live_since_ts = None;
         self.gate.reset_keyframe();
         self.clear_phase_keyframe();
         self.cone_sector_ref = None;
@@ -3021,6 +3056,10 @@ impl HybridMinimapTracker {
             // Keep the 2.5s post-M-Map floor grace anchored to when M-Map + fade-out actually closes.
             self.map_m_floor_grace_until_ts = Some(ts + 2.5);
         }
+        if reason != "paimon_hidden" {
+            self.paimon_hidden_live_streak = 0;
+            self.paimon_hidden_live_since_ts = None;
+        }
         self.sift_interframe_budget = 0;
         self.stationary_settled = true;
         self.cone_sector_ref = None;
@@ -3056,6 +3095,8 @@ impl HybridMinimapTracker {
         self.just_resumed_from_pause = true;
         self.resume_frames_left = 10;
         self.sift_interframe_budget = 0;
+        self.paimon_hidden_live_streak = 0;
+        self.paimon_hidden_live_since_ts = None;
         self.stationary_settled = true;
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
@@ -6494,33 +6535,50 @@ impl HybridMinimapTracker {
 
         // Case A (post-bootstrap): auto-detect Desktop <-> Gamepad HUD switches from Paimon ROI.
         if self.has_paimon_tpl && p_score < self.config.paimon_thresh {
-            let alt_gp = !cur_gp;
-            if let Ok(lay_alt) = self.get_layout(frame_w, frame_h, alt_gp)
-                && lay_alt.minimap_rect.x >= 0
-                && lay_alt.minimap_rect.y >= 0
-                && (lay_alt.minimap_rect.x + lay_alt.minimap_rect.width) <= hud_hw as i32
-                && (lay_alt.minimap_rect.y + lay_alt.minimap_rect.height) <= hud_hh as i32
-            {
-                let alt_res = self.check_paimon_for_mode(hud_view, &lay_alt, alt_gp, false);
-                let lim_x = (45.0 * lay_alt.scale_ui).round_ties_even() as i32;
-                let lim_y = (25.0 * lay_alt.scale_ui).round_ties_even() as i32;
-                let pos_ok = alt_res.phys_xy.is_some_and(|(ax, ay)| {
-                    (ax - lay_alt.paimon_rect.x).abs() <= lim_x
-                        && (ay - lay_alt.paimon_rect.y).abs() <= lim_y
-                });
-                if alt_res.score >= self.config.paimon_thresh.max(0.62)
-                    && alt_res.score >= p_score + 0.12
-                    && pos_ok
+            let should_probe_alt = self.paimon_missing_streak < PAIMON_MISSING_ALT_PROBE_INITIAL
+                || self
+                    .paimon_missing_streak
+                    .is_multiple_of(PAIMON_MISSING_ALT_PROBE_PERIOD);
+            if should_probe_alt {
+                let alt_gp = !cur_gp;
+                if let Ok(lay_alt) = self.get_layout(frame_w, frame_h, alt_gp)
+                    && lay_alt.minimap_rect.x >= 0
+                    && lay_alt.minimap_rect.y >= 0
+                    && (lay_alt.minimap_rect.x + lay_alt.minimap_rect.width) <= hud_hw as i32
+                    && (lay_alt.minimap_rect.y + lay_alt.minimap_rect.height) <= hud_hh as i32
                 {
-                    self.reset_layout_tracking_state(frame_w, frame_h, alt_gp);
-                    self.paimon_last_xy_1080 =
-                        alt_res.sc_meta.map(|(lx, ly, um)| (lx, ly, alt_gp, um));
-                    cur_gp = alt_gp;
-                    lay = lay_alt;
-                    p_score = alt_res.score;
-                    paimon_phys_xy = alt_res.phys_xy;
+                    let alt_res = self.check_paimon_for_mode(hud_view, &lay_alt, alt_gp, false);
+                    let lim_x = (45.0 * lay_alt.scale_ui).round_ties_even() as i32;
+                    let lim_y = (25.0 * lay_alt.scale_ui).round_ties_even() as i32;
+                    let pos_ok = alt_res.phys_xy.is_some_and(|(ax, ay)| {
+                        (ax - lay_alt.paimon_rect.x).abs() <= lim_x
+                            && (ay - lay_alt.paimon_rect.y).abs() <= lim_y
+                    });
+                    if alt_res.score >= self.config.paimon_thresh.max(0.62)
+                        && alt_res.score >= p_score + 0.12
+                        && pos_ok
+                    {
+                        self.reset_layout_tracking_state(frame_w, frame_h, alt_gp);
+                        self.paimon_last_xy_1080 =
+                            alt_res.sc_meta.map(|(lx, ly, um)| (lx, ly, alt_gp, um));
+                        cur_gp = alt_gp;
+                        lay = lay_alt;
+                        p_score = alt_res.score;
+                        paimon_phys_xy = alt_res.phys_xy;
+                    }
                 }
             }
+            if p_score >= self.config.paimon_thresh {
+                self.paimon_missing_streak = 0;
+                self.paimon_hidden_live_streak = 0;
+                self.paimon_hidden_live_since_ts = None;
+            } else {
+                self.paimon_missing_streak = self.paimon_missing_streak.saturating_add(1);
+            }
+        } else {
+            self.paimon_missing_streak = 0;
+            self.paimon_hidden_live_streak = 0;
+            self.paimon_hidden_live_since_ts = None;
         }
 
         if self.has_paimon_tpl
@@ -6565,13 +6623,34 @@ impl HybridMinimapTracker {
         let (mm_gray_opt, mm_bgr_opt) = crop_frame_view_gray_and_bgr(hud_view, cx, cy, mw, mh);
 
         if self.has_paimon_tpl && p_score < self.config.paimon_thresh {
-            if let Some(mg) = mm_gray_opt.as_ref()
-                && is_strided_blank_or_flash_gray(mg.view())
-            {
+            let is_blank = mm_gray_opt
+                .as_ref()
+                .is_some_and(|mg| is_strided_blank_or_flash_gray(mg.view()));
+            if is_blank {
                 self.long_pause_pending = true;
                 self.relocate_tier2_left = 2;
+                self.paimon_hidden_live_streak = 0;
+                self.paimon_hidden_live_since_ts = None;
+                return self.pause(Some(ts), "paimon_hidden", p_score);
             }
-            return self.pause(Some(ts), "paimon_hidden", p_score);
+            let live_mm = mm_bgr_opt
+                .as_ref()
+                .is_some_and(|bgr| self.is_live_minimap_without_paimon(bgr.view()));
+            if live_mm {
+                let since = *self.paimon_hidden_live_since_ts.get_or_insert(ts);
+                self.paimon_hidden_live_streak = self.paimon_hidden_live_streak.saturating_add(1);
+                if self.paimon_hidden_live_streak < PAIMON_LESS_MIN_STREAK
+                    || (ts - since) < PAIMON_LESS_MIN_DURATION_S
+                {
+                    return self.pause(Some(ts), "paimon_hidden", p_score);
+                }
+                // Sustained genuine minimap without Paimon icon (e.g., playable-Paimon quest UI):
+                // fall through to step_core instead of staying stuck in paimon_pause.
+            } else {
+                self.paimon_hidden_live_streak = 0;
+                self.paimon_hidden_live_since_ts = None;
+                return self.pause(Some(ts), "paimon_hidden", p_score);
+            }
         }
 
         let mut pose = self.step_core(
@@ -11401,5 +11480,182 @@ mod tests {
         assert_eq!(tracker_sync.fsm.map_id, Some(7));
         let err = (pose.world_x.unwrap() - wx).hypot(pose.world_y.unwrap() - wy);
         assert!(err <= 30.0, "Map 7 recovered pose error too large: {err}");
+    }
+
+    #[test]
+    fn paimon_less_live_minimap_resumes_after_hysteresis_and_pauses_on_cutscene() {
+        use crate::ops::{Point2i, morph::draw_filled_convex_poly_u8};
+
+        let tmp = TempDirGuard::new("gh_mt_paimon_less");
+        let paimon_path = tmp.0.join("paimon_tpl.npz");
+
+        let mut canvas = Array2::<u8>::zeros((1024, 1024));
+        let mut st = 0x5555_1234_9999_0001u64;
+        let mut next = || {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            st >> 32
+        };
+        for y in 0..1024 {
+            for x in 0..1024 {
+                let xf = x as f64;
+                let yf = y as f64;
+                let v = 115.0
+                    + 35.0 * (xf * 0.17).sin() * (yf * 0.13).cos()
+                    + 30.0 * (xf * 0.31 - yf * 0.27).cos()
+                    + 25.0 * ((xf * 0.07).sin() + (yf * 0.09).cos());
+                canvas[[y, x]] = v.clamp(20.0, 230.0) as u8;
+            }
+        }
+        for _ in 0..1800 {
+            let cx = (next() % 980 + 22) as i32;
+            let cy = (next() % 980 + 22) as i32;
+            let r = (next() % 4 + 1) as i32;
+            let col = if (next() & 1) == 0 {
+                (next() % 40 + 200) as u8
+            } else {
+                (next() % 40 + 15) as u8
+            };
+            draw_filled_circle_u8(&mut canvas, cx, cy, r, col);
+        }
+
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            2,
+            Arc::new(TerrainRaster {
+                gray: canvas,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = LruTerrainTileCache::from_config(TileCacheConfig {
+            max_tiles: 16,
+            tile_size: 256,
+            npz_path: None,
+            use_default_npz: false,
+            disk_cache_dir: Some(tmp.0.join("tiles")),
+            terrain_data: terrain,
+            tile_provider: None,
+            async_fetch: false,
+        })
+        .unwrap();
+
+        let mut tracker = HybridMinimapTracker::new(
+            Arc::new(cache),
+            MinimapTrackerConfig::production_defaults(),
+        )
+        .unwrap()
+        .with_paimon_cache_path(paimon_path);
+
+        let (badge, _) = make_synthetic_badge_bgr_and_mask();
+        let lay = compute_ui_layout(1920, 1080, false).unwrap();
+        let mut t = 10.0;
+        let wx0 = 1024.0;
+        let wy0 = 1024.0;
+        tracker
+            .set_map_m_anchor(2, wx0, wy0, false, None, "G", Some(t))
+            .unwrap();
+
+        let hud_w = (lay.minimap_rect.x + lay.minimap_rect.width + 48) as usize;
+        let hud_h = (lay.minimap_rect.y + lay.minimap_rect.height + 28) as usize;
+
+        let paint_hud = |tr: &HybridMinimapTracker, step: usize, with_paimon: bool, with_arrow: bool| {
+            let (patch_opt, _) = tr.tile_cache.extract_local_patch(
+                2,
+                wx0 + step as f64 * 4.0,
+                wy0 + step as f64 * 3.0,
+                180.0,
+                218.0 / 360.0,
+            );
+            let mm_sq = resize_u8(patch_opt.unwrap().view(), 218, 218, Interpolation::Linear).unwrap();
+            let mut mm_bgr = make_circular_minimap_from_gray(mm_sq.view());
+            if with_arrow {
+                let c = 109.0f64;
+                let nose = Point2i {
+                    x: c.round() as i32,
+                    y: (c - 13.0).round() as i32,
+                };
+                let w_left = Point2i {
+                    x: (c - 8.5).round() as i32,
+                    y: (c + 9.0).round() as i32,
+                };
+                let notch = Point2i {
+                    x: c.round() as i32,
+                    y: (c + 4.0).round() as i32,
+                };
+                let w_right = Point2i {
+                    x: (c + 8.5).round() as i32,
+                    y: (c + 9.0).round() as i32,
+                };
+                let mut mask = Array2::<u8>::zeros((218, 218));
+                draw_filled_convex_poly_u8(&mut mask, &[nose, w_left, notch], 255);
+                draw_filled_convex_poly_u8(&mut mask, &[nose, notch, w_right], 255);
+                for y in 0..218 {
+                    for x in 0..218 {
+                        if mask[[y, x]] > 0 {
+                            mm_bgr[[y, x, 0]] = 255;
+                            mm_bgr[[y, x, 1]] = 240;
+                            mm_bgr[[y, x, 2]] = 0;
+                        }
+                    }
+                }
+            }
+            let mut hud = Array3::<u8>::from_elem((hud_h, hud_w, 3), 24);
+            let mx = lay.minimap_rect.x as usize;
+            let my = lay.minimap_rect.y as usize;
+            hud.slice_mut(s![my..my + 218, mx..mx + 218, ..]).assign(&mm_bgr);
+            if with_paimon {
+                let px = lay.paimon_rect.x as usize;
+                let py = lay.paimon_rect.y as usize;
+                hud.slice_mut(s![py..py + 77, px..px + 68, ..]).assign(&badge);
+            }
+            hud
+        };
+
+        // 1. Bootstrap Paimon cleanly with normal HUD.
+        for i in 1..=5 {
+            t += 0.2;
+            let hud = paint_hud(&tracker, i, true, true);
+            let pose = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+            assert_eq!(pose.state, TrackerState::Tracking);
+        }
+        assert!(tracker.has_paimon_tpl());
+
+        // 2. Remove Paimon badge while keeping circular minimap + cyan arrow (playable-Paimon quest UI).
+        // Frames 1..=5 (0.00..=0.24s) hold paimon_pause; frame 6 (>=5 frames & >=0.25s) resumes tracking.
+        for f in 1..=5 {
+            t += 0.06;
+            let hud = paint_hud(&tracker, 5 + f, false, true);
+            let pose = tracker
+                .step_from_hud_array3(Some(hud.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+            assert_eq!(pose.match_method, "paimon_pause", "frame {f} should hold");
+        }
+        t += 0.06;
+        let hud_resume = paint_hud(&tracker, 11, false, true);
+        let resume_pose = tracker
+            .step_from_hud_array3(Some(hud_resume.view()), 1920, 1080, Some(t), false, None)
+            .unwrap();
+        assert_eq!(resume_pose.state, TrackerState::Tracking);
+        assert_ne!(resume_pose.match_method, "paimon_pause");
+        assert!(resume_pose.should_broadcast_web);
+
+        // 3. Blank/black HUD frame (cutscene/loading) pauses immediately on frame 1.
+        t += 0.06;
+        let hud_blank = Array3::<u8>::zeros((hud_h, hud_w, 3));
+        let cutscene_pose = tracker
+            .step_from_hud_array3(Some(hud_blank.view()), 1920, 1080, Some(t), false, None)
+            .unwrap();
+        assert_eq!(cutscene_pose.match_method, "paimon_pause");
+
+        // 4. Circular minimap WITHOUT cyan player arrow and without Paimon stays paused.
+        for f in 1..=8 {
+            t += 0.06;
+            let hud_no_arrow = paint_hud(&tracker, 11 + f, false, false);
+            let pose = tracker
+                .step_from_hud_array3(Some(hud_no_arrow.view()), 1920, 1080, Some(t), false, None)
+                .unwrap();
+            assert_eq!(pose.match_method, "paimon_pause", "no-arrow frame {f} must stay paused");
+        }
     }
 }

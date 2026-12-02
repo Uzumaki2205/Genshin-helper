@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 pub const MINIMAP_TICK_S: f64 = 1.0 / 60.0;
+pub const MINIMAP_PAUSED_TICK_S: f64 = 0.050;
 /// Tick period while the M-Map is open with route or single-pin guidance (60 fps target).
 pub const MMAP_GUIDE_TICK_S: f64 = 1.0 / 60.0;
 /// With nothing to point at for this long, the M-Map overlay shows the text banner instead
@@ -40,6 +41,18 @@ const MMAP_FALLBACK_GAP: Duration = Duration::from_millis(300);
 pub const MINIMAP_FULL_STEP_S: f64 = 0.05;
 pub const WINDOW_LOOKUP_CACHE_S: f64 = 0.25;
 pub const HDR_CLIP_STREAK_WARN: usize = 8;
+
+#[inline]
+fn minimap_loop_target_interval_s(
+    session_rec_active: bool,
+    paused_minimap_streak: usize,
+) -> f64 {
+    if !session_rec_active && paused_minimap_streak >= 3 {
+        MINIMAP_PAUSED_TICK_S
+    } else {
+        MINIMAP_TICK_S
+    }
+}
 
 #[inline]
 fn angle_diff_deg(a: Option<f64>, b: Option<f64>) -> f64 {
@@ -1892,6 +1905,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
     let mut window_attached = false;
     let mut was_game_fg = false;
     let mut was_paused_or_cutscene = false;
+    let mut paused_minimap_streak: usize = 0;
     let mut last_res: Option<(i32, i32)> = None;
     let mut uipi_checked_hwnd: Option<isize> = None;
     let mut last_full_step_mono: Option<Instant> = None;
@@ -1938,6 +1952,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 .unwrap_or_else(|e| e.into_inner())
                 .reset();
             rt.reset_bcast_and_verify();
+            paused_minimap_streak = 0;
             uipi_checked_hwnd = None;
             state.pause_minimap_tracker("standby");
             rt.hide_nav_hud(&state, true);
@@ -1998,6 +2013,7 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
                 .unwrap_or_else(|e| e.into_inner())
                 .reset();
             rt.reset_bcast_and_verify();
+            paused_minimap_streak = 0;
             state.pause_minimap_tracker("window_lost");
             rt.hide_nav_hud(&state, true);
             state.hide_radar();
@@ -2407,6 +2423,13 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             session_rec_active,
             enable_ui_side_effects: true,
         };
+        let tick_is_paused_minimap = matches!(tick_out.mode, TickMode::Minimap | TickMode::MinimapFast)
+            && tick_out.pose.as_ref().is_some_and(|p| {
+                matches!(
+                    p.match_method.as_str(),
+                    "gate_rejected" | "gate_hold" | "paimon_pause" | "loading_pause" | "paused"
+                )
+            });
         let cap_path_for_perf = tick_out.session_capture_path;
         let _ = apply_tick_output(
             &state,
@@ -2417,6 +2440,11 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
             locate_res,
             &mut hide_mmap_overlay,
         );
+        if tick_is_paused_minimap {
+            paused_minimap_streak = paused_minimap_streak.saturating_add(1);
+        } else {
+            paused_minimap_streak = 0;
+        }
         state.diag_perf.record_tick(
             tick_start.elapsed().as_secs_f64() * 1000.0,
             state.start_instant.elapsed().as_millis() as u64,
@@ -2483,8 +2511,9 @@ pub async fn run_tracking_loop(state: Arc<AppState>, mut shutdown_rx: watch::Rec
         } else if cur_state == MapState::Settling {
             Duration::from_millis(25)
         } else if live_minimap {
+            let target_s = minimap_loop_target_interval_s(session_rec_active, paused_minimap_streak);
             let elapsed = tick_start.elapsed().as_secs_f64();
-            let rem = MINIMAP_TICK_S - elapsed;
+            let rem = target_s - elapsed;
             if rem > 0.001 {
                 Duration::from_secs_f64(rem)
             } else {
@@ -3838,5 +3867,15 @@ mod tests {
         assert!(s3.broadcast_minimap_pos);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn minimap_loop_target_interval_backs_off_only_when_paused_and_not_recording() {
+        for streak in 0..=2 {
+            assert_eq!(minimap_loop_target_interval_s(false, streak), MINIMAP_TICK_S);
+        }
+        assert_eq!(minimap_loop_target_interval_s(false, 3), MINIMAP_PAUSED_TICK_S);
+        assert_eq!(minimap_loop_target_interval_s(false, 100), MINIMAP_PAUSED_TICK_S);
+        assert_eq!(minimap_loop_target_interval_s(true, 10), MINIMAP_TICK_S);
     }
 }
