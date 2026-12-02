@@ -1804,6 +1804,7 @@ pub struct HybridMinimapTracker {
     consecutive_sift_misses: usize,
     sift_interframe_budget: usize,
     global_vote_bins: VoteBins,
+    global_vote_map_id: Option<i32>,
     global_query_count: usize,
     global_consec_fails: u32,
     global_next_allowed_ts: f64,
@@ -1953,6 +1954,7 @@ impl HybridMinimapTracker {
             consecutive_sift_misses: 0,
             sift_interframe_budget: 0,
             global_vote_bins: VoteBins::new(),
+            global_vote_map_id: None,
             global_query_count: 0,
             global_consec_fails: 0,
             global_next_allowed_ts: 0.0,
@@ -2868,6 +2870,14 @@ impl HybridMinimapTracker {
             floor_id,
             floor_name,
         )?;
+        if map_id != 2
+            && let Some(ref reloc) = self.global_relocator
+            && !reloc.is_sync_mode()
+            && !reloc.is_ready_for_map(map_id)
+            && reloc.has_map(map_id)
+        {
+            reloc.warmup_map_async(map_id);
+        }
         self.motion_fallback_frames = 0;
         self.clear_phase_keyframe();
         self.zoom_regime = ZoomRegime::OpenWorld;
@@ -2890,6 +2900,7 @@ impl HybridMinimapTracker {
         self.consecutive_sift_misses = 0;
         self.sift_interframe_budget = 0;
         self.global_vote_bins.clear();
+        self.global_vote_map_id = None;
         self.global_query_count = 0;
         self.global_consec_fails = 0;
         self.global_next_allowed_ts = 0.0;
@@ -2991,6 +3002,7 @@ impl HybridMinimapTracker {
         if self.pause_start_ts.is_none() {
             self.pause_start_ts = Some(ts);
             self.global_vote_bins.clear();
+            self.global_vote_map_id = None;
             self.global_query_count = 0;
             self.global_consec_fails = 0;
             self.global_next_allowed_ts = 0.0;
@@ -3048,6 +3060,7 @@ impl HybridMinimapTracker {
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
         self.global_vote_bins.clear();
+        self.global_vote_map_id = None;
         self.global_query_count = 0;
         self.global_consec_fails = 0;
         self.global_next_allowed_ts = 0.0;
@@ -5934,6 +5947,7 @@ impl HybridMinimapTracker {
         self.long_pause_pending = false;
         self.relocate_tier2_left = 0;
         self.global_vote_bins.clear();
+        self.global_vote_map_id = None;
         self.global_query_count = 0;
         self.last_zoom_tier = -1;
         self.last_sift_inliers = ninl;
@@ -6154,13 +6168,51 @@ impl HybridMinimapTracker {
         cone_excl: f64,
         t_match_start: Instant,
     ) -> Option<MinimapPose> {
+        self.try_global_relocate(
+            2,
+            mm_gray,
+            mm_bgr,
+            kp_m_in,
+            des_m_in,
+            mm_sz_in,
+            ts,
+            p_score,
+            cone_excl,
+            t_match_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_global_relocate(
+        &mut self,
+        target_map_id: i32,
+        mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
+        kp_m_in: Option<&[KeyPoint]>,
+        des_m_in: Option<&[[f32; 128]]>,
+        mm_sz_in: usize,
+        ts: f64,
+        p_score: f64,
+        cone_excl: f64,
+        t_match_start: Instant,
+    ) -> Option<MinimapPose> {
         if !self.config.enable_global_relocate {
             return None;
         }
         let reloc = self.global_relocator.as_ref().map(Arc::clone)?;
-        // CRITICAL INVARIANT: check is_ready() BEFORE incrementing global_query_count!
-        if !reloc.is_ready() {
-            return None;
+        // CRITICAL INVARIANT: check readiness BEFORE incrementing global_query_count!
+        if !reloc.is_ready_for_map(target_map_id) {
+            if target_map_id == 2 || !reloc.has_map(target_map_id) {
+                return None;
+            }
+            if reloc.is_sync_mode() {
+                if !reloc.ensure_ready_for_map(target_map_id) {
+                    return None;
+                }
+            } else {
+                reloc.warmup_map_async(target_map_id);
+                return None;
+            }
         }
         if self.global_query_count >= 6
             && ts > 0.0
@@ -6176,6 +6228,11 @@ impl HybridMinimapTracker {
             return None;
         }
 
+        if self.global_vote_map_id != Some(target_map_id) {
+            self.global_vote_bins.clear();
+            self.global_vote_map_id = Some(target_map_id);
+        }
+
         let record_miss = |this: &mut Self| {
             this.global_consec_fails = this.global_consec_fails.saturating_add(1);
             if this.global_consec_fails >= 3 && ts > 0.0 {
@@ -6186,9 +6243,21 @@ impl HybridMinimapTracker {
         };
 
         let cands = if let Some(bgr) = mm_bgr {
-            reloc.query_candidates(bgr, Some(&mut self.global_vote_bins), 3, 3.5)
+            reloc.query_candidates_for_map(
+                target_map_id,
+                bgr,
+                Some(&mut self.global_vote_bins),
+                3,
+                3.5,
+            )
         } else {
-            reloc.query_candidates_gray(mm_gray, Some(&mut self.global_vote_bins), 3, 3.5)
+            reloc.query_candidates_gray_for_map(
+                target_map_id,
+                mm_gray,
+                Some(&mut self.global_vote_bins),
+                3,
+                3.5,
+            )
         };
         if cands.is_empty() {
             record_miss(self);
@@ -6210,9 +6279,14 @@ impl HybridMinimapTracker {
 
         let mut best_global: Option<(f64, f64, usize, f64, f64)> = None;
         for cand in cands {
-            let Some(cell_g) =
-                self.get_or_build_ref_cell(2, cand.world_x, cand.world_y, false, None, -1)
-            else {
+            let Some(cell_g) = self.get_or_build_ref_cell(
+                target_map_id,
+                cand.world_x,
+                cand.world_y,
+                false,
+                None,
+                -1,
+            ) else {
                 continue;
             };
             let Some((gwx, gwy, gninl, gspan, g_theta_map)) =
@@ -6265,6 +6339,7 @@ impl HybridMinimapTracker {
         self.pending_layer_key = None;
         self.pending_layer_score = 0;
         self.global_vote_bins.clear();
+        self.global_vote_map_id = None;
         self.global_query_count = 0;
         self.global_consec_fails = 0;
         self.global_next_allowed_ts = 0.0;
@@ -6280,11 +6355,13 @@ impl HybridMinimapTracker {
         {
             self.manual_floor_lock = None;
         }
-        let _ = self.fsm.set_anchor(2, gwx, gwy, ts, false, None, "G");
+        let _ = self
+            .fsm
+            .set_anchor(target_map_id, gwx, gwy, ts, false, None, "G");
         self.verify_active_floor_composite_with_bgr(
             mm_gray,
             mm_bgr,
-            2,
+            target_map_id,
             gwx,
             gwy,
             Some(cone_excl),
@@ -7281,6 +7358,7 @@ impl HybridMinimapTracker {
             self.long_pause_pending = false;
             self.relocate_tier2_left = 0;
             self.global_vote_bins.clear();
+            self.global_vote_map_id = None;
             self.global_query_count = 0;
             self.global_consec_fails = 0;
             self.global_next_allowed_ts = 0.0;
@@ -7513,6 +7591,7 @@ impl HybridMinimapTracker {
                 self.just_resumed_from_pause = false;
                 self.motion_fallback_frames = 0;
                 self.global_vote_bins.clear();
+                self.global_vote_map_id = None;
                 self.global_query_count = 0;
                 self.global_consec_fails = 0;
                 self.global_next_allowed_ts = 0.0;
@@ -7542,19 +7621,18 @@ impl HybridMinimapTracker {
                 return Ok(self.build_pose(ts, false, "hd_sobel", reason, acc, p_score, 0));
             }
 
-            if map_id == 2
-                && let Some(glob_pose) = self.try_global_teyvat_relocate(
-                    mm_gray,
-                    mm_bgr_opt,
-                    Some(&kp_m),
-                    Some(&des_m),
-                    mm_sz,
-                    ts,
-                    p_score,
-                    cone_excl,
-                    t_match_start,
-                )
-            {
+            if let Some(glob_pose) = self.try_global_relocate(
+                map_id,
+                mm_gray,
+                mm_bgr_opt,
+                Some(&kp_m),
+                Some(&des_m),
+                mm_sz,
+                ts,
+                p_score,
+                cone_excl,
+                t_match_start,
+            ) {
                 return Ok(glob_pose);
             }
 
@@ -11160,5 +11238,168 @@ mod tests {
         let _ = tracker.set_map_m_anchor(2, 100.0, 100.0, false, None, "G", Some(12.0));
         assert_eq!(tracker.global_consec_fails, 0);
         assert_eq!(tracker.global_next_allowed_ts, 0.0);
+    }
+
+    #[test]
+    fn submap_relocate_async_guard_and_sync_recovery() {
+        let mut gray = Array2::<u8>::zeros((512, 512));
+        let mut state = 0xfeed_face_caf0_5678u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for y in 0..512 {
+            for x in 0..512 {
+                let xf = x as f64;
+                let yf = y as f64;
+                let base = 118.0
+                    + 42.0 * (xf * 0.031).sin() * (yf * 0.029).cos()
+                    + 32.0 * (xf * 0.073 - yf * 0.061).cos()
+                    + 22.0 * ((xf - 256.0).hypot(yf - 256.0) * 0.085).sin();
+                gray[[y, x]] = base.clamp(12.0, 240.0) as u8;
+            }
+        }
+        for _ in 0..220 {
+            let cx = (next_u64() % 452 + 30) as isize;
+            let cy = (next_u64() % 452 + 30) as isize;
+            let rad = (next_u64() % 8 + 4) as isize;
+            let col = if next_u64() % 2 == 0 {
+                (200 + (next_u64() % 45)) as u8
+            } else {
+                (20 + (next_u64() % 45)) as u8
+            };
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    if dx * dx + dy * dy <= rad * rad {
+                        gray[[(cy + dy) as usize, (cx + dx) as usize]] = col;
+                    }
+                }
+            }
+        }
+        let raster_m7 = Arc::new(TerrainRaster {
+            gray,
+            meta: [0.0, 0.0, -1.0, 500.0, 500.0],
+        });
+        let mut terrain_data = BTreeMap::new();
+        terrain_data.insert(7, raster_m7);
+
+        let tmp_async = TempDirGuard::new("gh_mt_submap_async");
+        let cache_async = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp_async.0.join("tiles")),
+                terrain_data: terrain_data.clone(),
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let reloc_async = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_data,
+            Some(tmp_async.0.join("global.npz")),
+            true,
+            false,
+        ));
+        let mut tracker_async =
+            HybridMinimapTracker::new(cache_async, MinimapTrackerConfig::default())
+                .unwrap()
+                .with_global_relocator(Arc::clone(&reloc_async));
+        let dummy_mm = Array2::<u8>::from_elem((128, 128), 110);
+        assert!(
+            tracker_async
+                .try_global_relocate(
+                    99,
+                    dummy_mm.view(),
+                    None,
+                    None,
+                    None,
+                    128,
+                    1.0,
+                    1.0,
+                    0.0,
+                    Instant::now(),
+                )
+                .is_none()
+        );
+        assert_eq!(tracker_async.global_query_count, 0);
+        assert!(
+            tracker_async
+                .try_global_relocate(
+                    7,
+                    dummy_mm.view(),
+                    None,
+                    None,
+                    None,
+                    128,
+                    1.1,
+                    1.0,
+                    0.0,
+                    Instant::now(),
+                )
+                .is_none()
+        );
+        assert_eq!(
+            tracker_async.global_query_count, 0,
+            "async sub-map warmup must not consume global_query_count before ready"
+        );
+        // Wait for background warmup thread before TempDirGuard cleans up `tmp_async`.
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while !reloc_async.is_ready_for_map(7) && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let tmp_sync = TempDirGuard::new("gh_mt_submap_sync");
+        let cache_sync = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp_sync.0.join("tiles")),
+                terrain_data: terrain_data.clone(),
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let reloc_sync = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_data,
+            Some(tmp_sync.0.join("global.npz")),
+            false,
+            false,
+        ));
+        let mut tracker_sync =
+            HybridMinimapTracker::new(Arc::clone(&cache_sync), MinimapTrackerConfig::default())
+                .unwrap()
+                .with_global_relocator(reloc_sync);
+        let _ = tracker_sync.set_map_m_anchor(7, -400.0, -400.0, false, None, "G", Some(1.0));
+        let (wx, wy) = (13.0, 13.0);
+        let (patch_opt, _) = cache_sync.extract_local_patch(7, wx, wy, 180.0, 218.0 / 360.0);
+        let patch = patch_opt.expect("Map 7 query patch");
+        let mm_sz = patch.dim().0.min(patch.dim().1);
+        let pose = tracker_sync
+            .try_global_relocate(
+                7,
+                patch.view(),
+                None,
+                None,
+                None,
+                mm_sz,
+                2.0,
+                1.0,
+                0.0,
+                Instant::now(),
+            )
+            .expect("sync sub-map global relocate must succeed on Map 7");
+        assert_eq!(pose.match_method, "global_teyvat_relocate");
+        assert_eq!(tracker_sync.fsm.map_id, Some(7));
+        let err = (pose.world_x.unwrap() - wx).hypot(pose.world_y.unwrap() - wy);
+        assert!(err <= 30.0, "Map 7 recovered pose error too large: {err}");
     }
 }

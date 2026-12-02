@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "name": "submap_global_relocate_post_teleport_082307",
+  "session": "sess_20261127_082307",
+  "description": "Regression guard for sub-map post-teleport global relocation: after teleporting on Map 7 (Enkanomiya) from (93.6, 4.8) to (-935.7, 124.2) before f195, TeyvatGlobalRelocator lazy per-submap RootSIFT index must relocate on its own so nav switches to e7:post_teleport within 6 frames of f195 without waiting for M-Map at f216.",
+  "inputs": [
+    {
+      "frame": 195,
+      "web_input": {
+        "callback": "on_nearby_pins",
+        "payload": {
+          "map_id": 7,
+          "filter_changed": true,
+          "pins": [
+            {
+              "id": "e7:old_anchor",
+              "lng": 110.0,
+              "lat": 5.0,
+              "name": "Pre-Teleport Enkanomiya Pin"
+            },
+            {
+              "id": "e7:post_teleport",
+              "lng": -915.0,
+              "lat": 124.0,
+              "name": "Post-Teleport Enkanomiya Pin"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "expect": [
+    {
+      "frame": 195,
+      "within_frames": 6,
+      "nav": {
+        "target_id": "e7:post_teleport",
+        "state": "tracking"
+      }
+    }
+  ]
+}

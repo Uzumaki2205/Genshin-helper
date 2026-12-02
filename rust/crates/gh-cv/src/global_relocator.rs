@@ -17,7 +17,7 @@ use gh_core::npz::{NpyArray, NpyData, NpzArchive};
 use gh_core::paths::AppPaths;
 use ndarray::{Array2, ArrayView2, ArrayView3, s};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -129,25 +129,56 @@ struct TileJob {
     keep_x1: usize,
 }
 
-/// Tiles Map 2 `terrain_n2` into 384x384 RootSIFT patches and atomically writes `teyvat_global_index_v4.npz`.
-pub fn build_teyvat_global_index(
-    map2_gray: ArrayView2<'_, u8>,
-    map2_meta: &[f64; 5],
+/// Tiles a terrain raster into 384x384 RootSIFT patches and atomically writes the global index `.npz`.
+///
+/// When `normalize_to_z_n2` is true and `meta[2]` (`native_z`) is higher resolution than `-2`
+/// (e.g. sub-maps at `native_z = -1`, `0.50 px/w`), the raster is area-downsampled to `z = -2`
+/// (`0.25 px/w`) before feature extraction so `[90, 60, 44]` minimap queries match at the same scale.
+/// The stored `terrain_fingerprint` is always computed on the original `(gray, meta)`.
+fn build_map_global_index(
+    gray: ArrayView2<'_, u8>,
+    meta: &[f64; 5],
     cache_path: Option<&Path>,
+    normalize_to_z_n2: bool,
 ) -> CvResult<GlobalIndexVectors> {
-    let (h, w) = map2_gray.dim();
-    if h == 0 || w == 0 {
+    let (orig_h, orig_w) = gray.dim();
+    if orig_h == 0 || orig_w == 0 {
         return Err(CvError::EmptyInput(
-            "map2_gray is empty when building Teyvat global index".into(),
+            "terrain gray is empty when building global index".into(),
         ));
     }
 
-    let tx_start = map2_meta[0].round_ties_even() as i32;
-    let ty_start = map2_meta[1].round_ties_even() as i32;
-    let native_z = map2_meta[2].round_ties_even() as i32;
-    let orig_x = map2_meta[3];
-    let orig_y = map2_meta[4];
+    let terrain_fp = terrain_raster_fingerprint(gray, meta);
+
+    let tx_start = meta[0].round_ties_even() as i32;
+    let ty_start = meta[1].round_ties_even() as i32;
+    let native_z = meta[2].round_ties_even() as i32;
+    let orig_x = meta[3];
+    let orig_y = meta[4];
     let s_src = 2.0f64.powi(native_z);
+
+    let should_ds = normalize_to_z_n2 && native_z > -2 && orig_h >= 256 && orig_w >= 256;
+    let ds_owned: Option<Array2<u8>> = if should_ds {
+        let shift = (native_z + 2).clamp(0, 8) as u32;
+        let ds_factor = 1usize << shift;
+        let w_ds = (orig_w / ds_factor).max(1);
+        let h_ds = (orig_h / ds_factor).max(1);
+        Some(resize_u8(gray, w_ds, h_ds, Interpolation::Area)?)
+    } else {
+        None
+    };
+    let work_gray: ArrayView2<'_, u8> = ds_owned.as_ref().map_or(gray, |a| a.view());
+    let (h, w) = work_gray.dim();
+    let scale_x = if ds_owned.is_some() {
+        orig_w as f64 / w as f64
+    } else {
+        1.0
+    };
+    let scale_y = if ds_owned.is_some() {
+        orig_h as f64 / h as f64
+    } else {
+        1.0
+    };
 
     let tile_sz = 384usize;
     let stride = 360usize;
@@ -220,7 +251,7 @@ pub fn build_teyvat_global_index(
     let per_tile: Vec<Option<GlobalIndexVectors>> = jobs
         .par_iter()
         .map(|job| {
-            let tile = map2_gray.slice(s![job.y0..job.y1, job.x0..job.x1]);
+            let tile = work_gray.slice(s![job.y0..job.y1, job.x0..job.x1]);
             if tile_std_u8(tile) < 8.0 {
                 return None;
             }
@@ -240,8 +271,8 @@ pub fn build_teyvat_global_index(
                 {
                     let px = job.x0 as f64 + kx;
                     let py = job.y0 as f64 + ky;
-                    let wx = ((tx_start as f64) * 256.0 + (px + 0.5)) / s_src - orig_x;
-                    let wy = ((ty_start as f64) * 256.0 + (py + 0.5)) / s_src - orig_y;
+                    let wx = ((tx_start as f64) * 256.0 + (px + 0.5) * scale_x) / s_src - orig_x;
+                    let wy = ((ty_start as f64) * 256.0 + (py + 0.5) * scale_y) / s_src - orig_y;
                     let rdes = to_rootsift(d);
                     let qdes = quantize_rootsift_u8(&rdes, SCALE_FACTOR);
                     tile_des.push(qdes);
@@ -279,7 +310,6 @@ pub fn build_teyvat_global_index(
         flat_pts.extend_from_slice(p);
     }
 
-    let terrain_fp = terrain_raster_fingerprint(map2_gray, map2_meta);
     let mut archive = NpzArchive::new();
     archive.insert("des_u8", NpyArray::from_u8(vec![n, 128], flat_des)?);
     archive.insert("pts_world", NpyArray::from_f32(vec![n, 2], flat_pts)?);
@@ -296,6 +326,15 @@ pub fn build_teyvat_global_index(
     archive.write_file_atomic(&dest)?;
 
     Ok((all_des, all_pts))
+}
+
+/// Tiles Map 2 `terrain_n2` into 384x384 RootSIFT patches and atomically writes `teyvat_global_index_v4.npz`.
+pub fn build_teyvat_global_index(
+    map2_gray: ArrayView2<'_, u8>,
+    map2_meta: &[f64; 5],
+    cache_path: Option<&Path>,
+) -> CvResult<GlobalIndexVectors> {
+    build_map_global_index(map2_gray, map2_meta, cache_path, false)
 }
 
 struct LoadedCachedIndex {
@@ -375,12 +414,14 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     })
 }
 
-pub fn load_map2_raster_from_npz(path: &Path) -> Option<Arc<TerrainRaster>> {
+pub fn load_map_raster_from_npz(path: &Path, map_id: i32) -> Option<Arc<TerrainRaster>> {
     if !path.is_file() {
         return None;
     }
-    let gray_arr = NpzArchive::read_single_from_file(path, "map_2_gray").ok()?;
-    let meta_arr = NpzArchive::read_single_from_file(path, "map_2_meta").ok()?;
+    let gray_key = format!("map_{map_id}_gray");
+    let meta_key = format!("map_{map_id}_meta");
+    let gray_arr = NpzArchive::read_single_from_file(path, &gray_key).ok()?;
+    let meta_arr = NpzArchive::read_single_from_file(path, &meta_key).ok()?;
     if gray_arr.shape.len() != 2 {
         return None;
     }
@@ -410,17 +451,50 @@ pub fn load_map2_raster_from_npz(path: &Path) -> Option<Arc<TerrainRaster>> {
     }))
 }
 
-fn load_map2_from_npz() -> Option<Arc<TerrainRaster>> {
+pub fn load_map2_raster_from_npz(path: &Path) -> Option<Arc<TerrainRaster>> {
+    load_map_raster_from_npz(path, 2)
+}
+
+fn resolve_terrain_npz_path(
+    explicit: Option<PathBuf>,
+    allow_default_fallback: bool,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.is_file().then_some(p);
+    }
+    if !allow_default_fallback {
+        return None;
+    }
     let candidates = [
         resolve_data_asset("terrain_n2_v4.npz"),
         AppPaths::resolve().data_dir.join("terrain_n2_v4.npz"),
     ];
-    for p in candidates {
-        if let Some(raster) = load_map2_raster_from_npz(&p) {
-            return Some(raster);
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn discover_submap_ids_in_npz(path: &Path) -> HashSet<i32> {
+    let mut ids = HashSet::new();
+    let Ok(keys) = NpzArchive::list_keys_from_file(path) else {
+        return ids;
+    };
+    let key_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    for key in &keys {
+        if let Some(mid_str) = key
+            .strip_prefix("map_")
+            .and_then(|s| s.strip_suffix("_gray"))
+            && let Ok(mid) = mid_str.parse::<i32>()
+            && mid != 2
+            && key_set.contains(format!("map_{mid}_meta").as_str())
+        {
+            ids.insert(mid);
         }
     }
-    None
+    ids
+}
+
+fn load_map2_from_npz() -> Option<Arc<TerrainRaster>> {
+    let p = resolve_terrain_npz_path(None, true)?;
+    load_map2_raster_from_npz(&p)
 }
 
 struct LoadedGlobalIndex {
@@ -429,10 +503,26 @@ struct LoadedGlobalIndex {
     num_descriptors: usize,
 }
 
+struct SubmapSlot {
+    map_id: i32,
+    raster: Option<Arc<TerrainRaster>>,
+    terrain_npz_path: Option<PathBuf>,
+    cache_path: PathBuf,
+    build_lock: Mutex<()>,
+    warmup_running: AtomicBool,
+    ready: AtomicBool,
+    index: RwLock<Option<Arc<LoadedGlobalIndex>>>,
+}
+
 struct RelocatorInner {
     terrain_map2: Option<Arc<TerrainRaster>>,
+    submap_rasters: BTreeMap<i32, Arc<TerrainRaster>>,
+    terrain_npz_path: Option<PathBuf>,
+    lazy_npz_map_ids: HashSet<i32>,
+    submap_slots: RwLock<HashMap<i32, Arc<SubmapSlot>>>,
     cache_path: PathBuf,
     allow_default_npz_fallback: bool,
+    sync_mode: bool,
     build_lock: Mutex<()>,
     warmup_running: AtomicBool,
     ready: AtomicBool,
@@ -449,32 +539,55 @@ impl Drop for WarmupGuard {
     }
 }
 
+struct SubmapWarmupGuard(Arc<SubmapSlot>);
+
+impl Drop for SubmapWarmupGuard {
+    fn drop(&mut self) {
+        self.0.warmup_running.store(false, Ordering::Release);
+    }
+}
+
+pub fn submap_cache_path_for(base_cache_path: &Path, map_id: i32) -> PathBuf {
+    if map_id == 2 {
+        return base_cache_path.to_path_buf();
+    }
+    let dir = base_cache_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join(format!("submap_global_index_m{map_id}_v{INDEX_VERSION}.npz"))
+}
+
 #[derive(Clone)]
 pub struct TeyvatGlobalRelocator {
     inner: Arc<RelocatorInner>,
 }
 
 impl TeyvatGlobalRelocator {
-    pub fn new(
+    fn init_with_terrain(
         terrain_map2: Option<Arc<TerrainRaster>>,
-        cache_path: Option<PathBuf>,
-        lazy: bool,
-    ) -> Self {
-        Self::new_with_fallback(terrain_map2, cache_path, lazy, true)
-    }
-
-    pub fn new_with_fallback(
-        terrain_map2: Option<Arc<TerrainRaster>>,
+        submap_rasters: BTreeMap<i32, Arc<TerrainRaster>>,
+        terrain_npz_path: Option<PathBuf>,
         cache_path: Option<PathBuf>,
         lazy: bool,
         allow_default_npz_fallback: bool,
     ) -> Self {
         let resolved_path = cache_path.unwrap_or_else(default_global_index_path);
+        let eff_npz = resolve_terrain_npz_path(terrain_npz_path, allow_default_npz_fallback);
+        let lazy_npz_map_ids = eff_npz
+            .as_deref()
+            .map(discover_submap_ids_in_npz)
+            .unwrap_or_default();
         let reloc = Self {
             inner: Arc::new(RelocatorInner {
                 terrain_map2,
+                submap_rasters,
+                terrain_npz_path: eff_npz,
+                lazy_npz_map_ids,
+                submap_slots: RwLock::new(HashMap::new()),
                 cache_path: resolved_path,
                 allow_default_npz_fallback,
+                sync_mode: !lazy,
                 build_lock: Mutex::new(()),
                 warmup_running: AtomicBool::new(false),
                 ready: AtomicBool::new(false),
@@ -489,12 +602,36 @@ impl TeyvatGlobalRelocator {
         reloc
     }
 
+    pub fn new(
+        terrain_map2: Option<Arc<TerrainRaster>>,
+        cache_path: Option<PathBuf>,
+        lazy: bool,
+    ) -> Self {
+        Self::new_with_fallback(terrain_map2, cache_path, lazy, true)
+    }
+
+    pub fn new_with_fallback(
+        terrain_map2: Option<Arc<TerrainRaster>>,
+        cache_path: Option<PathBuf>,
+        lazy: bool,
+        allow_default_npz_fallback: bool,
+    ) -> Self {
+        Self::init_with_terrain(
+            terrain_map2,
+            BTreeMap::new(),
+            None,
+            cache_path,
+            lazy,
+            allow_default_npz_fallback,
+        )
+    }
+
     pub fn from_terrain_data(
         terrain_data: &BTreeMap<i32, Arc<TerrainRaster>>,
         cache_path: Option<PathBuf>,
         lazy: bool,
     ) -> Self {
-        Self::new(terrain_data.get(&2).cloned(), cache_path, lazy)
+        Self::from_terrain_data_with_fallback(terrain_data, cache_path, lazy, true)
     }
 
     pub fn from_terrain_data_with_fallback(
@@ -503,8 +640,32 @@ impl TeyvatGlobalRelocator {
         lazy: bool,
         allow_default_npz_fallback: bool,
     ) -> Self {
-        Self::new_with_fallback(
-            terrain_data.get(&2).cloned(),
+        Self::from_terrain_data_with_npz(
+            terrain_data,
+            None,
+            cache_path,
+            lazy,
+            allow_default_npz_fallback,
+        )
+    }
+
+    pub fn from_terrain_data_with_npz(
+        terrain_data: &BTreeMap<i32, Arc<TerrainRaster>>,
+        terrain_npz_path: Option<PathBuf>,
+        cache_path: Option<PathBuf>,
+        lazy: bool,
+        allow_default_npz_fallback: bool,
+    ) -> Self {
+        let terrain_map2 = terrain_data.get(&2).cloned();
+        let submap_rasters = terrain_data
+            .iter()
+            .filter(|(mid, _)| **mid != 2)
+            .map(|(&mid, raster)| (mid, Arc::clone(raster)))
+            .collect();
+        Self::init_with_terrain(
+            terrain_map2,
+            submap_rasters,
+            terrain_npz_path,
             cache_path,
             lazy,
             allow_default_npz_fallback,
@@ -514,6 +675,11 @@ impl TeyvatGlobalRelocator {
     #[inline]
     pub fn is_ready(&self) -> bool {
         self.inner.ready.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_sync_mode(&self) -> bool {
+        self.inner.sync_mode
     }
 
     #[inline]
@@ -532,6 +698,139 @@ impl TeyvatGlobalRelocator {
 
     pub fn cache_path(&self) -> &Path {
         &self.inner.cache_path
+    }
+
+    pub fn submap_cache_path(&self, map_id: i32) -> PathBuf {
+        submap_cache_path_for(&self.inner.cache_path, map_id)
+    }
+
+    pub fn has_map(&self, map_id: i32) -> bool {
+        if map_id == 2 {
+            self.inner.terrain_map2.is_some()
+                || self.inner.allow_default_npz_fallback
+                || self.inner.cache_path.is_file()
+        } else {
+            self.inner.submap_rasters.contains_key(&map_id)
+                || self.inner.lazy_npz_map_ids.contains(&map_id)
+        }
+    }
+
+    fn get_or_create_submap_slot(&self, map_id: i32) -> Option<Arc<SubmapSlot>> {
+        if let Some(slot) = self
+            .inner
+            .submap_slots
+            .read()
+            .expect("submap_slots read")
+            .get(&map_id)
+            .map(Arc::clone)
+        {
+            return Some(slot);
+        }
+        let raster = self.inner.submap_rasters.get(&map_id).cloned();
+        if raster.is_none() && !self.inner.lazy_npz_map_ids.contains(&map_id) {
+            return None;
+        }
+        let cache_path = self.submap_cache_path(map_id);
+        let terrain_npz_path = self.inner.terrain_npz_path.clone();
+        let mut guard = self.inner.submap_slots.write().expect("submap_slots write");
+        let slot = guard.entry(map_id).or_insert_with(|| {
+            Arc::new(SubmapSlot {
+                map_id,
+                raster,
+                terrain_npz_path,
+                cache_path,
+                build_lock: Mutex::new(()),
+                warmup_running: AtomicBool::new(false),
+                ready: AtomicBool::new(false),
+                index: RwLock::new(None),
+            })
+        });
+        Some(Arc::clone(slot))
+    }
+
+    pub fn is_ready_for_map(&self, map_id: i32) -> bool {
+        if map_id == 2 {
+            return self.is_ready();
+        }
+        self.inner
+            .submap_slots
+            .read()
+            .expect("submap_slots read")
+            .get(&map_id)
+            .is_some_and(|slot| slot.ready.load(Ordering::Acquire))
+    }
+
+    pub fn ensure_ready_for_map(&self, map_id: i32) -> bool {
+        if map_id == 2 {
+            return self.ensure_ready();
+        }
+        let Some(slot) = self.get_or_create_submap_slot(map_id) else {
+            return false;
+        };
+        if slot.ready.load(Ordering::Acquire) {
+            return true;
+        }
+        ensure_submap_ready(&slot)
+    }
+
+    pub fn warmup_map_async(&self, map_id: i32) {
+        if map_id == 2 {
+            self.warmup_async();
+            return;
+        }
+        let Some(slot) = self.get_or_create_submap_slot(map_id) else {
+            return;
+        };
+        if slot.ready.load(Ordering::Acquire) {
+            return;
+        }
+        if slot
+            .warmup_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let slot_bg = Arc::clone(&slot);
+        let spawn_res = std::thread::Builder::new()
+            .name(format!("gh-submap-reloc-m{map_id}"))
+            .spawn(move || {
+                let _guard = SubmapWarmupGuard(Arc::clone(&slot_bg));
+                let _ = ensure_submap_ready(&slot_bg);
+            });
+        if spawn_res.is_err() {
+            slot.warmup_running.store(false, Ordering::Release);
+        }
+    }
+
+    fn loaded_index_for_map(&self, map_id: i32) -> Option<Arc<LoadedGlobalIndex>> {
+        if map_id == 2 {
+            if !self.is_ready() {
+                return None;
+            }
+            return self
+                .inner
+                .index
+                .read()
+                .expect("index rwlock")
+                .as_ref()
+                .map(Arc::clone);
+        }
+        let slot = self
+            .inner
+            .submap_slots
+            .read()
+            .expect("submap_slots read")
+            .get(&map_id)
+            .map(Arc::clone)?;
+        if !slot.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        slot.index
+            .read()
+            .expect("submap index rwlock")
+            .as_ref()
+            .map(Arc::clone)
     }
 
     pub fn warmup_async(&self) {
@@ -667,27 +966,21 @@ impl TeyvatGlobalRelocator {
 
     fn query_candidates_internal(
         &self,
+        map_id: i32,
         gray: ArrayView2<'_, u8>,
         bgr: Option<ArrayView3<'_, u8>>,
         vote_bins: Option<&mut VoteBins>,
         top_k: usize,
         min_bin_score: f64,
     ) -> Vec<RelocateCandidate> {
-        if !self.is_ready() || top_k == 0 {
+        if top_k == 0 {
             return Vec::new();
         }
         let (h, w) = gray.dim();
         if h.min(w) < 32 {
             return Vec::new();
         }
-        let Some(index) = self
-            .inner
-            .index
-            .read()
-            .expect("index rwlock")
-            .as_ref()
-            .map(Arc::clone)
-        else {
+        let Some(index) = self.loaded_index_for_map(map_id) else {
             return Vec::new();
         };
 
@@ -800,8 +1093,9 @@ impl TeyvatGlobalRelocator {
         chosen
     }
 
-    pub fn query_candidates(
+    pub fn query_candidates_for_map(
         &self,
+        map_id: i32,
         minimap_img: ArrayView3<'_, u8>,
         vote_bins: Option<&mut VoteBins>,
         top_k: usize,
@@ -813,7 +1107,7 @@ impl TeyvatGlobalRelocator {
         }
         if c == 1 {
             let gray = minimap_img.slice(s![.., .., 0]);
-            return self.query_candidates_internal(gray, None, vote_bins, top_k, min_bin_score);
+            return self.query_candidates_internal(map_id, gray, None, vote_bins, top_k, min_bin_score);
         }
         if c < 3 {
             return Vec::new();
@@ -821,7 +1115,35 @@ impl TeyvatGlobalRelocator {
         let Ok(gray) = bgr_to_gray(minimap_img) else {
             return Vec::new();
         };
-        self.query_candidates_internal(gray.view(), Some(minimap_img), vote_bins, top_k, min_bin_score)
+        self.query_candidates_internal(
+            map_id,
+            gray.view(),
+            Some(minimap_img),
+            vote_bins,
+            top_k,
+            min_bin_score,
+        )
+    }
+
+    pub fn query_candidates_gray_for_map(
+        &self,
+        map_id: i32,
+        minimap_gray: ArrayView2<'_, u8>,
+        vote_bins: Option<&mut VoteBins>,
+        top_k: usize,
+        min_bin_score: f64,
+    ) -> Vec<RelocateCandidate> {
+        self.query_candidates_internal(map_id, minimap_gray, None, vote_bins, top_k, min_bin_score)
+    }
+
+    pub fn query_candidates(
+        &self,
+        minimap_img: ArrayView3<'_, u8>,
+        vote_bins: Option<&mut VoteBins>,
+        top_k: usize,
+        min_bin_score: f64,
+    ) -> Vec<RelocateCandidate> {
+        self.query_candidates_for_map(2, minimap_img, vote_bins, top_k, min_bin_score)
     }
 
     pub fn query_candidates_gray(
@@ -831,7 +1153,7 @@ impl TeyvatGlobalRelocator {
         top_k: usize,
         min_bin_score: f64,
     ) -> Vec<RelocateCandidate> {
-        self.query_candidates_internal(minimap_gray, None, vote_bins, top_k, min_bin_score)
+        self.query_candidates_gray_for_map(2, minimap_gray, vote_bins, top_k, min_bin_score)
     }
 
     pub fn query_candidates_frame(
@@ -849,7 +1171,7 @@ impl TeyvatGlobalRelocator {
                 let Ok(gray) = frame_view_to_gray_array(minimap_frame) else {
                     return Vec::new();
                 };
-                self.query_candidates_internal(gray.view(), None, vote_bins, top_k, min_bin_score)
+                self.query_candidates_internal(2, gray.view(), None, vote_bins, top_k, min_bin_score)
             }
             PixelFormat::Bgr8 | PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
                 let Ok(bgr) = frame_view_to_bgr(minimap_frame) else {
@@ -859,6 +1181,7 @@ impl TeyvatGlobalRelocator {
                     return Vec::new();
                 };
                 self.query_candidates_internal(
+                    2,
                     gray.view(),
                     Some(bgr.view()),
                     vote_bins,
@@ -868,6 +1191,23 @@ impl TeyvatGlobalRelocator {
             }
         }
     }
+}
+
+fn build_loaded_global_index(
+    des_u8: Vec<[u8; 128]>,
+    pts_world: Vec<[f32; 2]>,
+    scale_f: f32,
+) -> Option<Arc<LoadedGlobalIndex>> {
+    if des_u8.len() < 2 || pts_world.len() != des_u8.len() {
+        return None;
+    }
+    let num_descriptors = pts_world.len();
+    let kd_tree = KdTreeIndexU8::build(des_u8, scale_f, KD_TREES, KD_CHECKS).ok()?;
+    Some(Arc::new(LoadedGlobalIndex {
+        kd_tree,
+        pts_world,
+        num_descriptors,
+    }))
 }
 
 fn ensure_ready_inner(inner: &RelocatorInner) -> bool {
@@ -900,22 +1240,49 @@ fn ensure_ready_inner(inner: &RelocatorInner) -> bool {
         (des_u8, pts_world, SCALE_FACTOR)
     };
 
-    if des_u8.len() < 2 || pts_world.len() != des_u8.len() {
+    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f) else {
         return false;
+    };
+    *inner.index.write().expect("index rwlock") = Some(loaded);
+    inner.ready.store(true, Ordering::Release);
+    true
+}
+
+fn ensure_submap_ready(slot: &SubmapSlot) -> bool {
+    let _guard = slot.build_lock.lock().expect("submap build_lock");
+    if slot.ready.load(Ordering::Acquire) {
+        return true;
     }
 
-    let num_descriptors = pts_world.len();
-    let Ok(kd_tree) = KdTreeIndexU8::build(des_u8, scale_f, KD_TREES, KD_CHECKS) else {
+    let Some(raster) = slot.raster.as_ref().map(Arc::clone).or_else(|| {
+        slot.terrain_npz_path
+            .as_deref()
+            .and_then(|p| load_map_raster_from_npz(p, slot.map_id))
+    }) else {
         return false;
     };
 
-    let loaded = Arc::new(LoadedGlobalIndex {
-        kd_tree,
-        pts_world,
-        num_descriptors,
-    });
-    *inner.index.write().expect("index rwlock") = Some(loaded);
-    inner.ready.store(true, Ordering::Release);
+    let expected_fp = terrain_raster_fingerprint(raster.gray.view(), &raster.meta);
+    let (des_u8, pts_world, scale_f) =
+        if let Some(loaded) = load_cached_index(&slot.cache_path, Some(expected_fp)) {
+            (loaded.des_u8, loaded.pts_world, loaded.scale_factor)
+        } else {
+            let Ok((des_u8, pts_world)) = build_map_global_index(
+                raster.gray.view(),
+                &raster.meta,
+                Some(&slot.cache_path),
+                true,
+            ) else {
+                return false;
+            };
+            (des_u8, pts_world, SCALE_FACTOR)
+        };
+
+    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f) else {
+        return false;
+    };
+    *slot.index.write().expect("submap index rwlock") = Some(loaded);
+    slot.ready.store(true, Ordering::Release);
     true
 }
 
@@ -1334,5 +1701,273 @@ mod tests {
             best_dist_lo <= 250.0,
             "moderate-contrast best_dist={best_dist_lo} (votes={votes_lo})"
         );
+    }
+
+    fn make_synthetic_submap_z_n1_512() -> Arc<TerrainRaster> {
+        let mut gray = Array2::<u8>::zeros((512, 512));
+        let mut state = 0xfeed_face_caf0_1234u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for y in 0..512 {
+            for x in 0..512 {
+                let xf = x as f64;
+                let yf = y as f64;
+                let base = 118.0
+                    + 42.0 * (xf * 0.031).sin() * (yf * 0.029).cos()
+                    + 32.0 * (xf * 0.073 - yf * 0.061).cos()
+                    + 22.0 * ((xf - 256.0).hypot(yf - 256.0) * 0.085).sin();
+                gray[[y, x]] = base.clamp(12.0, 240.0) as u8;
+            }
+        }
+        for _ in 0..220 {
+            let cx = (next_u64() % 452 + 30) as isize;
+            let cy = (next_u64() % 452 + 30) as isize;
+            let rad = (next_u64() % 8 + 4) as isize;
+            let col = if next_u64() % 2 == 0 {
+                (200 + (next_u64() % 45)) as u8
+            } else {
+                (20 + (next_u64() % 45)) as u8
+            };
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    if dx * dx + dy * dy <= rad * rad {
+                        gray[[(cy + dy) as usize, (cx + dx) as usize]] = col;
+                    }
+                }
+            }
+        }
+        Arc::new(TerrainRaster {
+            gray,
+            meta: [0.0, 0.0, -1.0, 500.0, 500.0],
+        })
+    }
+
+    #[test]
+    fn submap_native_z_n1_lazy_build_reload_and_query() {
+        let tmp = TempDirGuard::new("gh_gr_submap_zn1");
+        let cache_path = tmp.0.join(GLOBAL_INDEX_FILENAME);
+        let raster_m2 = make_synthetic_terrain_512();
+        let raster_m7 = make_synthetic_submap_z_n1_512();
+        let expected_fp_m7 =
+            terrain_raster_fingerprint(raster_m7.gray.view(), &raster_m7.meta);
+
+        let mut terrain_map = BTreeMap::new();
+        terrain_map.insert(2, Arc::clone(&raster_m2));
+        terrain_map.insert(7, Arc::clone(&raster_m7));
+
+        let reloc = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_map,
+            Some(cache_path.clone()),
+            false,
+            false,
+        );
+        assert!(reloc.is_ready(), "Map 2 should be built eagerly in sync mode");
+        assert!(reloc.has_map(7));
+        assert!(!reloc.has_map(9));
+        assert!(
+            !reloc.is_ready_for_map(7),
+            "sub-map index must remain lazy until explicitly requested"
+        );
+        let m7_cache = reloc.submap_cache_path(7);
+        assert_eq!(m7_cache, tmp.0.join("submap_global_index_m7_v4.npz"));
+        assert!(!m7_cache.is_file());
+
+        assert!(reloc.ensure_ready_for_map(7));
+        assert!(reloc.is_ready_for_map(7));
+        assert!(m7_cache.is_file());
+        assert!(!reloc.ensure_ready_for_map(9));
+
+        let npz = NpzArchive::read_file(&m7_cache).unwrap();
+        let NpyData::I32(ver) = &npz.get("index_version").unwrap().data else {
+            panic!("expected I32 index_version");
+        };
+        assert_eq!(ver[0], INDEX_VERSION);
+        let NpyData::I64(fp) = &npz.get("terrain_fingerprint").unwrap().data else {
+            panic!("expected I64 terrain_fingerprint");
+        };
+        assert_eq!(fp, &[expected_fp_m7]);
+
+        // Extract Map 7 query patch centered at pixel (256, 256) -> world (13.0, 13.0)
+        let tc = LruTerrainTileCache::from_config(TileCacheConfig {
+            max_tiles: 16,
+            tile_size: 256,
+            npz_path: None,
+            use_default_npz: false,
+            disk_cache_dir: Some(tmp.0.join("tiles")),
+            terrain_data: terrain_map.clone(),
+            tile_provider: None,
+            async_fetch: false,
+        })
+        .unwrap();
+        let (wx, wy) = (13.0, 13.0);
+        let (patch_opt, _) = tc.extract_local_patch(7, wx, wy, 180.0, 218.0 / 360.0);
+        let patch = patch_opt.expect("Map 7 query patch");
+        let cands = reloc.query_candidates_gray_for_map(7, patch.view(), None, 4, 1.0);
+        assert!(!cands.is_empty(), "expected Map 7 global candidates");
+        let best_dist = cands
+            .iter()
+            .map(|c| (c.world_x - wx).hypot(c.world_y - wy))
+            .fold(f64::INFINITY, f64::min);
+        assert!(best_dist <= 120.0, "Map 7 best_dist={best_dist}");
+
+        assert!(
+            reloc
+                .query_candidates_gray_for_map(9, patch.view(), None, 4, 1.0)
+                .is_empty(),
+            "unindexed sub-map must return empty candidates"
+        );
+
+        // Reload existing sub-map cache and verify fingerprint invalidation on raster edit
+        let reloc_reload = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_map,
+            Some(cache_path.clone()),
+            false,
+            false,
+        );
+        assert!(reloc_reload.ensure_ready_for_map(7));
+
+        let mut gray_m7_b = raster_m7.gray.clone();
+        for y in 200..260 {
+            for x in 200..260 {
+                gray_m7_b[[y, x]] ^= 0x55;
+            }
+        }
+        let raster_m7_b = Arc::new(TerrainRaster {
+            gray: gray_m7_b,
+            meta: raster_m7.meta,
+        });
+        let fp_m7_b = terrain_raster_fingerprint(raster_m7_b.gray.view(), &raster_m7_b.meta);
+        assert_ne!(expected_fp_m7, fp_m7_b);
+        let mut terrain_b = BTreeMap::new();
+        terrain_b.insert(2, raster_m2);
+        terrain_b.insert(7, raster_m7_b);
+        let reloc_b = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_b,
+            Some(cache_path),
+            false,
+            false,
+        );
+        assert!(reloc_b.ensure_ready_for_map(7));
+        let rebuilt = NpzArchive::read_file(&m7_cache).unwrap();
+        let NpyData::I64(fp2) = &rebuilt.get("terrain_fingerprint").unwrap().data else {
+            panic!("expected I64 terrain_fingerprint");
+        };
+        assert_eq!(fp2, &[fp_m7_b]);
+    }
+
+    #[test]
+    fn submap_async_warmup_lifecycle() {
+        let tmp = TempDirGuard::new("gh_gr_submap_warmup");
+        let cache_path = tmp.0.join(GLOBAL_INDEX_FILENAME);
+        let mut terrain_map = BTreeMap::new();
+        terrain_map.insert(2, make_synthetic_terrain_512());
+        terrain_map.insert(7, make_synthetic_submap_z_n1_512());
+
+        let reloc = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_map,
+            Some(cache_path),
+            true,
+            false,
+        );
+        assert!(!reloc.is_ready());
+        assert!(!reloc.is_ready_for_map(7));
+
+        reloc.warmup_map_async(7);
+        let start = Instant::now();
+        while !reloc.is_ready_for_map(7) && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(reloc.is_ready_for_map(7), "sub-map async warmup timed out");
+        assert!(
+            !reloc.is_ready(),
+            "warming Map 7 must not trigger Map 2 index build"
+        );
+    }
+
+    #[test]
+    fn submap_lazy_loads_from_terrain_npz_when_map_not_in_memory() {
+        let tmp = TempDirGuard::new("gh_gr_submap_lazy_npz");
+        let npz_path = tmp.0.join("terrain_n2_v4.npz");
+        let cache_path = tmp.0.join(GLOBAL_INDEX_FILENAME);
+        let raster_m2 = make_synthetic_terrain_512();
+        let raster_m7 = make_synthetic_submap_z_n1_512();
+
+        let mut archive = NpzArchive::new();
+        let (h2, w2) = raster_m2.gray.dim();
+        archive.insert(
+            "map_2_gray",
+            NpyArray::from_u8(vec![h2, w2], raster_m2.gray.iter().copied().collect()).unwrap(),
+        );
+        archive.insert(
+            "map_2_meta",
+            NpyArray::from_i64(
+                vec![5],
+                raster_m2.meta.iter().map(|&v| v as i64).collect(),
+            )
+            .unwrap(),
+        );
+        let (h7, w7) = raster_m7.gray.dim();
+        archive.insert(
+            "map_7_gray",
+            NpyArray::from_u8(vec![h7, w7], raster_m7.gray.iter().copied().collect()).unwrap(),
+        );
+        archive.insert(
+            "map_7_meta",
+            NpyArray::from_i64(
+                vec![5],
+                raster_m7.meta.iter().map(|&v| v as i64).collect(),
+            )
+            .unwrap(),
+        );
+        archive.write_file_atomic(&npz_path).unwrap();
+
+        // Pass ONLY Map 2 in memory, mirroring MapLocator::terrain_data().
+        let mut terrain_m2_only = BTreeMap::new();
+        terrain_m2_only.insert(2, Arc::clone(&raster_m2));
+
+        let reloc = TeyvatGlobalRelocator::from_terrain_data_with_npz(
+            &terrain_m2_only,
+            Some(npz_path),
+            Some(cache_path),
+            false,
+            false,
+        );
+        assert!(reloc.is_ready());
+        assert!(reloc.has_map(7));
+        assert!(!reloc.has_map(9));
+        assert!(!reloc.is_ready_for_map(7));
+        assert!(reloc.ensure_ready_for_map(7));
+        assert!(reloc.is_ready_for_map(7));
+
+        let mut full_terrain = BTreeMap::new();
+        full_terrain.insert(7, raster_m7);
+        let tc = LruTerrainTileCache::from_config(TileCacheConfig {
+            max_tiles: 16,
+            tile_size: 256,
+            npz_path: None,
+            use_default_npz: false,
+            disk_cache_dir: Some(tmp.0.join("tiles")),
+            terrain_data: full_terrain,
+            tile_provider: None,
+            async_fetch: false,
+        })
+        .unwrap();
+        let (wx, wy) = (13.0, 13.0);
+        let patch = tc
+            .extract_local_patch(7, wx, wy, 180.0, 218.0 / 360.0)
+            .0
+            .expect("Map 7 patch");
+        let cands = reloc.query_candidates_gray_for_map(7, patch.view(), None, 4, 1.0);
+        assert!(!cands.is_empty());
+        let best_dist = cands
+            .iter()
+            .map(|c| (c.world_x - wx).hypot(c.world_y - wy))
+            .fold(f64::INFINITY, f64::min);
+        assert!(best_dist <= 120.0, "best_dist={best_dist}");
     }
 }

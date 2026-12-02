@@ -56,8 +56,9 @@ impl SharedTrackingAssets {
         } else {
             MapScreenStateMachine::with_anchors_path(None)
         };
-        let global_relocator = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+        let global_relocator = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_npz(
             locator_template.terrain_data(),
+            Some(data_dir.join("terrain_n2_v4.npz")),
             global_index_path,
             !sync_relocator_warmup,
             false,
@@ -263,7 +264,7 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
     let tile_cache = Arc::new(
         LruTerrainTileCache::from_config(TileCacheConfig {
             max_tiles: PRODUCTION_TILE_CACHE_CAPACITY,
-            npz_path,
+            npz_path: npz_path.clone(),
             use_default_npz,
             disk_cache_dir: Some(opts.tiles_dir),
             terrain_data: locator.terrain_data().clone(),
@@ -279,8 +280,9 @@ pub fn build_tracking_stack(opts: TrackingStackOptions) -> CoreResult<TrackingSt
     let (global_relocator, relocator_ready) = match preloaded_relocator {
         Some((reloc, ready)) => (reloc, ready),
         None => {
-            let reloc = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            let reloc = Arc::new(TeyvatGlobalRelocator::from_terrain_data_with_npz(
                 locator.terrain_data(),
+                npz_path,
                 opts.global_index_path,
                 !opts.sync_relocator_warmup,
                 use_default_npz,
