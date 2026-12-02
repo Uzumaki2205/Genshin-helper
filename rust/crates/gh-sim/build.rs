@@ -224,6 +224,33 @@ fn hash_qa_sources(manifest_dir: &Path) -> String {
     hasher.finalize_hex()
 }
 
+fn hash_cv_src_tree(manifest_dir: &Path) -> String {
+    let rust_dir = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(manifest_dir);
+    let repo_root = rust_dir.parent().unwrap_or(rust_dir);
+    let cv_src_dir = rust_dir.join("crates").join("gh-cv").join("src");
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut dirs_seen = BTreeSet::new();
+    collect_dir_files(&cv_src_dir, repo_root, &mut files, &mut dirs_seen);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+
+    let mut hasher = Sha256::new();
+    for (rel, path) in &files {
+        emit_rerun_path(path);
+        hasher.update(b"FILE:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let bytes = fs::read(path).unwrap_or_default();
+        hasher.update(&bytes);
+        hasher.update(b"\n");
+    }
+    hasher.finalize_hex()
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PROFILE");
     println!("cargo:rerun-if-env-changed=OPT_LEVEL");
@@ -235,4 +262,6 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let digest = hash_qa_sources(&manifest_dir);
     println!("cargo:rustc-env=GH_QA_CODE_SHA256={digest}");
+    let cv_digest = hash_cv_src_tree(&manifest_dir);
+    println!("cargo:rustc-env=GH_CV_SRC_SHA256={cv_digest}");
 }

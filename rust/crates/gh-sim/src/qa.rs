@@ -6,32 +6,36 @@
 //! recorded for reference only — never used for pass/fail grading.
 
 use crate::qa_cache::{
-    SessionInputFingerprint, build_run_env_fingerprint, build_session_input_fingerprint,
-    compute_session_engine_unchanged, default_qa_cache_dir, load_cached_scenario,
-    load_cached_session, refresh_cached_session_provenance, scenario_cache_key, session_cache_key,
-    store_cached_scenario, store_cached_session,
+    CV_SRC_SHA256, DatasetCacheFingerprint, SessionInputFingerprint, build_run_env_fingerprint,
+    build_session_input_fingerprint, compute_session_engine_unchanged, default_qa_cache_dir,
+    default_relocator_cache_dir, load_cached_scenario, load_cached_session,
+    record_relocator_cache_checksums, refresh_cached_session_provenance, relocator_cache_index_path,
+    scenario_cache_key, session_cache_key, store_cached_scenario, store_cached_session,
+    verify_and_prune_relocator_cache_dir,
 };
 use crate::replay::{
     DEFAULT_DRIFT_THRESHOLD_W, ObservedFrame, RecordingFidelityReport, ReplayFullOutput,
     ReplayOptions, ReplayReport, ReplaySharedContext, TempSandboxDir, angle_diff_deg, percentile,
     resolve_current_git_commit_and_root, resolve_replay_data_dir, round3,
-    run_replay_with_context, run_replay_with_hook,
+    run_replay_with_context,
 };
 use crate::scenario::{
     DEFAULT_SCENARIOS_DIR, ScenarioFile, ScenarioResult, ScenarioSummary, format_scenario_line,
-    load_scenarios_from_dir, run_scenario, run_scenario_with_context,
+    load_scenarios_from_dir, run_scenario_with_context_and_threads,
 };
 use crate::timeline::InputReplayReport;
 use crate::truth_oracle::{TruthSummary, evaluate_truth_oracle, format_truth_col};
 use crate::verified_gt::VerifiedGtFile;
 use gh_app::BUILD_GIT_COMMIT;
-use gh_app::tracking_stack::SharedTrackingAssets;
+use gh_app::tracking_stack::{SharedTrackingAssets, SharedTrackingLoadTimings};
 use gh_core::atomic_io::{write_bytes_atomic, write_json_atomic};
-use gh_core::provenance::{DatasetFingerprint, ReplayProvenance, fingerprint_data_dir};
+use gh_core::provenance::{
+    DATASET_FILENAMES, DatasetFingerprint, ReplayProvenance, fingerprint_data_dir,
+};
 use gh_core::sha256::sha256_file;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1586,7 +1590,7 @@ pub fn compute_auto_jobs(
     work_items: usize,
 ) -> usize {
     let cpus = logical_cpus.max(1);
-    let cpu_bound = (cpus / 3).clamp(1, 12);
+    let cpu_bound = (cpus / 2).clamp(1, 12);
     let ram_budget_mb = match (avail_ram_mb, total_ram_mb) {
         (Some(avail), Some(total)) => avail.min((total * 3) / 4),
         (Some(avail), None) => avail,
@@ -1601,6 +1605,67 @@ pub fn compute_auto_jobs(
 /// stays `3` at `jobs=8` on 24 CPUs, and scales up to `8` for `-QaOnly` or partial cache runs.
 pub fn compute_per_job_ffmpeg_threads(logical_cpus: usize, effective_jobs: usize) -> usize {
     (logical_cpus.max(1) / effective_jobs.max(1)).clamp(1, 8)
+}
+
+/// Computes bounded Rayon threads per QA OS worker so `effective_jobs * cv_threads` stays
+/// aligned with logical CPUs instead of oversubscribing the global pool.
+pub fn compute_worker_cv_threads(logical_cpus: usize, effective_jobs: usize) -> usize {
+    let cpus = logical_cpus.max(1);
+    let jobs = effective_jobs.max(1);
+    if jobs == 1 {
+        cpus.clamp(1, 8)
+    } else {
+        (cpus / jobs).clamp(1, 4)
+    }
+}
+
+/// Computes compressed video size in MiB per frame (0.0 for image sequences or missing data).
+pub fn compute_mb_per_frame(video_bytes: u64, frames: usize) -> f64 {
+    if frames == 0 || video_bytes == 0 {
+        return 0.0;
+    }
+    (video_bytes as f64) / (1024.0 * 1024.0) / (frames as f64)
+}
+
+/// Chooses per-item FFmpeg decoder threads from video decode intensity (`MB/frame`) and active jobs.
+/// Measured cold sweep selected `(6, 3, 2)` for heavy / medium / light bitrates at `jobs=12, cv=2`.
+pub fn compute_session_ffmpeg_threads(
+    mb_per_frame: f64,
+    logical_cpus: usize,
+    effective_jobs: usize,
+) -> usize {
+    let cap = logical_cpus.clamp(1, 8);
+    if effective_jobs <= 1 {
+        return cap;
+    }
+    let raw = if mb_per_frame >= 1.0 {
+        6
+    } else if mb_per_frame >= 0.15 {
+        3
+    } else {
+        2
+    };
+    raw.clamp(1, cap)
+}
+
+/// Estimates relative LPT scheduling weight from frames to replay and proportional video MiB.
+pub fn estimate_work_weight(
+    frames_to_run: usize,
+    total_session_frames: usize,
+    video_bytes: u64,
+) -> usize {
+    let prop_bytes = if frames_to_run == 0 || video_bytes == 0 {
+        0
+    } else if total_session_frames == 0 || frames_to_run >= total_session_frames {
+        video_bytes
+    } else {
+        ((video_bytes as u128).saturating_mul(frames_to_run as u128)
+            / (total_session_frames as u128)) as u64
+    };
+    let prop_mb = (prop_bytes / (1024 * 1024)) as usize;
+    frames_to_run
+        .saturating_mul(10)
+        .saturating_add(prop_mb.saturating_mul(5))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1964,14 +2029,20 @@ fn count_meta_lines(meta_path: &Path) -> usize {
         .count()
 }
 
-fn session_video_mb(sdir: &Path) -> usize {
+fn session_video_bytes(sdir: &Path) -> u64 {
     for name in ["video.mkv", "video.mp4"] {
         let p = sdir.join(name);
         if let Ok(meta) = std::fs::metadata(&p) {
-            return (meta.len() / (1024 * 1024)) as usize;
+            return meta.len();
         }
     }
     0
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn session_video_mb(sdir: &Path) -> usize {
+    (session_video_bytes(sdir) / (1024 * 1024)) as usize
 }
 
 type DatasetKey = (BTreeMap<String, Option<String>>, Option<String>);
@@ -1987,10 +2058,349 @@ fn dataset_key_for_dir(data_dir: &Path) -> (DatasetKey, DatasetFingerprint) {
     ((fp.0.clone(), ug_hash), fp)
 }
 
+struct PendingDatasetLoad {
+    ds_key: DatasetKey,
+    eff_data_dir: PathBuf,
+    ds_fp: DatasetFingerprint,
+    index_path: PathBuf,
+    cache_dir_to_record: Option<PathBuf>,
+}
+
+struct QaContextResolver<'a> {
+    default_data_dir: &'a Path,
+    gt_file: &'a Path,
+    current_commit: &'a str,
+    repo_root: &'a Option<PathBuf>,
+    relocator_cache_root: PathBuf,
+    verified_gt: Option<Arc<VerifiedGtFile>>,
+    engine_unchanged_cache: Arc<Mutex<HashMap<String, Option<bool>>>>,
+    shared_sandbox: Option<TempSandboxDir>,
+    verified_reloc_dirs: BTreeSet<PathBuf>,
+    persistent_reloc_dirs: BTreeSet<PathBuf>,
+    dir_key_cache: HashMap<PathBuf, (DatasetKey, DatasetFingerprint)>,
+    ctx_by_key: BTreeMap<DatasetKey, Arc<ReplaySharedContext>>,
+}
+
+impl<'a> QaContextResolver<'a> {
+    fn new(
+        default_data_dir: &'a Path,
+        gt_file: &'a Path,
+        current_commit: &'a str,
+        repo_root: &'a Option<PathBuf>,
+    ) -> Self {
+        Self {
+            default_data_dir,
+            gt_file,
+            current_commit,
+            repo_root,
+            relocator_cache_root: default_relocator_cache_dir(),
+            verified_gt: None,
+            engine_unchanged_cache: Arc::new(Mutex::new(HashMap::new())),
+            shared_sandbox: None,
+            verified_reloc_dirs: BTreeSet::new(),
+            persistent_reloc_dirs: BTreeSet::new(),
+            dir_key_cache: HashMap::new(),
+            ctx_by_key: BTreeMap::new(),
+        }
+    }
+
+    fn seed_from_cache_fingerprints(
+        &mut self,
+        ds_fp_cache: &HashMap<(PathBuf, String), DatasetCacheFingerprint>,
+    ) {
+        for ((eff_data_dir, _), cached) in ds_fp_cache {
+            if self.dir_key_cache.contains_key(eff_data_dir) {
+                continue;
+            }
+            let mut map = BTreeMap::new();
+            for &name in &DATASET_FILENAMES {
+                map.insert(
+                    name.to_owned(),
+                    cached.files.get(name).and_then(|v| v.clone()),
+                );
+            }
+            let ug_hash = cached
+                .files
+                .get("underground_db.json")
+                .and_then(|v| v.clone());
+            let ds_key = (map.clone(), ug_hash);
+            self.dir_key_cache
+                .insert(eff_data_dir.clone(), (ds_key, DatasetFingerprint(map)));
+        }
+    }
+
+    fn resolve_dir_key(
+        &mut self,
+        eff_data_dir: &Path,
+        phases: &mut QaPhaseTimings,
+    ) -> (DatasetKey, DatasetFingerprint) {
+        if let Some(cached) = self.dir_key_cache.get(eff_data_dir) {
+            return cached.clone();
+        }
+        let dh_t0 = Instant::now();
+        let computed = dataset_key_for_dir(eff_data_dir);
+        phases.dataset_hash_s += dh_t0.elapsed().as_secs_f64();
+        self.dir_key_cache
+            .insert(eff_data_dir.to_path_buf(), computed.clone());
+        computed
+    }
+
+    fn ensure_verified_gt(
+        &mut self,
+        phases: &mut QaPhaseTimings,
+    ) -> Result<Arc<VerifiedGtFile>, String> {
+        if let Some(ref gt) = self.verified_gt {
+            return Ok(Arc::clone(gt));
+        }
+        let gt_t0 = Instant::now();
+        let gt = Arc::new(VerifiedGtFile::load_or_default(self.gt_file)?);
+        phases.dataset_hash_s += gt_t0.elapsed().as_secs_f64();
+        self.verified_gt = Some(Arc::clone(&gt));
+        Ok(gt)
+    }
+
+    fn resolve_index_target(
+        &mut self,
+        ds_fp: &DatasetFingerprint,
+        sandbox_offset: usize,
+        phases: &mut QaPhaseTimings,
+    ) -> Result<(PathBuf, Option<PathBuf>), String> {
+        let persistent_target = ds_fp
+            .0
+            .get("terrain_n2_v4.npz")
+            .and_then(|opt| opt.as_deref())
+            .map(|terrain_sha| {
+                let idx_path = relocator_cache_index_path(
+                    &self.relocator_cache_root,
+                    terrain_sha,
+                    gh_cv::global_relocator::INDEX_VERSION,
+                    CV_SRC_SHA256,
+                );
+                let dir = idx_path
+                    .parent()
+                    .expect("relocator cache index path has parent dir")
+                    .to_path_buf();
+                (dir, idx_path)
+            });
+
+        if let Some((dir, idx_path)) = persistent_target {
+            let _ = std::fs::create_dir_all(&dir);
+            if self.verified_reloc_dirs.insert(dir.clone()) {
+                let chk_t0 = Instant::now();
+                verify_and_prune_relocator_cache_dir(&dir);
+                phases.relocator_index_s += chk_t0.elapsed().as_secs_f64();
+            }
+            Ok((idx_path, Some(dir)))
+        } else {
+            let sandbox = match self.shared_sandbox {
+                Some(ref sb) => sb,
+                None => {
+                    self.shared_sandbox = Some(TempSandboxDir::new("gh_sim_qa_shared")?);
+                    self.shared_sandbox.as_ref().expect("just created")
+                }
+            };
+            let idx_dir = sandbox
+                .0
+                .join(format!("idx_{}", self.ctx_by_key.len() + sandbox_offset));
+            let _ = std::fs::create_dir_all(&idx_dir);
+            Ok((
+                idx_dir.join(gh_cv::global_relocator::GLOBAL_INDEX_FILENAME),
+                None,
+            ))
+        }
+    }
+
+    fn record_loaded_context(
+        &mut self,
+        spec: PendingDatasetLoad,
+        assets: SharedTrackingAssets,
+        load_timings: SharedTrackingLoadTimings,
+        verified_gt: Arc<VerifiedGtFile>,
+        phases: &mut QaPhaseTimings,
+    ) -> Arc<ReplaySharedContext> {
+        phases.dataset_count += 1;
+        phases.relocator_total += 1;
+        if load_timings.relocator_cache_hit {
+            phases.relocator_cache_hits += 1;
+        }
+        if let Some(dir) = spec.cache_dir_to_record {
+            let chk_t0 = Instant::now();
+            record_relocator_cache_checksums(&dir);
+            phases.relocator_index_s += chk_t0.elapsed().as_secs_f64();
+            self.persistent_reloc_dirs.insert(dir);
+        }
+        let ctx = Arc::new(ReplaySharedContext {
+            tracking_assets: Arc::new(assets),
+            verified_gt,
+            current_commit: self.current_commit.to_owned(),
+            repo_root: self.repo_root.clone(),
+            dataset_fingerprint: spec.ds_fp,
+            engine_unchanged_cache: Arc::clone(&self.engine_unchanged_cache),
+            ffmpeg_threads: None,
+        });
+        self.ctx_by_key.insert(spec.ds_key, Arc::clone(&ctx));
+        ctx
+    }
+
+    /// Preloads every distinct dataset referenced by `dirs` concurrently when they map to
+    /// distinct relocator index paths, eliminating serial dataset load and duplicate hash scans.
+    fn preload_dirs(&mut self, dirs: &[&Path], phases: &mut QaPhaseTimings) -> Result<f64, String> {
+        let total_t0 = Instant::now();
+        if dirs.is_empty() {
+            return Ok(0.0);
+        }
+        let verified_gt = self.ensure_verified_gt(phases)?;
+        let mut pending: Vec<PendingDatasetLoad> = Vec::new();
+        let mut queued_keys: BTreeSet<DatasetKey> = BTreeSet::new();
+        let mut sandbox_offset = 0usize;
+
+        for &sdir in dirs {
+            let (eff_data_dir, _) = resolve_replay_data_dir(sdir, self.default_data_dir);
+            let (ds_key, ds_fp) = self.resolve_dir_key(&eff_data_dir, phases);
+            if self.ctx_by_key.contains_key(&ds_key) || !queued_keys.insert(ds_key.clone()) {
+                continue;
+            }
+            let (index_path, cache_dir_to_record) =
+                self.resolve_index_target(&ds_fp, sandbox_offset, phases)?;
+            if cache_dir_to_record.is_none() {
+                sandbox_offset += 1;
+            }
+            pending.push(PendingDatasetLoad {
+                ds_key,
+                eff_data_dir,
+                ds_fp,
+                index_path,
+                cache_dir_to_record,
+            });
+        }
+
+        if pending.is_empty() {
+            return Ok(total_t0.elapsed().as_secs_f64());
+        }
+
+        let mut seen_idx_paths = BTreeSet::new();
+        let all_distinct_paths =
+            pending.len() >= 2 && pending.iter().all(|s| seen_idx_paths.insert(&s.index_path));
+
+        if all_distinct_paths {
+            let load_wall_t0 = Instant::now();
+            let loaded: Vec<(PendingDatasetLoad, SharedTrackingAssets, SharedTrackingLoadTimings)> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = pending
+                        .into_iter()
+                        .map(|spec| {
+                            scope.spawn(move || {
+                                let (assets, timings) =
+                                    SharedTrackingAssets::load_for_data_dir_timed(
+                                        &spec.eff_data_dir,
+                                        Some(spec.index_path.clone()),
+                                        true,
+                                    );
+                                (spec, assets, timings)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("dataset preload worker panicked"))
+                        .collect()
+                });
+            let load_wall_s = load_wall_t0.elapsed().as_secs_f64();
+            let sum_raw: f64 = loaded
+                .iter()
+                .map(|(_, _, t)| t.dataset_load_s + t.relocator_index_s)
+                .sum();
+            let scale = if sum_raw > 0.0 {
+                load_wall_s / sum_raw
+            } else {
+                0.0
+            };
+            for (spec, assets, timings) in loaded {
+                phases.dataset_load_s += timings.dataset_load_s * scale;
+                phases.relocator_index_s += timings.relocator_index_s * scale;
+                self.record_loaded_context(
+                    spec,
+                    assets,
+                    timings,
+                    Arc::clone(&verified_gt),
+                    phases,
+                );
+            }
+        } else {
+            for spec in pending {
+                let (assets, timings) = SharedTrackingAssets::load_for_data_dir_timed(
+                    &spec.eff_data_dir,
+                    Some(spec.index_path.clone()),
+                    true,
+                );
+                phases.dataset_load_s += timings.dataset_load_s;
+                phases.relocator_index_s += timings.relocator_index_s;
+                self.record_loaded_context(
+                    spec,
+                    assets,
+                    timings,
+                    Arc::clone(&verified_gt),
+                    phases,
+                );
+            }
+        }
+
+        Ok(total_t0.elapsed().as_secs_f64())
+    }
+
+    fn context_for_dir(
+        &mut self,
+        sdir: &Path,
+        phases: &mut QaPhaseTimings,
+    ) -> Result<(Arc<ReplaySharedContext>, f64), String> {
+        let total_t0 = Instant::now();
+        let (eff_data_dir, _) = resolve_replay_data_dir(sdir, self.default_data_dir);
+        let (ds_key, ds_fp) = self.resolve_dir_key(&eff_data_dir, phases);
+        if let Some(existing) = self.ctx_by_key.get(&ds_key) {
+            return Ok((Arc::clone(existing), total_t0.elapsed().as_secs_f64()));
+        }
+
+        let verified_gt = self.ensure_verified_gt(phases)?;
+        let (index_path, cache_dir_to_record) =
+            self.resolve_index_target(&ds_fp, 0, phases)?;
+        let (assets, load_timings) = SharedTrackingAssets::load_for_data_dir_timed(
+            &eff_data_dir,
+            Some(index_path.clone()),
+            true,
+        );
+        phases.dataset_load_s += load_timings.dataset_load_s;
+        phases.relocator_index_s += load_timings.relocator_index_s;
+        let ctx = self.record_loaded_context(
+            PendingDatasetLoad {
+                ds_key,
+                eff_data_dir,
+                ds_fp,
+                index_path,
+                cache_dir_to_record,
+            },
+            assets,
+            load_timings,
+            verified_gt,
+            phases,
+        );
+        Ok((ctx, total_t0.elapsed().as_secs_f64()))
+    }
+
+    fn finish(self, phases: &mut QaPhaseTimings) {
+        let cl_t0 = Instant::now();
+        for dir in &self.persistent_reloc_dirs {
+            record_relocator_cache_checksums(dir);
+        }
+        drop(self.shared_sandbox);
+        phases.cleanup_s += cl_t0.elapsed().as_secs_f64();
+    }
+}
+
 enum QaWorkItem<'a> {
     Session {
         idx: usize,
         weight: usize,
+        ffmpeg_threads: usize,
         sdir: &'a PathBuf,
         session_name: String,
         codec: String,
@@ -2001,6 +2411,7 @@ enum QaWorkItem<'a> {
     Scenario {
         idx: usize,
         weight: usize,
+        ffmpeg_threads: usize,
         scenario: &'a ScenarioFile,
         sdir: PathBuf,
         cache_key: Option<String>,
@@ -2023,8 +2434,116 @@ impl QaWorkItem<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct QaItemTiming {
+    kind: &'static str,
+    name: String,
+    frames: usize,
+    worker_wall_s: f64,
+    replay_s: Option<f64>,
+    start_s: f64,
+    end_s: f64,
+    ffmpeg_threads: Option<usize>,
+    cv_threads: Option<usize>,
+    cached: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct QaPhaseTimings {
+    startup_s: f64,
+    cache_lookup_s: f64,
+    dataset_hash_s: f64,
+    dataset_load_s: f64,
+    dataset_count: usize,
+    relocator_index_s: f64,
+    relocator_cache_hits: usize,
+    relocator_total: usize,
+    scheduling_s: f64,
+    replay_wall_s: f64,
+    cleanup_s: f64,
+}
+
+fn print_qa_timing_breakdown(
+    total_run_s: f64,
+    phases: &QaPhaseTimings,
+    mut items: Vec<QaItemTiming>,
+) {
+    println!("=== QA Timing Breakdown ===");
+    println!(
+        "Phases: run={:.2}s | startup={:.2}s | cache_lookup={:.2}s | dataset_hash={:.2}s | dataset_load={:.2}s ({} sets) | relocator_index={:.2}s (hit {}/{}) | scheduling={:.2}s | replay_wall={:.2}s | cleanup={:.2}s",
+        total_run_s,
+        phases.startup_s,
+        phases.cache_lookup_s,
+        phases.dataset_hash_s,
+        phases.dataset_load_s,
+        phases.dataset_count,
+        phases.relocator_index_s,
+        phases.relocator_cache_hits,
+        phases.relocator_total,
+        phases.scheduling_s,
+        phases.replay_wall_s,
+        phases.cleanup_s
+    );
+    items.sort_by(|a, b| {
+        b.worker_wall_s
+            .total_cmp(&a.worker_wall_s)
+            .then_with(|| b.end_s.total_cmp(&a.end_s))
+            .then_with(|| a.kind.cmp(b.kind))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    println!("Items ({}, sorted by wall time):", items.len());
+    for it in &items {
+        let fps = if it.worker_wall_s > 0.0 {
+            it.frames as f64 / it.worker_wall_s
+        } else {
+            0.0
+        };
+        let loop_part = it
+            .replay_s
+            .map(|r| format!("  loop={r:>5.2}s"))
+            .unwrap_or_else(|| "             ".to_owned());
+        let ff_part = it
+            .ffmpeg_threads
+            .map(|n| format!("ff={n}"))
+            .unwrap_or_else(|| "ff=-".to_owned());
+        let cv_part = it
+            .cv_threads
+            .map(|n| format!("cv={n}"))
+            .unwrap_or_else(|| "cv=global".to_owned());
+        let tail = if it.cached {
+            "[cached]".to_owned()
+        } else {
+            format!("span={:.1}..{:.1}s", it.start_s, it.end_s)
+        };
+        println!(
+            "  {:<8} {:<44} wall={:>6.2}s{}  {:>4}f ({:>5.1} fps)  {:<5} {:<9} {}",
+            it.kind, it.name, it.worker_wall_s, loop_part, it.frames, fps, ff_part, cv_part, tail
+        );
+    }
+    let uncached_cp = items
+        .iter()
+        .filter(|it| !it.cached)
+        .max_by(|a, b| a.end_s.total_cmp(&b.end_s).then_with(|| a.worker_wall_s.total_cmp(&b.worker_wall_s)));
+    if let Some(cp) = uncached_cp {
+        println!(
+            "Critical path (makespan): {} ({}, finish={:.2}s, wall={:.2}s, {}f)",
+            cp.name, cp.kind, cp.end_s, cp.worker_wall_s, cp.frames
+        );
+        if let Some(longest) = items.iter().find(|it| !it.cached)
+            && (longest.name != cp.name || longest.kind != cp.kind)
+        {
+            println!(
+                "Longest item: {} ({}, wall={:.2}s, finish={:.2}s, {}f)",
+                longest.name, longest.kind, longest.worker_wall_s, longest.end_s, longest.frames
+            );
+        }
+    }
+    let _ = std::io::stdout().flush();
+}
+
 /// Runs `gh-sim qa` (verification mode or `--bless` mode) across discovered sessions.
 pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
+    let run_t0 = Instant::now();
     if opts.jobs == Some(0) {
         return Err("--jobs must be >= 1".to_owned());
     }
@@ -2103,16 +2622,45 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
     println!("{sep}");
     let _ = std::io::stdout().flush();
 
+    let mut phases = QaPhaseTimings {
+        startup_s: run_t0.elapsed().as_secs_f64(),
+        ..Default::default()
+    };
+    let mut item_timings: Vec<QaItemTiming> = Vec::with_capacity(total_work);
+
     let mut cache_hits = 0usize;
     let mut effective_jobs = 1usize;
     let results: Vec<QaSessionResult>;
     let scenario_results: Vec<ScenarioResult>;
 
     if opts.jobs == Some(1) {
-        // Explicit serial path (`--jobs 1`): matches original unshared execution.
+        // Explicit serial path (`--jobs 1`): uses shared datasets, persistent relocator cache,
+        // and bounded single-worker CV/FFmpeg pools for deterministic parity with auto mode.
+        let cpus = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let worker_cv_threads = compute_worker_cv_threads(cpus, 1);
+        let worker_pool = gh_cv::rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_cv_threads)
+            .thread_name(|i| format!("gh-qa-ser-{i}"))
+            .build()
+            .unwrap_or_else(|_| {
+                gh_cv::rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("single-thread worker rayon pool")
+            });
+        let mut ctx_resolver = QaContextResolver::new(
+            &opts.data_dir,
+            &opts.gt_file,
+            &current_commit,
+            &repo_root,
+        );
         let mut ser_results = Vec::with_capacity(session_dirs.len());
         let mut ds_fp_cache = HashMap::new();
         let mut sess_fp_cache: HashMap<PathBuf, Option<SessionInputFingerprint>> = HashMap::new();
+        let mut ctx_wall_s = 0.0f64;
+        let ser_t0 = Instant::now();
 
         for sdir in &session_dirs {
             let session_name = sdir
@@ -2120,6 +2668,7 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("session")
                 .to_owned();
+            let cl_t0 = Instant::now();
             let sess_fp = if env_fp.is_some() {
                 let fp = build_session_input_fingerprint(sdir, &opts.data_dir, &mut ds_fp_cache);
                 sess_fp_cache.insert(sdir.clone(), fp.clone());
@@ -2143,13 +2692,42 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 && let Some(mut cached) = load_cached_session(&cache_dir, key)
             {
                 refresh_cached_session_provenance(&mut cached, &current_commit);
+                phases.cache_lookup_s += cl_t0.elapsed().as_secs_f64();
                 cache_hits += 1;
+                item_timings.push(QaItemTiming {
+                    kind: "session",
+                    name: cached.session_name.clone(),
+                    frames: cached.frames,
+                    worker_wall_s: cached.wall_elapsed_s,
+                    replay_s: Some(cached.wall_elapsed_s),
+                    start_s: 0.0,
+                    end_s: 0.0,
+                    ffmpeg_threads: None,
+                    cv_threads: None,
+                    cached: true,
+                });
                 println!("{}", format_qa_row(&cached));
                 let _ = std::io::stdout().flush();
                 ser_results.push(cached);
                 continue;
             }
+            phases.cache_lookup_s += cl_t0.elapsed().as_secs_f64();
 
+            ctx_resolver.seed_from_cache_fingerprints(&ds_fp_cache);
+            let (ctx, cw_s) = ctx_resolver.context_for_dir(sdir, &mut phases)?;
+            ctx_wall_s += cw_s;
+
+            let item_t0 = Instant::now();
+            let item_start_s = (ser_t0.elapsed().as_secs_f64() - phases.cache_lookup_s - ctx_wall_s)
+                .max(0.0);
+
+            let meta_lines = count_meta_lines(&sdir.join("meta.jsonl"));
+            let vid_bytes = session_video_bytes(sdir);
+            let ff_threads = compute_session_ffmpeg_threads(
+                compute_mb_per_frame(vid_bytes, meta_lines),
+                cpus,
+                1,
+            );
             let (codec, color_safe) = read_session_codec_info(sdir);
             let replay_opts = ReplayOptions {
                 source_dir: sdir.clone(),
@@ -2159,42 +2737,64 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 ug_dir: None,
                 paimon_cache_path: None,
                 ffmpeg_path: opts.ffmpeg_path.clone(),
+                ffmpeg_threads: Some(ff_threads),
                 max_frames: None,
                 drift_threshold_w: eff_thresholds.pos_threshold_w,
                 verify_mmap_view: true,
                 render_out: None,
                 out_report: None,
             };
-            let replay_out = run_replay_with_hook(&replay_opts, None)?;
+            let replay_out =
+                worker_pool.install(|| run_replay_with_context(&replay_opts, None, Some(&ctx)))?;
             let base_entry = baseline.sessions.get(&session_name).cloned();
-            let (result, blessed_entry) = finalize_session_result(
-                sdir,
-                session_name.clone(),
-                codec,
-                color_safe,
-                replay_out,
-                opts,
-                &eff_thresholds,
-                base_entry.as_ref(),
-            )?;
+            let (result, blessed_entry) = worker_pool.install(|| {
+                finalize_session_result(
+                    sdir,
+                    session_name.clone(),
+                    codec,
+                    color_safe,
+                    replay_out,
+                    opts,
+                    &eff_thresholds,
+                    base_entry.as_ref(),
+                )
+            })?;
             if let Some(entry) = blessed_entry {
                 baseline.sessions.insert(session_name, entry);
             }
             if let Some(ref key) = sess_key {
                 store_cached_session(&cache_dir, key, &result);
             }
+            let item_wall_s = item_t0.elapsed().as_secs_f64();
+            let item_end_s = (ser_t0.elapsed().as_secs_f64() - phases.cache_lookup_s - ctx_wall_s)
+                .max(0.0);
+            item_timings.push(QaItemTiming {
+                kind: "session",
+                name: result.session_name.clone(),
+                frames: result.frames,
+                worker_wall_s: item_wall_s,
+                replay_s: Some(result.wall_elapsed_s),
+                start_s: item_start_s,
+                end_s: item_end_s,
+                ffmpeg_threads: Some(ff_threads),
+                cv_threads: Some(worker_cv_threads),
+                cached: false,
+            });
             println!("{}", format_qa_row(&result));
             let _ = std::io::stdout().flush();
             ser_results.push(result);
         }
 
         if opts.bless {
+            let bl_t0 = Instant::now();
             baseline.save_atomic(&opts.baseline_path)?;
+            phases.cleanup_s += bl_t0.elapsed().as_secs_f64();
         }
 
         let mut ser_scenarios = Vec::with_capacity(selected_scenarios.len());
         for sc in &selected_scenarios {
             let sdir = &session_dirs_by_name[&sc.session];
+            let cl_t0 = Instant::now();
             let sess_fp = if env_fp.is_some() {
                 if let Some(cached) = sess_fp_cache.get(sdir) {
                     cached.clone()
@@ -2213,26 +2813,77 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
             if let Some(ref key) = sc_key
                 && let Some(cached) = load_cached_scenario(&cache_dir, key)
             {
+                phases.cache_lookup_s += cl_t0.elapsed().as_secs_f64();
                 cache_hits += 1;
+                item_timings.push(QaItemTiming {
+                    kind: "scenario",
+                    name: cached.name.clone(),
+                    frames: cached.frames_replayed,
+                    worker_wall_s: cached.wall_elapsed_s,
+                    replay_s: None,
+                    start_s: 0.0,
+                    end_s: 0.0,
+                    ffmpeg_threads: None,
+                    cv_threads: None,
+                    cached: true,
+                });
                 println!("{}", format_scenario_line(&cached));
                 let _ = std::io::stdout().flush();
                 ser_scenarios.push(cached);
                 continue;
             }
-            let sc_res = run_scenario(
-                sc,
-                sdir,
-                &opts.data_dir,
-                &opts.gt_file,
-                opts.ffmpeg_path.as_deref(),
-            )?;
+            phases.cache_lookup_s += cl_t0.elapsed().as_secs_f64();
+
+            ctx_resolver.seed_from_cache_fingerprints(&ds_fp_cache);
+            let (ctx, cw_s) = ctx_resolver.context_for_dir(sdir, &mut phases)?;
+            ctx_wall_s += cw_s;
+
+            let item_t0 = Instant::now();
+            let item_start_s = (ser_t0.elapsed().as_secs_f64() - phases.cache_lookup_s - ctx_wall_s)
+                .max(0.0);
+            let meta_lines = count_meta_lines(&sdir.join("meta.jsonl"));
+            let vid_bytes = session_video_bytes(sdir);
+            let ff_threads = compute_session_ffmpeg_threads(
+                compute_mb_per_frame(vid_bytes, meta_lines),
+                cpus,
+                1,
+            );
+            let sc_res = worker_pool.install(|| {
+                run_scenario_with_context_and_threads(
+                    sc,
+                    sdir,
+                    &opts.data_dir,
+                    &opts.gt_file,
+                    opts.ffmpeg_path.as_deref(),
+                    Some(&ctx),
+                    Some(ff_threads),
+                )
+            })?;
             if let Some(ref key) = sc_key {
                 store_cached_scenario(&cache_dir, key, &sc_res);
             }
+            let item_wall_s = item_t0.elapsed().as_secs_f64();
+            let item_end_s = (ser_t0.elapsed().as_secs_f64() - phases.cache_lookup_s - ctx_wall_s)
+                .max(0.0);
+            item_timings.push(QaItemTiming {
+                kind: "scenario",
+                name: sc_res.name.clone(),
+                frames: sc_res.frames_replayed,
+                worker_wall_s: item_wall_s,
+                replay_s: None,
+                start_s: item_start_s,
+                end_s: item_end_s,
+                ffmpeg_threads: Some(ff_threads),
+                cv_threads: Some(worker_cv_threads),
+                cached: false,
+            });
             println!("{}", format_scenario_line(&sc_res));
             let _ = std::io::stdout().flush();
             ser_scenarios.push(sc_res);
         }
+        phases.replay_wall_s =
+            (ser_t0.elapsed().as_secs_f64() - phases.cache_lookup_s - ctx_wall_s).max(0.0);
+        ctx_resolver.finish(&mut phases);
         results = ser_results;
         scenario_results = ser_scenarios;
     } else {
@@ -2242,6 +2893,7 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
             selected_scenarios.len(),
             opts.bless,
         );
+        let cache_t0 = Instant::now();
         let mut ds_fp_cache = HashMap::new();
         let mut sess_fp_cache: HashMap<PathBuf, Option<SessionInputFingerprint>> = HashMap::new();
         let mut pending_sessions = Vec::new();
@@ -2277,6 +2929,18 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
             {
                 refresh_cached_session_provenance(&mut cached, &current_commit);
                 cache_hits += 1;
+                item_timings.push(QaItemTiming {
+                    kind: "session",
+                    name: cached.session_name.clone(),
+                    frames: cached.frames,
+                    worker_wall_s: cached.wall_elapsed_s,
+                    replay_s: Some(cached.wall_elapsed_s),
+                    start_s: 0.0,
+                    end_s: 0.0,
+                    ffmpeg_threads: None,
+                    cv_threads: None,
+                    cached: true,
+                });
                 coord.push_session(idx, cached, None);
                 continue;
             }
@@ -2304,14 +2968,28 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 && let Some(cached) = load_cached_scenario(&cache_dir, key)
             {
                 cache_hits += 1;
+                item_timings.push(QaItemTiming {
+                    kind: "scenario",
+                    name: cached.name.clone(),
+                    frames: cached.frames_replayed,
+                    worker_wall_s: cached.wall_elapsed_s,
+                    replay_s: None,
+                    start_s: 0.0,
+                    end_s: 0.0,
+                    ffmpeg_threads: None,
+                    cv_threads: None,
+                    cached: true,
+                });
                 coord.push_scenario(idx, cached);
                 continue;
             }
             pending_scenarios.push((idx, sc, sdir, sc_key));
         }
+        phases.cache_lookup_s = cache_t0.elapsed().as_secs_f64();
 
         let uncached_count = pending_sessions.len() + pending_scenarios.len();
         if uncached_count > 0 {
+            let prep_t0 = Instant::now();
             let cpus = std::thread::available_parallelism()
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1);
@@ -2324,62 +3002,48 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                     compute_auto_jobs(cpus, avail_mb, total_mb, uncached_count)
                 }
             };
-            // Bound per-worker ffmpeg decoder threads so N parallel QA sessions do not spawn
-            // N * logical_cpus decoder threads competing against Rayon CV workers.
-            let per_job_ffmpeg_threads =
-                Some(compute_per_job_ffmpeg_threads(cpus, effective_jobs));
+            let worker_cv_threads = compute_worker_cv_threads(cpus, effective_jobs);
 
-            let shared_sandbox = TempSandboxDir::new("gh_sim_qa_shared")?;
-            let verified_gt = Arc::new(VerifiedGtFile::load_or_default(&opts.gt_file)?);
-            let engine_unchanged_cache = Arc::new(Mutex::new(HashMap::new()));
-            let mut ctx_by_key: BTreeMap<DatasetKey, Arc<ReplaySharedContext>> = BTreeMap::new();
-            let mut ctx_for_dir = |sdir: &Path| -> Arc<ReplaySharedContext> {
-                let (eff_data_dir, _) = resolve_replay_data_dir(sdir, &opts.data_dir);
-                let (ds_key, ds_fp) = dataset_key_for_dir(&eff_data_dir);
-                if let Some(existing) = ctx_by_key.get(&ds_key) {
-                    return Arc::clone(existing);
-                }
-                let idx_num = ctx_by_key.len();
-                let idx_dir = shared_sandbox.0.join(format!("idx_{idx_num}"));
-                let _ = std::fs::create_dir_all(&idx_dir);
-                let tracking_assets = Arc::new(SharedTrackingAssets::load_for_data_dir(
-                    &eff_data_dir,
-                    Some(idx_dir.join(gh_cv::global_relocator::GLOBAL_INDEX_FILENAME)),
-                    true,
-                ));
-                let ctx = Arc::new(ReplaySharedContext {
-                    tracking_assets,
-                    verified_gt: Arc::clone(&verified_gt),
-                    current_commit: current_commit.clone(),
-                    repo_root: repo_root.clone(),
-                    dataset_fingerprint: ds_fp,
-                    engine_unchanged_cache: Arc::clone(&engine_unchanged_cache),
-                    ffmpeg_threads: per_job_ffmpeg_threads,
-                });
-                ctx_by_key.insert(ds_key, Arc::clone(&ctx));
-                ctx
-            };
+            let mut ctx_resolver = QaContextResolver::new(
+                &opts.data_dir,
+                &opts.gt_file,
+                &current_commit,
+                &repo_root,
+            );
+            ctx_resolver.seed_from_cache_fingerprints(&ds_fp_cache);
+            let preload_targets: Vec<&Path> = pending_sessions
+                .iter()
+                .map(|(_, sdir, _, _)| sdir.as_path())
+                .chain(pending_scenarios.iter().map(|(_, _, sdir, _)| sdir.as_path()))
+                .collect();
+            let mut ctx_total_s = ctx_resolver.preload_dirs(&preload_targets, &mut phases)?;
 
-            let mut weight_cache: HashMap<PathBuf, (usize, usize)> = HashMap::new();
-            let mut get_session_stats = |sdir: &Path| -> (usize, usize) {
+            let mut weight_cache: HashMap<PathBuf, (usize, u64)> = HashMap::new();
+            let mut get_session_stats = |sdir: &Path| -> (usize, u64) {
                 if let Some(&v) = weight_cache.get(sdir) {
                     return v;
                 }
                 let meta_lines = count_meta_lines(&sdir.join("meta.jsonl"));
-                let vid_mb = session_video_mb(sdir);
-                weight_cache.insert(sdir.to_path_buf(), (meta_lines, vid_mb));
-                (meta_lines, vid_mb)
+                let vid_bytes = session_video_bytes(sdir);
+                weight_cache.insert(sdir.to_path_buf(), (meta_lines, vid_bytes));
+                (meta_lines, vid_bytes)
             };
-
             let mut work_items: Vec<QaWorkItem<'_>> = Vec::with_capacity(uncached_count);
             for (idx, sdir, session_name, cache_key) in pending_sessions {
-                let (meta_lines, vid_mb) = get_session_stats(sdir);
-                let weight = meta_lines.saturating_mul(10).saturating_add(vid_mb.saturating_mul(5));
+                let (meta_lines, vid_bytes) = get_session_stats(sdir);
+                let weight = estimate_work_weight(meta_lines, meta_lines, vid_bytes);
+                let ffmpeg_threads = compute_session_ffmpeg_threads(
+                    compute_mb_per_frame(vid_bytes, meta_lines),
+                    cpus,
+                    effective_jobs,
+                );
                 let (codec, color_safe) = read_session_codec_info(sdir);
-                let ctx = ctx_for_dir(sdir);
+                let (ctx, cw_s) = ctx_resolver.context_for_dir(sdir, &mut phases)?;
+                ctx_total_s += cw_s;
                 work_items.push(QaWorkItem::Session {
                     idx,
                     weight,
+                    ffmpeg_threads,
                     sdir,
                     session_name,
                     codec,
@@ -2389,15 +3053,20 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 });
             }
             for (idx, sc, sdir, cache_key) in pending_scenarios {
-                let (_, vid_mb) = get_session_stats(&sdir);
-                let weight = sc
-                    .last_needed_frame()
-                    .saturating_mul(10)
-                    .saturating_add(vid_mb);
-                let ctx = ctx_for_dir(&sdir);
+                let (meta_lines, vid_bytes) = get_session_stats(&sdir);
+                let frames_to_run = sc.last_needed_frame();
+                let weight = estimate_work_weight(frames_to_run, meta_lines, vid_bytes);
+                let ffmpeg_threads = compute_session_ffmpeg_threads(
+                    compute_mb_per_frame(vid_bytes, meta_lines),
+                    cpus,
+                    effective_jobs,
+                );
+                let (ctx, cw_s) = ctx_resolver.context_for_dir(&sdir, &mut phases)?;
+                ctx_total_s += cw_s;
                 work_items.push(QaWorkItem::Scenario {
                     idx,
                     weight,
+                    ffmpeg_threads,
                     scenario: sc,
                     sdir,
                     cache_key,
@@ -2405,31 +3074,55 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                 });
             }
             work_items.sort_by_key(|w| (w.sort_key(), w.weight()));
+            phases.scheduling_s = (prep_t0.elapsed().as_secs_f64() - ctx_total_s).max(0.0);
 
             let queue = Mutex::new(VecDeque::from(work_items));
             let coord_mutex = Mutex::new(coord);
+            let timings_mutex = Mutex::new(item_timings);
             let abort = AtomicBool::new(false);
             let first_err: Mutex<Option<String>> = Mutex::new(None);
-            let baseline_sessions = &baseline.sessions;
             let cache_dir_ref = cache_enabled.then_some(cache_dir.as_path());
+            let replay_t0 = Instant::now();
+
+            let queue_ref = &queue;
+            let coord_ref = &coord_mutex;
+            let timings_ref = &timings_mutex;
+            let abort_ref = &abort;
+            let first_err_ref = &first_err;
+            let baseline_sessions_ref = &baseline.sessions;
+            let eff_thresholds_ref = &eff_thresholds;
+            let replay_t0_ref = &replay_t0;
 
             std::thread::scope(|scope| {
-                for _worker_id in 0..effective_jobs {
-                    scope.spawn(|| {
+                for worker_id in 0..effective_jobs {
+                    scope.spawn(move || {
+                        let worker_pool = gh_cv::rayon::ThreadPoolBuilder::new()
+                            .num_threads(worker_cv_threads)
+                            .thread_name(move |i| format!("gh-qa-w{worker_id}-{i}"))
+                            .build()
+                            .unwrap_or_else(|_| {
+                                gh_cv::rayon::ThreadPoolBuilder::new()
+                                    .num_threads(1)
+                                    .build()
+                                    .expect("single-thread worker rayon pool")
+                            });
                         loop {
-                            if abort.load(Ordering::Acquire) {
+                            if abort_ref.load(Ordering::Acquire) {
                                 break;
                             }
                             let next = {
-                                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut q = queue_ref.lock().unwrap_or_else(|e| e.into_inner());
                                 q.pop_front()
                             };
                             let Some(item) = next else {
                                 break;
                             };
+                            let item_t0 = Instant::now();
+                            let item_start_s = replay_t0_ref.elapsed().as_secs_f64();
                             match item {
                                 QaWorkItem::Session {
                                     idx,
+                                    ffmpeg_threads,
                                     sdir,
                                     session_name,
                                     codec,
@@ -2446,17 +3139,18 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                                         ug_dir: None,
                                         paimon_cache_path: None,
                                         ffmpeg_path: opts.ffmpeg_path.clone(),
+                                        ffmpeg_threads: Some(ffmpeg_threads),
                                         max_frames: None,
-                                        drift_threshold_w: eff_thresholds.pos_threshold_w,
+                                        drift_threshold_w: eff_thresholds_ref.pos_threshold_w,
                                         verify_mmap_view: true,
                                         render_out: None,
                                         out_report: None,
                                     };
-                                    let outcome =
+                                    let outcome = worker_pool.install(|| {
                                         run_replay_with_context(&replay_opts, None, Some(&ctx))
                                             .and_then(|replay_out| {
                                                 let base_sess =
-                                                    baseline_sessions.get(&session_name);
+                                                    baseline_sessions_ref.get(&session_name);
                                                 finalize_session_result(
                                                     sdir,
                                                     session_name,
@@ -2464,10 +3158,13 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                                                     color_safe,
                                                     replay_out,
                                                     opts,
-                                                    &eff_thresholds,
+                                                    eff_thresholds_ref,
                                                     base_sess,
                                                 )
-                                            });
+                                            })
+                                    });
+                                    let item_wall_s = item_t0.elapsed().as_secs_f64();
+                                    let item_end_s = replay_t0_ref.elapsed().as_secs_f64();
                                     match outcome {
                                         Ok((res, blessed_entry)) => {
                                             if let (Some(cdir), Some(key)) =
@@ -2475,14 +3172,29 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                                             {
                                                 store_cached_session(cdir, key, &res);
                                             }
-                                            let mut c = coord_mutex
+                                            timings_ref
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push(QaItemTiming {
+                                                    kind: "session",
+                                                    name: res.session_name.clone(),
+                                                    frames: res.frames,
+                                                    worker_wall_s: item_wall_s,
+                                                    replay_s: Some(res.wall_elapsed_s),
+                                                    start_s: item_start_s,
+                                                    end_s: item_end_s,
+                                                    ffmpeg_threads: Some(ffmpeg_threads),
+                                                    cv_threads: Some(worker_cv_threads),
+                                                    cached: false,
+                                                });
+                                            let mut c = coord_ref
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
                                             c.push_session(idx, res, blessed_entry);
                                         }
                                         Err(e) => {
-                                            abort.store(true, Ordering::Release);
-                                            let mut fe = first_err
+                                            abort_ref.store(true, Ordering::Release);
+                                            let mut fe = first_err_ref
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
                                             if fe.is_none() {
@@ -2494,20 +3206,26 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                                 }
                                 QaWorkItem::Scenario {
                                     idx,
+                                    ffmpeg_threads,
                                     scenario,
                                     sdir,
                                     cache_key,
                                     ctx,
                                     ..
                                 } => {
-                                    let outcome = run_scenario_with_context(
-                                        scenario,
-                                        &sdir,
-                                        &opts.data_dir,
-                                        &opts.gt_file,
-                                        opts.ffmpeg_path.as_deref(),
-                                        Some(&ctx),
-                                    );
+                                    let outcome = worker_pool.install(|| {
+                                        run_scenario_with_context_and_threads(
+                                            scenario,
+                                            &sdir,
+                                            &opts.data_dir,
+                                            &opts.gt_file,
+                                            opts.ffmpeg_path.as_deref(),
+                                            Some(&ctx),
+                                            Some(ffmpeg_threads),
+                                        )
+                                    });
+                                    let item_wall_s = item_t0.elapsed().as_secs_f64();
+                                    let item_end_s = replay_t0_ref.elapsed().as_secs_f64();
                                     match outcome {
                                         Ok(sc_res) => {
                                             if let (Some(cdir), Some(key)) =
@@ -2515,14 +3233,29 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                                             {
                                                 store_cached_scenario(cdir, key, &sc_res);
                                             }
-                                            let mut c = coord_mutex
+                                            timings_ref
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push(QaItemTiming {
+                                                    kind: "scenario",
+                                                    name: sc_res.name.clone(),
+                                                    frames: sc_res.frames_replayed,
+                                                    worker_wall_s: item_wall_s,
+                                                    replay_s: None,
+                                                    start_s: item_start_s,
+                                                    end_s: item_end_s,
+                                                    ffmpeg_threads: Some(ffmpeg_threads),
+                                                    cv_threads: Some(worker_cv_threads),
+                                                    cached: false,
+                                                });
+                                            let mut c = coord_ref
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
                                             c.push_scenario(idx, sc_res);
                                         }
                                         Err(e) => {
-                                            abort.store(true, Ordering::Release);
-                                            let mut fe = first_err
+                                            abort_ref.store(true, Ordering::Release);
+                                            let mut fe = first_err_ref
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
                                             if fe.is_none() {
@@ -2537,18 +3270,23 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
                     });
                 }
             });
+            phases.replay_wall_s = replay_t0.elapsed().as_secs_f64();
+            ctx_resolver.finish(&mut phases);
 
             if let Some(err) = first_err.into_inner().unwrap_or(None) {
                 return Err(err);
             }
             coord = coord_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
+            item_timings = timings_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
         }
 
         if opts.bless {
+            let bl_t0 = Instant::now();
             for (k, v) in coord.blessed_entries {
                 baseline.sessions.insert(k, v);
             }
             baseline.save_atomic(&opts.baseline_path)?;
+            phases.cleanup_s += bl_t0.elapsed().as_secs_f64();
         }
         results = coord
             .sessions
@@ -2692,6 +3430,7 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
     };
 
     if let Some(ref out_dir) = opts.out_dir {
+        let out_t0 = Instant::now();
         std::fs::create_dir_all(out_dir)
             .map_err(|e| format!("failed to create --out dir {}: {e}", out_dir.display()))?;
         let report_path = out_dir.join(QA_REPORT_FILENAME);
@@ -2699,7 +3438,10 @@ pub fn run_qa(opts: &QaOptions) -> Result<QaReport, String> {
             .map_err(|e| format!("failed to serialize qa_report: {e}"))?;
         write_json_atomic(&report_path, &val)
             .map_err(|e| format!("failed to write {}: {e}", report_path.display()))?;
+        phases.cleanup_s += out_t0.elapsed().as_secs_f64();
     }
+
+    print_qa_timing_breakdown(run_t0.elapsed().as_secs_f64(), &phases, item_timings);
 
     Ok(report)
 }
@@ -4679,10 +5421,10 @@ mod tests {
 
     #[test]
     fn compute_auto_jobs_respects_cpu_ram_and_work_caps() {
-        assert_eq!(compute_auto_jobs(24, Some(48_000), Some(65_000), 28), 8);
-        assert_eq!(compute_auto_jobs(16, Some(32_000), Some(32_000), 28), 5);
-        assert_eq!(compute_auto_jobs(8, Some(16_000), Some(16_000), 28), 2);
-        assert_eq!(compute_auto_jobs(4, Some(16_000), Some(16_000), 28), 1);
+        assert_eq!(compute_auto_jobs(24, Some(48_000), Some(65_000), 28), 12);
+        assert_eq!(compute_auto_jobs(16, Some(32_000), Some(32_000), 28), 8);
+        assert_eq!(compute_auto_jobs(8, Some(16_000), Some(16_000), 28), 4);
+        assert_eq!(compute_auto_jobs(4, Some(16_000), Some(16_000), 28), 2);
         assert_eq!(compute_auto_jobs(64, Some(128_000), Some(128_000), 28), 12);
         // Low RAM caps workers below cpu_bound
         assert_eq!(compute_auto_jobs(24, Some(4_096), Some(8_192), 28), 2);
@@ -4698,6 +5440,100 @@ mod tests {
         assert_eq!(compute_per_job_ffmpeg_threads(24, 4), 6);
         assert_eq!(compute_per_job_ffmpeg_threads(24, 8), 3);
         assert_eq!(compute_per_job_ffmpeg_threads(8, 8), 1);
+    }
+
+    #[test]
+    fn compute_mb_per_frame_handles_zero_and_scales() {
+        assert_eq!(compute_mb_per_frame(0, 100), 0.0);
+        assert_eq!(compute_mb_per_frame(1024 * 1024, 0), 0.0);
+        let heavy = compute_mb_per_frame(200 * 1024 * 1024, 100);
+        assert!((heavy - 2.0).abs() < 1e-9);
+        let light = compute_mb_per_frame(8 * 1024 * 1024, 100);
+        assert!((light - 0.08).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_worker_cv_threads_stays_within_cpu_budget() {
+        assert_eq!(compute_worker_cv_threads(24, 5), 4);
+        assert_eq!(compute_worker_cv_threads(24, 6), 4);
+        assert_eq!(compute_worker_cv_threads(24, 8), 3);
+        assert_eq!(compute_worker_cv_threads(24, 12), 2);
+        assert_eq!(compute_worker_cv_threads(24, 1), 8);
+        assert_eq!(compute_worker_cv_threads(16, 4), 4);
+        assert_eq!(compute_worker_cv_threads(8, 2), 4);
+        assert_eq!(compute_worker_cv_threads(4, 1), 4);
+        assert_eq!(compute_worker_cv_threads(2, 8), 1);
+    }
+
+    #[test]
+    fn compute_session_ffmpeg_threads_scales_by_mb_per_frame_and_jobs() {
+        // Multi-worker tiers: heavy (>=1.0), medium (>=0.15), light (<0.15 / image)
+        assert_eq!(compute_session_ffmpeg_threads(2.0, 24, 12), 6);
+        assert_eq!(compute_session_ffmpeg_threads(0.25, 24, 12), 3);
+        assert_eq!(compute_session_ffmpeg_threads(0.08, 24, 12), 2);
+        assert_eq!(compute_session_ffmpeg_threads(0.0, 24, 12), 2);
+        // Capped by low logical CPU count
+        assert_eq!(compute_session_ffmpeg_threads(2.5, 4, 2), 4);
+        // Single-worker (-QaOnly / --jobs 1) scales up to CPU cap (<= 8)
+        assert_eq!(compute_session_ffmpeg_threads(0.08, 24, 1), 8);
+        assert_eq!(compute_session_ffmpeg_threads(2.0, 4, 1), 4);
+    }
+
+    #[test]
+    fn estimate_work_weight_orders_heavy_sessions_and_scales_scenarios_proportionally() {
+        let heavy_w = estimate_work_weight(1654, 1654, 3115 * 1024 * 1024);
+        let light_w = estimate_work_weight(1340, 1340, 107 * 1024 * 1024);
+        assert!(heavy_w > light_w, "{heavy_w} <= {light_w}");
+
+        // Scenario replaying 233 of 709 frames gets proportional video bytes, not full session bytes.
+        let full_w = estimate_work_weight(709, 709, 1404 * 1024 * 1024);
+        let scenario_w = estimate_work_weight(233, 709, 1404 * 1024 * 1024);
+        assert!(scenario_w < full_w / 2, "{scenario_w} vs {full_w}");
+        assert_eq!(estimate_work_weight(10, 893, 0), 100);
+    }
+
+    #[test]
+    fn context_resolver_memoizes_and_seeds_dataset_keys() {
+        let tmp = TempDir::new("gh_sim_ctx_resolver_memo");
+        let data_a = tmp.0.join("data_a");
+        let data_b = tmp.0.join("data_b");
+        std::fs::create_dir_all(&data_a).unwrap();
+        std::fs::create_dir_all(&data_b).unwrap();
+        std::fs::write(data_a.join("multimap_v4.json"), br#"{"version":"4.0.0","maps":{}}"#)
+            .unwrap();
+        std::fs::write(data_b.join("multimap_v4.json"), br#"{"version":"4.1.0","maps":{}}"#)
+            .unwrap();
+        std::fs::write(data_b.join("underground_db.json"), br#"{}"#).unwrap();
+
+        let (expected_a_key, expected_a_fp) = dataset_key_for_dir(&data_a);
+        let (expected_b_key, expected_b_fp) = dataset_key_for_dir(&data_b);
+
+        let gt_file = tmp.0.join("verified_gt.json");
+        let mut resolver = QaContextResolver::new(&data_a, &gt_file, "abc1234", &None);
+        let mut phases = QaPhaseTimings::default();
+
+        // First call hashes data_a; second call reuses dir_key_cache with zero extra hash work.
+        let (k1, fp1) = resolver.resolve_dir_key(&data_a, &mut phases);
+        assert_eq!(k1, expected_a_key);
+        assert_eq!(fp1, expected_a_fp);
+        let hash_after_first = phases.dataset_hash_s;
+        // Overwrite file on disk: cached resolution must still return memoized digest.
+        std::fs::write(data_a.join("multimap_v4.json"), br#"{"version":"changed"}"#).unwrap();
+        let (k2, fp2) = resolver.resolve_dir_key(&data_a, &mut phases);
+        assert_eq!(k2, expected_a_key);
+        assert_eq!(fp2, expected_a_fp);
+        assert_eq!(phases.dataset_hash_s, hash_after_first);
+
+        // Seed data_b from DatasetCacheFingerprint (zero re-hashing even if file deleted on disk).
+        let seeded_fp = crate::qa_cache::fingerprint_dataset_dir(&data_b, "data_dir").unwrap();
+        std::fs::remove_file(data_b.join("multimap_v4.json")).unwrap();
+        let mut cache_map = HashMap::new();
+        cache_map.insert((data_b.clone(), "data_dir".to_owned()), seeded_fp);
+        resolver.seed_from_cache_fingerprints(&cache_map);
+
+        let (kb, fpb) = resolver.resolve_dir_key(&data_b, &mut phases);
+        assert_eq!(kb, expected_b_key);
+        assert_eq!(fpb, expected_b_fp);
     }
 
     #[test]

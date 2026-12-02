@@ -138,7 +138,7 @@ struct FftPlans {
 
 /// Zoom-aware, cursor-masked phase-correlation motion estimator between consecutive frames.
 pub struct ShiftEstimator {
-    pool: Arc<rayon::ThreadPool>,
+    pool: Option<Arc<rayon::ThreadPool>>,
     plans: FftPlans,
     window: Vec<f32>,
     canvas: Vec<f32>,
@@ -167,6 +167,25 @@ impl Default for ShiftEstimator {
 
 impl ShiftEstimator {
     pub fn new() -> Self {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(TRACKER_THREADS)
+            .thread_name(|i| format!("gh-view-track-{i}"))
+            .build()
+            .unwrap_or_else(|_| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("single-thread rayon pool")
+            });
+        Self::new_with_pool(Some(Arc::new(pool)))
+    }
+
+    /// Creates a `ShiftEstimator` that runs parallel bands inside the caller's current Rayon pool.
+    pub fn new_in_current_pool() -> Self {
+        Self::new_with_pool(None)
+    }
+
+    fn new_with_pool(pool: Option<Arc<rayon::ThreadPool>>) -> Self {
         let mut planner = FftPlanner::<f32>::new();
         let plans = FftPlans {
             fwd_row: planner.plan_fft_forward(PATCH_W),
@@ -189,19 +208,9 @@ impl ShiftEstimator {
                 window[y * PATCH_W + x] = wx * wy;
             }
         }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(TRACKER_THREADS)
-            .thread_name(|i| format!("gh-view-track-{i}"))
-            .build()
-            .unwrap_or_else(|_| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
-                    .build()
-                    .expect("single-thread rayon pool")
-            });
         let zero = Complex::new(0f32, 0f32);
         Self {
-            pool: Arc::new(pool),
+            pool,
             plans,
             window,
             canvas: vec![0f32; CANVAS_W * CANVAS_H],
@@ -238,8 +247,11 @@ impl ShiftEstimator {
         zoom_r: Option<f64>,
         cursor: Option<(f64, f64)>,
     ) -> Option<ViewMotion> {
-        let pool = Arc::clone(&self.pool);
-        pool.install(|| self.push_frame_inner(frame_bgr, zoom_r, cursor))
+        if let Some(pool) = self.pool.as_ref().map(Arc::clone) {
+            pool.install(|| self.push_frame_inner(frame_bgr, zoom_r, cursor))
+        } else {
+            self.push_frame_inner(frame_bgr, zoom_r, cursor)
+        }
     }
 
     fn push_frame_inner(
@@ -796,9 +808,18 @@ impl Default for ViewTracker {
 
 impl ViewTracker {
     pub fn new(cfg: TrackerConfig) -> Self {
+        Self::with_estimator(cfg, ShiftEstimator::new())
+    }
+
+    /// Creates a `ViewTracker` whose internal [`ShiftEstimator`] executes in the caller's Rayon pool.
+    pub fn new_in_current_pool(cfg: TrackerConfig) -> Self {
+        Self::with_estimator(cfg, ShiftEstimator::new_in_current_pool())
+    }
+
+    fn with_estimator(cfg: TrackerConfig, est: ShiftEstimator) -> Self {
         Self {
             cfg,
-            est: ShiftEstimator::new(),
+            est,
             seq: 0,
             frame_dims: (0, 0),
             last_slider: None,

@@ -386,17 +386,14 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     let NpyData::F32(pts_raw) = &pts_arr.data else {
         return None;
     };
-    if pts_raw.len() != n * 2 {
+    if pts_raw.len() != n * 2 || !pts_raw.iter().all(|v| v.is_finite()) {
         return None;
     }
 
-    let scale_factor = archive
-        .get("scale_factor")
-        .and_then(|sf| match &sf.data {
-            NpyData::F32(v) if !v.is_empty() && v[0].is_finite() && v[0] > 0.0 => Some(v[0]),
-            _ => None,
-        })
-        .unwrap_or(SCALE_FACTOR);
+    let scale_factor = match &archive.get("scale_factor")?.data {
+        NpyData::F32(v) if !v.is_empty() && v[0].is_finite() && v[0] > 0.0 => v[0],
+        _ => return None,
+    };
 
     let mut des_u8 = Vec::with_capacity(n);
     for chunk in des_raw.as_chunks::<128>().0 {
@@ -526,6 +523,7 @@ struct RelocatorInner {
     build_lock: Mutex<()>,
     warmup_running: AtomicBool,
     ready: AtomicBool,
+    loaded_from_cache: AtomicBool,
     index: RwLock<Option<Arc<LoadedGlobalIndex>>>,
     sift_q: SiftExtractor,
     annulus_masks: Mutex<HashMap<usize, Arc<Array2<u8>>>>,
@@ -591,6 +589,7 @@ impl TeyvatGlobalRelocator {
                 build_lock: Mutex::new(()),
                 warmup_running: AtomicBool::new(false),
                 ready: AtomicBool::new(false),
+                loaded_from_cache: AtomicBool::new(false),
                 index: RwLock::new(None),
                 sift_q: SiftExtractor::new(160, 0.008, 15.0),
                 annulus_masks: Mutex::new(HashMap::new()),
@@ -675,6 +674,11 @@ impl TeyvatGlobalRelocator {
     #[inline]
     pub fn is_ready(&self) -> bool {
         self.inner.ready.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn loaded_from_cache(&self) -> bool {
+        self.inner.loaded_from_cache.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1220,9 +1224,9 @@ fn ensure_ready_inner(inner: &RelocatorInner) -> bool {
         .terrain_map2
         .as_ref()
         .map(|r| terrain_raster_fingerprint(r.gray.view(), &r.meta));
-    let (des_u8, pts_world, scale_f) =
+    let (des_u8, pts_world, scale_f, from_cache) =
         if let Some(loaded) = load_cached_index(&inner.cache_path, expected_fp) {
-            (loaded.des_u8, loaded.pts_world, loaded.scale_factor)
+            (loaded.des_u8, loaded.pts_world, loaded.scale_factor, true)
         } else {
         let Some(raster) = inner
             .terrain_map2
@@ -1237,13 +1241,14 @@ fn ensure_ready_inner(inner: &RelocatorInner) -> bool {
         else {
             return false;
         };
-        (des_u8, pts_world, SCALE_FACTOR)
+        (des_u8, pts_world, SCALE_FACTOR, false)
     };
 
     let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f) else {
         return false;
     };
     *inner.index.write().expect("index rwlock") = Some(loaded);
+    inner.loaded_from_cache.store(from_cache, Ordering::Release);
     inner.ready.store(true, Ordering::Release);
     true
 }
@@ -1497,6 +1502,62 @@ mod tests {
             panic!("expected I64 terrain_fingerprint");
         };
         assert_eq!(fp, &[fp_b]);
+    }
+
+    #[test]
+    fn rebuilds_cache_atomically_when_corrupted_truncated_or_invalid_schema() {
+        let tmp = TempDirGuard::new("gh_gr_corrupt_rebuild");
+        let raster = make_synthetic_terrain_512();
+        let cache_path = tmp.0.join(GLOBAL_INDEX_FILENAME);
+
+        // Initial clean build populates valid index.
+        let initial = TeyvatGlobalRelocator::new(Some(Arc::clone(&raster)), Some(cache_path.clone()), false);
+        assert!(initial.is_ready());
+        assert!(!initial.loaded_from_cache());
+
+        // Subsequent load hits cache cleanly.
+        let warm = TeyvatGlobalRelocator::new(Some(Arc::clone(&raster)), Some(cache_path.clone()), false);
+        assert!(warm.is_ready());
+        assert!(warm.loaded_from_cache());
+
+        // 1. Corrupt bytes / truncated file -> must rebuild cleanly and then hit cache again.
+        let mut bytes = std::fs::read(&cache_path).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        std::fs::write(&cache_path, &bytes).unwrap();
+        let rebuilt_trunc =
+            TeyvatGlobalRelocator::new(Some(Arc::clone(&raster)), Some(cache_path.clone()), false);
+        assert!(rebuilt_trunc.is_ready());
+        assert!(!rebuilt_trunc.loaded_from_cache());
+
+        // 2. Missing scale_factor or NaN pts_world -> must rebuild cleanly.
+        let mut bad_archive = NpzArchive::new();
+        bad_archive.insert(
+            "des_u8",
+            NpyArray::from_u8(vec![4, 128], vec![10; 4 * 128]).unwrap(),
+        );
+        bad_archive.insert(
+            "pts_world",
+            NpyArray::from_f32(vec![4, 2], vec![f32::NAN; 8]).unwrap(),
+        );
+        bad_archive.insert("index_version", NpyArray::scalar_i32(INDEX_VERSION));
+        bad_archive.insert(
+            "terrain_fingerprint",
+            NpyArray::from_i64(
+                Vec::new(),
+                vec![terrain_raster_fingerprint(raster.gray.view(), &raster.meta)],
+            )
+            .unwrap(),
+        );
+        bad_archive.write_file_atomic(&cache_path).unwrap();
+
+        let rebuilt_schema =
+            TeyvatGlobalRelocator::new(Some(Arc::clone(&raster)), Some(cache_path.clone()), false);
+        assert!(rebuilt_schema.is_ready());
+        assert!(!rebuilt_schema.loaded_from_cache());
+
+        let warm_after = TeyvatGlobalRelocator::new(Some(raster), Some(cache_path), false);
+        assert!(warm_after.is_ready());
+        assert!(warm_after.loaded_from_cache());
     }
 
     #[test]

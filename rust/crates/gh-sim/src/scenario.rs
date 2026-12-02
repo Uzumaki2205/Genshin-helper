@@ -880,6 +880,27 @@ pub fn run_scenario_with_context(
     ffmpeg_path: Option<&Path>,
     ctx: Option<&ReplaySharedContext>,
 ) -> Result<ScenarioResult, String> {
+    run_scenario_with_context_and_threads(
+        scenario,
+        session_dir,
+        data_dir,
+        gt_file,
+        ffmpeg_path,
+        ctx,
+        None,
+    )
+}
+
+/// Runs one scenario using an optional preloaded [`ReplaySharedContext`] and FFmpeg thread override.
+pub fn run_scenario_with_context_and_threads(
+    scenario: &ScenarioFile,
+    session_dir: &Path,
+    data_dir: &Path,
+    gt_file: &Path,
+    ffmpeg_path: Option<&Path>,
+    ctx: Option<&ReplaySharedContext>,
+    ffmpeg_threads: Option<usize>,
+) -> Result<ScenarioResult, String> {
     let t0 = Instant::now();
     let hook = ReplayScenarioHook {
         extra_inputs: scenario
@@ -899,6 +920,7 @@ pub fn run_scenario_with_context(
         ug_dir: None,
         paimon_cache_path: None,
         ffmpeg_path: ffmpeg_path.map(Path::to_path_buf),
+        ffmpeg_threads,
         max_frames: None,
         drift_threshold_w: crate::replay::DEFAULT_DRIFT_THRESHOLD_W,
         verify_mmap_view: false,

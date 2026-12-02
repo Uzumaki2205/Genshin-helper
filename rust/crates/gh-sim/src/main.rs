@@ -348,6 +348,7 @@ fn main() {
                 ug_dir,
                 paimon_cache_path: paimon_cache,
                 ffmpeg_path: ffmpeg,
+                ffmpeg_threads: None,
                 max_frames,
                 drift_threshold_w,
                 verify_mmap_view,

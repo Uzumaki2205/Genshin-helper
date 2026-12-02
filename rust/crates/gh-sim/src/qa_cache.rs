@@ -29,10 +29,114 @@ use std::time::UNIX_EPOCH;
 pub const QA_CACHE_SCHEMA_VERSION: u32 = 2;
 pub const QA_CACHE_DIR_NAME: &str = "gh_sim_qa_cache_v1";
 pub const QA_CODE_SHA256: &str = env!("GH_QA_CODE_SHA256");
+pub const CV_SRC_SHA256: &str = env!("GH_CV_SRC_SHA256");
+pub const RELOCATOR_CACHE_DIR_NAME: &str = "gh_sim_relocator_cache_v1";
+pub const RELOCATOR_CHECKSUMS_FILENAME: &str = "checksums.json";
 const VIDEO_SAMPLE_BYTES: usize = 64 * 1024;
 
 pub fn default_qa_cache_dir() -> PathBuf {
     std::env::temp_dir().join(QA_CACHE_DIR_NAME)
+}
+
+pub fn default_relocator_cache_dir() -> PathBuf {
+    std::env::temp_dir().join(RELOCATOR_CACHE_DIR_NAME)
+}
+
+pub fn relocator_cache_key(
+    terrain_sha256: &str,
+    index_version: i32,
+    cv_src_sha256: &str,
+) -> String {
+    let payload = format!("relocator_cache_v1\0{terrain_sha256}\0v{index_version}\0{cv_src_sha256}");
+    sha256_hex(payload.as_bytes())
+}
+
+pub fn relocator_cache_index_path(
+    cache_root: &Path,
+    terrain_sha256: &str,
+    index_version: i32,
+    cv_src_sha256: &str,
+) -> PathBuf {
+    cache_root
+        .join(relocator_cache_key(terrain_sha256, index_version, cv_src_sha256))
+        .join(gh_cv::global_relocator::GLOBAL_INDEX_FILENAME)
+}
+
+/// Validates every cached `.npz` file in `cache_dir` against `checksums.json`.
+/// Any `.npz` whose entry is missing, whose hash mismatches, or when `checksums.json` is
+/// missing/corrupt is deleted so `TeyvatGlobalRelocator` rebuilds it atomically from source.
+pub fn verify_and_prune_relocator_cache_dir(cache_dir: &Path) {
+    if !cache_dir.is_dir() {
+        return;
+    }
+    let checksums_path = cache_dir.join(RELOCATOR_CHECKSUMS_FILENAME);
+    let checksums: Option<BTreeMap<String, String>> = std::fs::read_to_string(&checksums_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok());
+    if checksums.is_none() && checksums_path.exists() {
+        let _ = std::fs::remove_file(&checksums_path);
+    }
+
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".npz") {
+            continue;
+        }
+        let valid = checksums
+            .as_ref()
+            .and_then(|map| map.get(name))
+            .is_some_and(|expected| sha256_file(&path).ok().as_deref() == Some(expected.as_str()));
+        if !valid {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Computes SHA-256 digests of all `.npz` files in `cache_dir` and atomically persists `checksums.json`.
+pub fn record_relocator_cache_checksums(cache_dir: &Path) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".npz") {
+            continue;
+        }
+        if let Ok(digest) = sha256_file(&path) {
+            map.insert(name.to_owned(), digest);
+        }
+    }
+    if map.is_empty() {
+        return;
+    }
+    let checksums_path = cache_dir.join(RELOCATOR_CHECKSUMS_FILENAME);
+    if let Ok(raw) = std::fs::read_to_string(&checksums_path)
+        && serde_json::from_str::<BTreeMap<String, String>>(&raw).ok().as_ref() == Some(&map)
+    {
+        return;
+    }
+    if let Ok(val) = serde_json::to_value(&map) {
+        let _ = write_json_atomic(&checksums_path, &val);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -805,5 +909,62 @@ mod tests {
             res.reason,
             "ok (body smoother; commit differs (rec=440090f5, cur=99999999); nav carried-over pre-web: 72 frames (legacy recording without initial_state))"
         );
+    }
+
+    #[test]
+    fn relocator_cache_key_binds_terrain_version_and_cv_sources() {
+        assert_eq!(CV_SRC_SHA256.len(), 64);
+        assert!(CV_SRC_SHA256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let k1 = relocator_cache_key("abc", 4, CV_SRC_SHA256);
+        assert_eq!(k1, relocator_cache_key("abc", 4, CV_SRC_SHA256));
+        assert_ne!(k1, relocator_cache_key("abd", 4, CV_SRC_SHA256));
+        assert_ne!(k1, relocator_cache_key("abc", 5, CV_SRC_SHA256));
+        assert_ne!(k1, relocator_cache_key("abc", 4, &"0".repeat(64)));
+
+        let root = Path::new("reloc_root");
+        let idx_path = relocator_cache_index_path(root, "abc", 4, CV_SRC_SHA256);
+        assert_eq!(
+            idx_path,
+            root.join(&k1)
+                .join(gh_cv::global_relocator::GLOBAL_INDEX_FILENAME)
+        );
+    }
+
+    #[test]
+    fn relocator_cache_checksum_verification_prunes_corrupt_or_unindexed_npz() {
+        let tmp = TempDir::new("gh_sim_reloc_chk");
+        let npz_path = tmp.0.join(gh_cv::global_relocator::GLOBAL_INDEX_FILENAME);
+        let sub_path = tmp.0.join("submap_global_index_m7_v4.npz");
+        std::fs::write(&npz_path, b"valid-main-index-bytes").unwrap();
+        std::fs::write(&sub_path, b"valid-sub-index-bytes").unwrap();
+
+        // Missing checksums.json -> unverified .npz files must be pruned, never trusted.
+        verify_and_prune_relocator_cache_dir(&tmp.0);
+        assert!(!npz_path.exists());
+        assert!(!sub_path.exists());
+
+        // Write files, record checksums, and verify clean pass leaves them intact.
+        std::fs::write(&npz_path, b"valid-main-index-bytes").unwrap();
+        std::fs::write(&sub_path, b"valid-sub-index-bytes").unwrap();
+        record_relocator_cache_checksums(&tmp.0);
+        assert!(tmp.0.join(RELOCATOR_CHECKSUMS_FILENAME).is_file());
+        verify_and_prune_relocator_cache_dir(&tmp.0);
+        assert!(npz_path.is_file());
+        assert!(sub_path.is_file());
+
+        // Flip 1 byte in npz_path (preserving length) -> npz_path pruned, sub_path kept.
+        let mut mutated = std::fs::read(&npz_path).unwrap();
+        mutated[5] ^= 0x01;
+        std::fs::write(&npz_path, &mutated).unwrap();
+        verify_and_prune_relocator_cache_dir(&tmp.0);
+        assert!(!npz_path.exists());
+        assert!(sub_path.is_file());
+
+        // Corrupt checksums.json -> remaining .npz pruned and corrupt manifest removed.
+        std::fs::write(tmp.0.join(RELOCATOR_CHECKSUMS_FILENAME), b"{bad json").unwrap();
+        verify_and_prune_relocator_cache_dir(&tmp.0);
+        assert!(!sub_path.exists());
+        assert!(!tmp.0.join(RELOCATOR_CHECKSUMS_FILENAME).exists());
     }
 }
