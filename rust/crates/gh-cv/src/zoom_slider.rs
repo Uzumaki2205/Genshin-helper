@@ -1,7 +1,7 @@
 //! Diamond-masked NCC zoom slider detector + linear scale law (`src/zoom_slider.py`).
 
 use crate::image_io::{ImageReadMode, decode_image_bytes};
-use crate::ops::color::{bgr_to_gray, frame_view_to_bgr};
+use crate::ops::color::{bgr_to_gray, frame_view_as_bgr_or_bgra, frame_view_to_bgr};
 use crate::ops::morph::draw_filled_convex_poly_u8;
 use crate::ops::ncc::{
     PreparedTemplateFft, match_template_u8_ccoeff_prepared_argmax,
@@ -296,7 +296,9 @@ impl ZoomSliderDetector {
             roi
         };
         let cached = get_diamond_template_and_mask(tpl_h, tpl_w);
-        let roi_gray = bgr_to_gray(roi_bgr).ok()?;
+        // Pass `roi` (which may be contiguous 4-ch BGRA) directly to `bgr_to_gray` so it hits the
+        // contiguous row slice fast path; `bgr_to_gray` ignores channel 3 identically.
+        let roi_gray = bgr_to_gray(roi).ok()?;
         let (gi_h, gi_w) = roi_gray.dim();
         let prep = cached.get_or_prepare_fft(gi_h, gi_w)?;
         let (_, (px0, py0)) = match_template_u8_ccoeff_prepared_argmax(roi_gray.view(), &prep).ok()?;
@@ -363,6 +365,9 @@ impl ZoomSliderDetector {
     }
 
     pub fn detect_slider_frame(frame: FrameView<'_>) -> Option<ZoomSliderResult> {
+        if let Some(bgr) = frame_view_as_bgr_or_bgra(frame) {
+            return Self::detect_slider(bgr);
+        }
         let bgr = frame_view_to_bgr(frame).ok()?;
         Self::detect_slider(bgr.view())
     }

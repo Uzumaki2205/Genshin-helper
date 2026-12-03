@@ -3,6 +3,15 @@
 
 use crate::ops::{BorderMode, CvError, CvResult, Interpolation, map_border_coord};
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3};
+use std::sync::OnceLock;
+
+fn sin_cos_table_512() -> &'static [(f64, f64); 512] {
+    static TBL: OnceLock<[(f64, f64); 512]> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let k_angle = (2.0 * std::f64::consts::PI) / 512.0;
+        std::array::from_fn(|dy| (dy as f64 * k_angle).sin_cos())
+    })
+}
 
 /// Computes 2x3 affine rotation matrix matching `cv2.getRotationMatrix2D(center, angle_ccw_deg, scale)`.
 /// Positive `angle_ccw_deg` rotates counter-clockwise in image coordinates (+X right, +Y down).
@@ -138,14 +147,45 @@ pub fn warp_affine_u8(
         Interpolation::Area => Interpolation::Linear,
         other => other,
     };
+    let src_contig;
+    let s = if let Some(sl) = src.as_slice() {
+        sl
+    } else {
+        src_contig = src.to_owned();
+        src_contig.as_slice().unwrap()
+    };
     let mut out = Array2::<u8>::zeros((dst_h, dst_w));
+    let out_s = out.as_slice_mut().expect("contiguous");
+    let w_lim = (w as isize) - 1;
+    let h_lim = (h as isize) - 1;
+    let linear = matches!(eff_interp, Interpolation::Linear);
     for dy in 0..dst_h {
         let fy = dy as f64;
-        for dx in 0..dst_w {
+        let out_row = &mut out_s[dy * dst_w..(dy + 1) * dst_w];
+        for (dx, dst_px) in out_row.iter_mut().enumerate() {
             let fx = dx as f64;
             let sx = inv_m[0] * fx + inv_m[1] * fy + inv_m[2];
             let sy = inv_m[3] * fx + inv_m[4] * fy + inv_m[5];
-            out[[dy, dx]] = sample_u8_2d(src, sx, sy, eff_interp, border);
+            if linear && sx >= 0.0 && sy >= 0.0 {
+                let x0 = sx.floor() as isize;
+                let y0 = sy.floor() as isize;
+                if x0 < w_lim && y0 < h_lim {
+                    let ux = x0 as usize;
+                    let uy = y0 as usize;
+                    let ax = sx - x0 as f64;
+                    let ay = sy - y0 as f64;
+                    let i00 = uy * w + ux;
+                    let v00 = s[i00] as f64;
+                    let v10 = s[i00 + 1] as f64;
+                    let v01 = s[i00 + w] as f64;
+                    let v11 = s[i00 + w + 1] as f64;
+                    let top = v00 + ax * (v10 - v00);
+                    let bot = v01 + ax * (v11 - v01);
+                    *dst_px = (top + ay * (bot - top)).round().clamp(0.0, 255.0) as u8;
+                    continue;
+                }
+            }
+            *dst_px = sample_u8_2d(src, sx, sy, eff_interp, border);
         }
     }
     Ok(out)
@@ -187,15 +227,28 @@ pub fn warp_polar_annulus_u8(
     let (cx, cy) = center;
     let k_angle = (2.0 * std::f64::consts::PI) / dst_h as f64;
     let k_mag = max_radius / dst_w as f64;
-    let rhos: Vec<f64> = (r_start..r_end).map(|dx| dx as f64 * k_mag).collect();
+    let mut rho_stack = [0.0f64; 128];
+    let rho_vec;
+    let rhos: &[f64] = if out_w <= 128 {
+        for (i, d) in rho_stack[..out_w].iter_mut().enumerate() {
+            *d = (r_start + i) as f64 * k_mag;
+        }
+        &rho_stack[..out_w]
+    } else {
+        rho_vec = (r_start..r_end).map(|dx| dx as f64 * k_mag).collect::<Vec<_>>();
+        &rho_vec
+    };
+    let sc_tbl = (dst_h == 512).then(sin_cos_table_512);
     let w_lim = (w - 1) as f64;
     let h_lim = (h - 1) as f64;
     let nearest = matches!(interp, Interpolation::Nearest);
     let mut out = Array2::<u8>::zeros((dst_h, out_w));
     let dst_s = out.as_slice_mut().unwrap();
     for dy in 0..dst_h {
-        let phi = dy as f64 * k_angle;
-        let (sin_p, cos_p) = phi.sin_cos();
+        let (sin_p, cos_p) = match sc_tbl {
+            Some(t) => t[dy],
+            None => (dy as f64 * k_angle).sin_cos(),
+        };
         let row = &mut dst_s[dy * out_w..(dy + 1) * out_w];
         for (ox, &rho) in rhos.iter().enumerate() {
             let sx = cx + rho * cos_p;
@@ -269,7 +322,18 @@ pub fn warp_polar_annulus_u8_hwc(
     let (cx, cy) = center;
     let k_angle = (2.0 * std::f64::consts::PI) / dst_h as f64;
     let k_mag = max_radius / dst_w as f64;
-    let rhos: Vec<f64> = (r_start..r_end).map(|dx| dx as f64 * k_mag).collect();
+    let mut rho_stack = [0.0f64; 128];
+    let rho_vec;
+    let rhos: &[f64] = if out_w <= 128 {
+        for (i, d) in rho_stack[..out_w].iter_mut().enumerate() {
+            *d = (r_start + i) as f64 * k_mag;
+        }
+        &rho_stack[..out_w]
+    } else {
+        rho_vec = (r_start..r_end).map(|dx| dx as f64 * k_mag).collect::<Vec<_>>();
+        &rho_vec
+    };
+    let sc_tbl = (dst_h == 512).then(sin_cos_table_512);
     let w_lim = (w - 1) as f64;
     let h_lim = (h - 1) as f64;
     let row_stride = w * c;
@@ -279,8 +343,10 @@ pub fn warp_polar_annulus_u8_hwc(
 
     if c == 3 && !nearest {
         for dy in 0..dst_h {
-            let phi = dy as f64 * k_angle;
-            let (sin_p, cos_p) = phi.sin_cos();
+            let (sin_p, cos_p) = match sc_tbl {
+                Some(t) => t[dy],
+                None => (dy as f64 * k_angle).sin_cos(),
+            };
             let out_row = &mut dst_s[dy * out_w * 3..(dy + 1) * out_w * 3];
             for (ox, &rho) in rhos.iter().enumerate() {
                 let sx = cx + rho * cos_p;
@@ -315,8 +381,10 @@ pub fn warp_polar_annulus_u8_hwc(
     }
 
     for dy in 0..dst_h {
-        let phi = dy as f64 * k_angle;
-        let (sin_p, cos_p) = phi.sin_cos();
+        let (sin_p, cos_p) = match sc_tbl {
+            Some(t) => t[dy],
+            None => (dy as f64 * k_angle).sin_cos(),
+        };
         let out_row = &mut dst_s[dy * out_w * c..(dy + 1) * out_w * c];
         for (ox, &rho) in rhos.iter().enumerate() {
             let sx = cx + rho * cos_p;
@@ -451,5 +519,68 @@ mod tests {
         assert_eq!(logp[[0, 0]], 128);
         // At dx=32, rho = sqrt(100) - 1 = 9 -> sx = 137
         assert_eq!(logp[[0, 32]], 137);
+    }
+
+    #[test]
+    fn warp_affine_and_polar_fast_paths_match_sample_u8_exact() {
+        let img = Array2::from_shape_fn((64, 64), |(y, x)| ((y * 19 + x * 37) % 256) as u8);
+        let m = get_rotation_matrix_2d((31.5, 31.5), 23.5, 1.0);
+        let inv_m = invert_affine_transform(&m).unwrap();
+        let warped = warp_affine_u8(
+            img.view(),
+            &m,
+            64,
+            64,
+            Interpolation::Linear,
+            false,
+            BorderMode::Replicate,
+        )
+        .unwrap();
+        for dy in 0..64 {
+            for dx in 0..64 {
+                let sx = inv_m[0] * dx as f64 + inv_m[1] * dy as f64 + inv_m[2];
+                let sy = inv_m[3] * dx as f64 + inv_m[4] * dy as f64 + inv_m[5];
+                let ref_px = sample_u8_2d(
+                    img.view(),
+                    sx,
+                    sy,
+                    Interpolation::Linear,
+                    BorderMode::Replicate,
+                );
+                assert_eq!(warped[[dy, dx]], ref_px, "({dy},{dx})");
+            }
+        }
+        let hwc = Array3::from_shape_fn((96, 96, 3), |(y, x, c)| {
+            ((y * 29 + x * 43 + c * 71) % 256) as u8
+        });
+        let p_fast = warp_polar_annulus_u8_hwc(
+            hwc.view(),
+            128,
+            512,
+            (26, 102),
+            (48.0, 48.0),
+            48.0,
+            Interpolation::Linear,
+        )
+        .unwrap();
+        assert_eq!(p_fast.dim(), (512, 76, 3));
+        // Spot-check row 137 against direct trigonometric sample
+        let phi = 137.0 * ((2.0 * std::f64::consts::PI) / 512.0);
+        let (sin_p, cos_p) = phi.sin_cos();
+        let rho = 40.0 * (48.0 / 128.0);
+        let sx = 48.0 + rho * cos_p;
+        let sy = 48.0 + rho * sin_p;
+        for ch in 0..3 {
+            let x0 = sx as usize;
+            let y0 = sy as usize;
+            let ax = (sx - x0 as f64) as f32;
+            let ay = (sy - y0 as f64) as f32;
+            let top = hwc[[y0, x0, ch]] as f32
+                + ax * (hwc[[y0, x0 + 1, ch]] as f32 - hwc[[y0, x0, ch]] as f32);
+            let bot = hwc[[y0 + 1, x0, ch]] as f32
+                + ax * (hwc[[y0 + 1, x0 + 1, ch]] as f32 - hwc[[y0 + 1, x0, ch]] as f32);
+            let exp_px = (top + ay * (bot - top) + 0.5) as u8;
+            assert_eq!(p_fast[[137, 40 - 26, ch]], exp_px);
+        }
     }
 }

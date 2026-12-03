@@ -171,22 +171,7 @@ impl MapLocator {
             frame_bgr
         };
         let n_px = h * w;
-        let mut reg = LOCATOR_IMG_SCRATCH.with(|cell| {
-            let mut im = cell.borrow_mut();
-            if im.hsv_buf.len() < n_px * 3 {
-                im.hsv_buf.resize(n_px * 3, 0);
-            }
-            if im.gray_buf.len() < n_px {
-                im.gray_buf.resize(n_px, 0);
-            }
-            let im_ref = &mut *im;
-            let hsv_s = &mut im_ref.hsv_buf[..n_px * 3];
-            let gray_s = &mut im_ref.gray_buf[..n_px];
-            fill_hsv_and_gray_into(frame_bgr, hsv_s, gray_s);
-            let hsv = ArrayView3::from_shape((h, w, 3), &*hsv_s).ok()?;
-            let frame_gray = ArrayView2::from_shape((h, w), &*gray_s).ok()?;
-            self.locate_view_inner(bgr3, hsv, frame_gray, eff_slider, hint, opts)
-        })?;
+        let mut reg = self.locate_view_inner(bgr3, frame_bgr, n_px, eff_slider, hint, opts)?;
         if off_x > 0.0 || off_y > 0.0 {
             reg.tx -= reg.scale * off_x;
             reg.ty -= reg.scale * off_y;
@@ -197,8 +182,8 @@ impl MapLocator {
     fn locate_view_inner(
         &self,
         bgr3: ArrayView3<'_, u8>,
-        hsv: ArrayView3<'_, u8>,
-        frame_gray: ArrayView2<'_, u8>,
+        raw_src: ArrayView3<'_, u8>,
+        n_px: usize,
         slider_res_override: Option<&ZoomSliderResult>,
         hint: ViewHint,
         opts: ViewOptions,
@@ -210,15 +195,55 @@ impl MapLocator {
         let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
             Some(s) => Some(s),
             None => {
-                owned_slider = ZoomSliderDetector::detect_slider(bgr3);
+                owned_slider = ZoomSliderDetector::detect_slider(raw_src);
                 owned_slider.as_ref()
             }
         };
         let zoom_t = slider_res.map(|s| s.ratio_t);
         let known_scale_m2 = ZoomSliderDetector::get_map_scale_for_dims(slider_res, 2, w, h);
 
-        let candidates =
-            self.detect_waypoint_candidates_with_gray(bgr3, None, Some(hsv), Some(frame_gray));
+        let candidates = self.detect_waypoint_candidates_with_gray(raw_src, None, None, None);
+        if candidates.len() < 2 && !allow_terrain_only {
+            return None;
+        }
+        LOCATOR_IMG_SCRATCH.with(|cell| {
+            let mut im = cell.borrow_mut();
+            if im.gray_buf.len() < n_px {
+                im.gray_buf.resize(n_px, 0);
+            }
+            let gray_s = &mut im.gray_buf[..n_px];
+            fill_gray_into(raw_src, gray_s);
+            let frame_gray = ArrayView2::from_shape((h, w), gray_s).ok()?;
+            let _terrain_scope = TerrainQueryScope::enter(frame_gray);
+            self.locate_view_with_candidates(
+                bgr3,
+                frame_gray,
+                &layer_info,
+                slider_res,
+                zoom_t,
+                known_scale_m2,
+                &candidates,
+                hint,
+                opts,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn locate_view_with_candidates(
+        &self,
+        bgr3: ArrayView3<'_, u8>,
+        frame_gray: ArrayView2<'_, u8>,
+        layer_info: &LayerInfo,
+        slider_res: Option<&ZoomSliderResult>,
+        zoom_t: Option<f64>,
+        known_scale_m2: Option<f64>,
+        candidates: &[(f64, f64, i32)],
+        hint: ViewHint,
+        opts: ViewOptions,
+    ) -> Option<ViewRegistration> {
+        let allow_terrain_only = opts.allow_terrain_only;
+        let (h, w, _) = bgr3.dim();
         let (target_map_id, target_area_id) = match hint {
             ViewHint::None => (None, None),
             ViewHint::RegionOcr => {
@@ -257,7 +282,7 @@ impl MapLocator {
             let lims: &[usize] = if candidates.len() > 12 { &[12, 18] } else { &[12] };
             for &lim in lims {
                 if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
-                    &candidates,
+                    candidates,
                     t_mid,
                     &mdata.waypoints,
                     &all_idx,
@@ -294,7 +319,7 @@ impl MapLocator {
             if opts.translation_votes
                 && let Some(s) = strict_m2
             {
-                votes = self.match_by_translation_votes_with_dims(&candidates, &m2.waypoints, &prim_idx, s, w, h);
+                votes = self.match_by_translation_votes_with_dims(candidates, &m2.waypoints, &prim_idx, s, w, h);
                 if let Some(v) = votes.as_ref()
                     && v.0.len() >= VOTE_ACCEPT_INLIERS
                 {
@@ -310,7 +335,7 @@ impl MapLocator {
                     .collect();
                 if major_idx.len() >= 2
                     && let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
-                        &candidates,
+                        candidates,
                         2,
                         &m2.waypoints,
                         &major_idx,
@@ -335,7 +360,7 @@ impl MapLocator {
                 let lims: &[usize] = if candidates.len() > 12 { &[12, 18] } else { &[12] };
                 for &lim in lims {
                     if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
-                        &candidates,
+                        candidates,
                         2,
                         &m2.waypoints,
                         &prim_idx,
@@ -360,7 +385,7 @@ impl MapLocator {
             if best.is_none() && m2.waypoints.len() > prim_idx.len() {
                 let all_idx: Vec<usize> = (0..m2.waypoints.len()).collect();
                 if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
-                    &candidates,
+                    candidates,
                     2,
                     &m2.waypoints,
                     &all_idx,
@@ -404,7 +429,7 @@ impl MapLocator {
                 let base_s = strict_sub.unwrap_or_else(|| map_base_scale_cfg(mid));
                 let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
                 if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
-                    &candidates,
+                    candidates,
                     mid,
                     &mdata.waypoints,
                     &all_idx,
@@ -538,7 +563,7 @@ impl MapLocator {
         let (mdata, inliers, mut scale, t_vec, mut rmse) = best?;
         let mut tx = t_vec[0];
         let mut ty = t_vec[1];
-        if !inliers.is_empty() {
+        let terrain_score = if !inliers.is_empty() {
             let scale_ui = ui_scale_1440(w, h);
             let adj = Self::compensate_inliers_screen_anchors(&inliers, scale_ui);
             if adj.len() >= 2 {
@@ -562,30 +587,44 @@ impl MapLocator {
             if WORLD_ANCHOR_MAP_IDS.contains(&mdata.id) {
                 ty += WORLD_ANCHOR_Y_OFFSET;
             }
-            let (tx_ref, ty_ref, terr_ok) = self.refine_transform_with_terrain(
+            let (tx_ref, ty_ref, terr_ok, refine_peak) = self
+                .refine_transform_with_terrain_and_peak(
+                    Some(frame_gray),
+                    mdata.id,
+                    scale,
+                    tx,
+                    ty,
+                    12,
+                    layer_info.is_underground,
+                );
+            if terr_ok {
+                tx = tx_ref;
+                ty = ty_ref;
+            }
+            if !terr_ok && layer_info.is_underground {
+                refine_peak.unwrap_or(0.0)
+            } else {
+                self.score_terrain_alignment_ug(
+                    Some(frame_gray),
+                    mdata.id,
+                    scale,
+                    tx,
+                    ty,
+                    if layer_info.is_underground { 12 } else { 8 },
+                    layer_info.is_underground,
+                )
+            }
+        } else {
+            self.score_terrain_alignment_ug(
                 Some(frame_gray),
                 mdata.id,
                 scale,
                 tx,
                 ty,
-                12,
+                if layer_info.is_underground { 12 } else { 8 },
                 layer_info.is_underground,
-            );
-            if terr_ok {
-                tx = tx_ref;
-                ty = ty_ref;
-            }
-        }
-
-        let terrain_score = self.score_terrain_alignment_ug(
-            Some(frame_gray),
-            mdata.id,
-            scale,
-            tx,
-            ty,
-            if layer_info.is_underground { 12 } else { 8 },
-            layer_info.is_underground,
-        );
+            )
+        };
         Some(ViewRegistration {
             map_id: mdata.id,
             scale,

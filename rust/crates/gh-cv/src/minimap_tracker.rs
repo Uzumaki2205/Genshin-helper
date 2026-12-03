@@ -764,6 +764,8 @@ pub struct MinimapGate {
     keyframe_center: Option<Vec<u8>>,
     keyframe_cam_deg: Option<f64>,
     last_annulus: Option<Vec<u8>>,
+    last_center: Option<Vec<u8>>,
+    last_alpha: Option<Vec<u8>>,
 }
 
 impl Default for MinimapGate {
@@ -841,6 +843,8 @@ impl MinimapGate {
             keyframe_center: None,
             keyframe_cam_deg: None,
             last_annulus: None,
+            last_center: None,
+            last_alpha: None,
         }
     }
 
@@ -850,6 +854,8 @@ impl MinimapGate {
         self.keyframe_center = None;
         self.keyframe_cam_deg = None;
         self.last_annulus = None;
+        self.last_center = None;
+        self.last_alpha = None;
     }
 
     fn downscale_64_array3(img: ArrayView3<'_, u8>) -> Option<(Array2<u8>, Option<Array2<u8>>)> {
@@ -1043,6 +1049,9 @@ impl MinimapGate {
             _ => 0.0,
         };
 
+        self.last_center = Some(curr_center.clone());
+        self.last_alpha = curr_alpha.clone();
+
         let stationary = frame_diff < self.stationary_diff;
         if update_keyframe && !stationary {
             self.keyframe_annulus = Some(curr_annulus);
@@ -1195,6 +1204,36 @@ impl MinimapGate {
         self.keyframe_cam_deg = cam_deg.map(wrap_angle_360);
     }
 
+    pub fn commit_last_checked_keyframe_or_array3(
+        &mut self,
+        img: ArrayView3<'_, u8>,
+        cam_deg: Option<f64>,
+    ) {
+        if let (Some(ann), Some(ctr)) = (self.last_annulus.clone(), self.last_center.clone()) {
+            self.keyframe_annulus = Some(ann);
+            self.keyframe_center = Some(ctr);
+            self.keyframe_alpha = self.last_alpha.clone();
+            self.keyframe_cam_deg = cam_deg.map(wrap_angle_360);
+        } else {
+            self.commit_keyframe_array3(img, cam_deg);
+        }
+    }
+
+    pub fn commit_last_checked_keyframe_or_gray(
+        &mut self,
+        img: ArrayView2<'_, u8>,
+        cam_deg: Option<f64>,
+    ) {
+        if let (Some(ann), Some(ctr)) = (self.last_annulus.clone(), self.last_center.clone()) {
+            self.keyframe_annulus = Some(ann);
+            self.keyframe_center = Some(ctr);
+            self.keyframe_alpha = self.last_alpha.clone();
+            self.keyframe_cam_deg = cam_deg.map(wrap_angle_360);
+        } else {
+            self.commit_keyframe_gray(img, cam_deg);
+        }
+    }
+
     pub fn commit_heading_keyframe_array3(&mut self, img: ArrayView3<'_, u8>) {
         let Some((g64, a64)) = Self::downscale_64_array3(img) else {
             return;
@@ -1213,6 +1252,25 @@ impl MinimapGate {
         };
         let gs = g64.as_slice().expect("contiguous");
         self.keyframe_center = Some(self.center_indices.iter().map(|&i| gs[i]).collect());
+    }
+
+    pub fn commit_last_checked_heading_keyframe_or_array3(&mut self, img: ArrayView3<'_, u8>) {
+        if let Some(ctr) = self.last_center.clone() {
+            self.keyframe_center = Some(ctr);
+            if let Some(a) = self.last_alpha.clone() {
+                self.keyframe_alpha = Some(a);
+            }
+        } else {
+            self.commit_heading_keyframe_array3(img);
+        }
+    }
+
+    pub fn commit_last_checked_heading_keyframe_or_gray(&mut self, img: ArrayView2<'_, u8>) {
+        if let Some(ctr) = self.last_center.clone() {
+            self.keyframe_center = Some(ctr);
+        } else {
+            self.commit_heading_keyframe_gray(img);
+        }
     }
 
     pub fn is_terrain_stationary_excluding_cones(
@@ -6996,9 +7054,11 @@ impl HybridMinimapTracker {
                         self.seed_phase_keyframe_lazy(mm_gray, cone_excl, Some((wx, wy)));
                         let cam_for_kf = self.cone_mask_heading();
                         if let Some(bgr) = mm_bgr_opt {
-                            self.gate.commit_keyframe_array3(bgr, cam_for_kf);
+                            self.gate
+                                .commit_last_checked_keyframe_or_array3(bgr, cam_for_kf);
                         } else {
-                            self.gate.commit_keyframe_gray(mm_gray, cam_for_kf);
+                            self.gate
+                                .commit_last_checked_keyframe_or_gray(mm_gray, cam_for_kf);
                         }
                     }
                 }
@@ -7007,9 +7067,9 @@ impl HybridMinimapTracker {
                 || gate_res.alpha_diff >= self.config.gate_cone_change_diff
             {
                 if let Some(bgr) = mm_bgr_opt {
-                    self.gate.commit_heading_keyframe_array3(bgr);
+                    self.gate.commit_last_checked_heading_keyframe_or_array3(bgr);
                 } else {
-                    self.gate.commit_heading_keyframe_gray(mm_gray);
+                    self.gate.commit_last_checked_heading_keyframe_or_gray(mm_gray);
                 }
             }
             self.stationary_skips += 1;
@@ -7058,9 +7118,11 @@ impl HybridMinimapTracker {
 
         let cam_for_kf = self.cone_mask_heading();
         if let Some(bgr) = mm_bgr_opt {
-            self.gate.commit_keyframe_array3(bgr, cam_for_kf);
+            self.gate
+                .commit_last_checked_keyframe_or_array3(bgr, cam_for_kf);
         } else {
-            self.gate.commit_keyframe_gray(mm_gray, cam_for_kf);
+            self.gate
+                .commit_last_checked_keyframe_or_gray(mm_gray, cam_for_kf);
         }
 
         let cone_excl = if self.minimap_mode == MinimapMode::LockDirection {
@@ -8183,25 +8245,41 @@ fn crop_frame_view_gray(
     let cw = x1 - x0;
     let ch_h = y1 - y0;
     let mut out = Array2::<u8>::zeros((ch_h, cw));
-    for dy in 0..ch_h {
-        let row = &view.data[(y0 + dy) * view.stride..];
-        match view.format {
-            PixelFormat::Gray8 => {
-                out.row_mut(dy)
-                    .as_slice_mut()
-                    .unwrap()
-                    .copy_from_slice(&row[x0..x1]);
+    let out_slice = out.as_slice_mut().expect("contiguous");
+    match view.format {
+        PixelFormat::Gray8 => {
+            for dy in 0..ch_h {
+                let row = &view.data[(y0 + dy) * view.stride..];
+                out_slice[dy * cw..(dy + 1) * cw].copy_from_slice(&row[x0..x1]);
             }
-            PixelFormat::Bgr8 | PixelFormat::Bgra8 => {
-                for dx in 0..cw {
-                    let off = (x0 + dx) * ch;
-                    out[[dy, dx]] = bgr_px_to_gray(row[off], row[off + 1], row[off + 2]);
+        }
+        PixelFormat::Bgr8 => {
+            for dy in 0..ch_h {
+                let base = (y0 + dy) * view.stride;
+                let src_row = &view.data[base + x0 * 3..base + x1 * 3];
+                let dst_row = &mut out_slice[dy * cw..(dy + 1) * cw];
+                for (d, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                    *d = bgr_px_to_gray(px[0], px[1], px[2]);
                 }
             }
-            PixelFormat::Rgba8 => {
-                for dx in 0..cw {
-                    let off = (x0 + dx) * 4;
-                    out[[dy, dx]] = bgr_px_to_gray(row[off + 2], row[off + 1], row[off]);
+        }
+        PixelFormat::Bgra8 => {
+            for dy in 0..ch_h {
+                let base = (y0 + dy) * view.stride;
+                let src_row = &view.data[base + x0 * 4..base + x1 * 4];
+                let dst_row = &mut out_slice[dy * cw..(dy + 1) * cw];
+                for (d, px) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                    *d = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
+        }
+        PixelFormat::Rgba8 => {
+            for dy in 0..ch_h {
+                let base = (y0 + dy) * view.stride;
+                let src_row = &view.data[base + x0 * 4..base + x1 * 4];
+                let dst_row = &mut out_slice[dy * cw..(dy + 1) * cw];
+                for (d, px) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                    *d = bgr_px_to_gray(px[2], px[1], px[0]);
                 }
             }
         }
@@ -8235,24 +8313,56 @@ fn crop_frame_view_gray_and_bgr(
     let out_c = if ch == 4 { 4 } else { 3 };
     let mut bgr = Array3::<u8>::zeros((ch_h, cw, out_c));
     let mut gray = Array2::<u8>::zeros((ch_h, cw));
-    for dy in 0..ch_h {
-        let row = &view.data[(y0 + dy) * view.stride..];
-        for dx in 0..cw {
-            let off = (x0 + dx) * ch;
-            let (b, g, r, a) = match view.format {
-                PixelFormat::Bgr8 => (row[off], row[off + 1], row[off + 2], 255),
-                PixelFormat::Bgra8 => (row[off], row[off + 1], row[off + 2], row[off + 3]),
-                PixelFormat::Rgba8 => (row[off + 2], row[off + 1], row[off], row[off + 3]),
-                PixelFormat::Gray8 => unreachable!(),
-            };
-            bgr[[dy, dx, 0]] = b;
-            bgr[[dy, dx, 1]] = g;
-            bgr[[dy, dx, 2]] = r;
-            if out_c == 4 {
-                bgr[[dy, dx, 3]] = a;
+    let bgr_slice = bgr.as_slice_mut().expect("contiguous");
+    let gray_slice = gray.as_slice_mut().expect("contiguous");
+    match view.format {
+        PixelFormat::Bgr8 => {
+            for dy in 0..ch_h {
+                let base = (y0 + dy) * view.stride;
+                let src_row = &view.data[base + x0 * 3..base + x1 * 3];
+                bgr_slice[dy * cw * 3..(dy + 1) * cw * 3].copy_from_slice(src_row);
+                let g_dst = &mut gray_slice[dy * cw..(dy + 1) * cw];
+                for (d, px) in g_dst.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                    *d = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
             }
-            gray[[dy, dx]] = bgr_px_to_gray(b, g, r);
         }
+        PixelFormat::Bgra8 => {
+            for dy in 0..ch_h {
+                let base = (y0 + dy) * view.stride;
+                let src_row = &view.data[base + x0 * 4..base + x1 * 4];
+                bgr_slice[dy * cw * 4..(dy + 1) * cw * 4].copy_from_slice(src_row);
+                let g_dst = &mut gray_slice[dy * cw..(dy + 1) * cw];
+                for (d, px) in g_dst.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                    *d = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
+        }
+        PixelFormat::Rgba8 => {
+            for dy in 0..ch_h {
+                let base = (y0 + dy) * view.stride;
+                let src_row = &view.data[base + x0 * 4..base + x1 * 4];
+                let b_dst = &mut bgr_slice[dy * cw * 4..(dy + 1) * cw * 4];
+                let g_dst = &mut gray_slice[dy * cw..(dy + 1) * cw];
+                for ((dst_px, gd), src_px) in b_dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(g_dst.iter_mut())
+                    .zip(src_row.as_chunks::<4>().0)
+                {
+                    let r = src_px[0];
+                    let g = src_px[1];
+                    let b = src_px[2];
+                    dst_px[0] = b;
+                    dst_px[1] = g;
+                    dst_px[2] = r;
+                    dst_px[3] = src_px[3];
+                    *gd = bgr_px_to_gray(b, g, r);
+                }
+            }
+        }
+        PixelFormat::Gray8 => unreachable!(),
     }
     (Some(gray), Some(bgr))
 }
@@ -11657,5 +11767,145 @@ mod tests {
                 .unwrap();
             assert_eq!(pose.match_method, "paimon_pause", "no-arrow frame {f} must stay paused");
         }
+    }
+
+    #[test]
+    fn crop_frame_view_gray_and_bgr_matches_formats_with_padded_stride() {
+        let (vw, vh) = (16usize, 12usize);
+        let (x0, y0, cw, ch_h) = (3usize, 2usize, 7usize, 5usize);
+        for fmt in [
+            PixelFormat::Gray8,
+            PixelFormat::Bgr8,
+            PixelFormat::Bgra8,
+            PixelFormat::Rgba8,
+        ] {
+            let ch = fmt.channels();
+            let stride = vw * ch + 13;
+            let mut data = vec![0x5Au8; (vh - 1) * stride + vw * ch + 5];
+            for y in 0..vh {
+                for x in 0..vw {
+                    let off = y * stride + x * ch;
+                    match fmt {
+                        PixelFormat::Gray8 => data[off] = ((y * 17 + x * 11) % 256) as u8,
+                        PixelFormat::Bgr8 => {
+                            data[off] = (x * 13) as u8;
+                            data[off + 1] = (y * 19) as u8;
+                            data[off + 2] = ((x + y) * 7) as u8;
+                        }
+                        PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                            data[off] = (x * 13) as u8;
+                            data[off + 1] = (y * 19) as u8;
+                            data[off + 2] = ((x + y) * 7) as u8;
+                            data[off + 3] = 200;
+                        }
+                    }
+                }
+            }
+            let view = FrameView {
+                width: vw as u32,
+                height: vh as u32,
+                stride,
+                format: fmt,
+                data: &data,
+            };
+            let g_only = crop_frame_view_gray(view, x0, y0, cw, ch_h).unwrap();
+            let (g_both, bgr_opt) = crop_frame_view_gray_and_bgr(view, x0, y0, cw, ch_h);
+            let g_both = g_both.unwrap();
+            assert_eq!(g_only, g_both);
+            for dy in 0..ch_h {
+                for dx in 0..cw {
+                    let off = (y0 + dy) * stride + (x0 + dx) * ch;
+                    match fmt {
+                        PixelFormat::Gray8 => {
+                            assert!(bgr_opt.is_none());
+                            assert_eq!(g_both[[dy, dx]], data[off]);
+                        }
+                        PixelFormat::Bgr8 => {
+                            let bgr = bgr_opt.as_ref().unwrap();
+                            assert_eq!(
+                                [bgr[[dy, dx, 0]], bgr[[dy, dx, 1]], bgr[[dy, dx, 2]]],
+                                [data[off], data[off + 1], data[off + 2]]
+                            );
+                            assert_eq!(
+                                g_both[[dy, dx]],
+                                bgr_px_to_gray(data[off], data[off + 1], data[off + 2])
+                            );
+                        }
+                        PixelFormat::Bgra8 => {
+                            let bgr = bgr_opt.as_ref().unwrap();
+                            assert_eq!(
+                                [bgr[[dy, dx, 0]], bgr[[dy, dx, 1]], bgr[[dy, dx, 2]], bgr[[dy, dx, 3]]],
+                                [data[off], data[off + 1], data[off + 2], data[off + 3]]
+                            );
+                            assert_eq!(
+                                g_both[[dy, dx]],
+                                bgr_px_to_gray(data[off], data[off + 1], data[off + 2])
+                            );
+                        }
+                        PixelFormat::Rgba8 => {
+                            let bgr = bgr_opt.as_ref().unwrap();
+                            assert_eq!(
+                                [bgr[[dy, dx, 0]], bgr[[dy, dx, 1]], bgr[[dy, dx, 2]], bgr[[dy, dx, 3]]],
+                                [data[off + 2], data[off + 1], data[off], data[off + 3]]
+                            );
+                            assert_eq!(
+                                g_both[[dy, dx]],
+                                bgr_px_to_gray(data[off + 2], data[off + 1], data[off])
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minimap_gate_last_checked_cache_matches_recommit_array3_and_gray() {
+        let mut g_ref = MinimapGate::default();
+        let mut g_opt = MinimapGate::default();
+        let img = Array3::from_shape_fn((96, 96, 4), |(y, x, c)| {
+            let dx = x as f64 - 47.5;
+            let dy = y as f64 - 47.5;
+            let r = dx.hypot(dy);
+            if c == 3 {
+                if r < 40.0 { 255 } else { 128 }
+            } else if r < 38.0 {
+                (60 + ((x * 5 + y * 3 + c * 40) % 120)) as u8
+            } else if r < 42.5 {
+                210
+            } else {
+                10
+            }
+        });
+        let r1 = g_ref.check_array3(Some(img.view()), false);
+        let r2 = g_opt.check_array3(Some(img.view()), false);
+        assert_eq!(r1.valid, r2.valid);
+        assert!(r1.valid, "reason: {:?}", r1.reason);
+
+        g_ref.commit_keyframe_array3(img.view(), Some(42.5));
+        g_opt.commit_last_checked_keyframe_or_array3(img.view(), Some(42.5));
+        assert_eq!(g_ref.keyframe_annulus, g_opt.keyframe_annulus);
+        assert_eq!(g_ref.keyframe_center, g_opt.keyframe_center);
+        assert_eq!(g_ref.keyframe_alpha, g_opt.keyframe_alpha);
+        assert_eq!(g_ref.keyframe_cam_deg, g_opt.keyframe_cam_deg);
+
+        g_ref.commit_heading_keyframe_array3(img.view());
+        g_opt.commit_last_checked_heading_keyframe_or_array3(img.view());
+        assert_eq!(g_ref.keyframe_center, g_opt.keyframe_center);
+        assert_eq!(g_ref.keyframe_alpha, g_opt.keyframe_alpha);
+
+        let gray = bgr_to_gray(img.view()).unwrap();
+        let mut g_ref_g = MinimapGate::default();
+        let mut g_opt_g = MinimapGate::default();
+        assert!(g_ref_g.check_gray(Some(gray.view()), false).valid);
+        assert!(g_opt_g.check_gray(Some(gray.view()), false).valid);
+        g_ref_g.commit_keyframe_gray(gray.view(), Some(15.0));
+        g_opt_g.commit_last_checked_keyframe_or_gray(gray.view(), Some(15.0));
+        assert_eq!(g_ref_g.keyframe_annulus, g_opt_g.keyframe_annulus);
+        assert_eq!(g_ref_g.keyframe_center, g_opt_g.keyframe_center);
+        assert_eq!(g_ref_g.keyframe_alpha, g_opt_g.keyframe_alpha);
+        g_ref_g.commit_heading_keyframe_gray(gray.view());
+        g_opt_g.commit_last_checked_heading_keyframe_or_gray(gray.view());
+        assert_eq!(g_ref_g.keyframe_center, g_opt_g.keyframe_center);
     }
 }
