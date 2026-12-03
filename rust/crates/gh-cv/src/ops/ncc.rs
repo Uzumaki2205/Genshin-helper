@@ -159,6 +159,12 @@ pub(crate) fn plan_fft_pair_f64(len: usize) -> FftPlanPair<f64> {
         .clone()
 }
 
+fn transpose_blocked<T: Copy>(src: &[T], dst: &mut [T], rows: usize, cols: usize) {
+    debug_assert_eq!(src.len(), rows * cols);
+    debug_assert_eq!(dst.len(), rows * cols);
+    transpose_blocked_cols(src, dst, rows, cols, cols);
+}
+
 fn transpose_blocked_cols<T: Copy>(
     src: &[T],
     dst: &mut [T],
@@ -186,10 +192,6 @@ fn transpose_blocked_cols<T: Copy>(
         }
         r0 += BLK;
     }
-}
-
-fn transpose_blocked<T: Copy>(src: &[T], dst: &mut [T], rows: usize, cols: usize) {
-    transpose_blocked_cols(src, dst, rows, cols, cols);
 }
 
 fn process_rows_fft_with_scratch<T: FftNum + Send>(
