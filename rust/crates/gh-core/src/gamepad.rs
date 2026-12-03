@@ -28,6 +28,7 @@ pub const GAMEPAD_ACTION_NAMES: [&str; 14] = [
 pub const VALID_GAMEPAD_GLYPHS: [&str; 4] = ["auto", "xbox", "playstation", "nintendo"];
 pub const DEFAULT_GAMEPAD_TRIGGER_THRESHOLD: f32 = 0.50;
 pub const DEFAULT_GAMEPAD_STICK_DEADZONE: f32 = 0.25;
+pub const CURRENT_GAMEPAD_PROFILE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -315,7 +316,7 @@ pub fn safe_default_gamepad_bindings() -> BTreeMap<String, String> {
         ("nav_next", "r3+rb"),
         ("nav_guide", "r3+y"),
         ("nav_guide_next", "r3+a"),
-        ("radar_toggle", "r3+lb"),
+        ("radar_toggle", "l3+rb"),
         ("route_prev", "r3+dpad_left"),
         ("route_next", "r3+dpad_right"),
         ("switch", "r3+view"),
@@ -343,6 +344,7 @@ pub struct GamepadConfig {
     /// preventing automatic out-of-the-box activation from overriding explicit opt-out.
     #[serde(default, skip_serializing_if = "is_false")]
     pub user_configured: bool,
+    pub profile_version: u32,
     pub glyph_style: String,
     pub hud_safe_area: bool,
     pub trigger_threshold: f32,
@@ -355,6 +357,7 @@ impl Default for GamepadConfig {
         Self {
             enabled: false,
             user_configured: false,
+            profile_version: CURRENT_GAMEPAD_PROFILE_VERSION,
             glyph_style: "auto".to_owned(),
             hud_safe_area: false,
             trigger_threshold: DEFAULT_GAMEPAD_TRIGGER_THRESHOLD,
@@ -380,6 +383,10 @@ impl<'de> Deserialize<'de> for GamepadConfig {
 impl GamepadConfig {
     pub fn from_json_map(map: &Map<String, Value>) -> Self {
         let mut cfg = Self::default();
+        let loaded_ver = map
+            .get("profile_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as u32;
         if let Some(b) = map.get("enabled").and_then(Value::as_bool) {
             cfg.enabled = b;
         }
@@ -414,10 +421,28 @@ impl GamepadConfig {
             }
         }
         cfg.normalize();
+        if loaded_ver < CURRENT_GAMEPAD_PROFILE_VERSION {
+            let radar_is_legacy = cfg
+                .bindings
+                .get("radar_toggle")
+                .is_some_and(|v| v == "r3+lb");
+            let target_taken = cfg
+                .bindings
+                .iter()
+                .any(|(act, combo)| act != "radar_toggle" && combo == "l3+rb");
+            if radar_is_legacy && !target_taken {
+                cfg.bindings
+                    .insert("radar_toggle".to_owned(), "l3+rb".to_owned());
+            }
+        }
+        cfg.profile_version = CURRENT_GAMEPAD_PROFILE_VERSION;
         cfg
     }
 
     pub fn normalize(&mut self) {
+        if self.profile_version < CURRENT_GAMEPAD_PROFILE_VERSION {
+            self.profile_version = CURRENT_GAMEPAD_PROFILE_VERSION;
+        }
         self.glyph_style = GamepadGlyphStyle::from_str_lossy(&self.glyph_style)
             .as_str()
             .to_owned();
@@ -609,5 +634,67 @@ mod tests {
         assert_eq!(json.get("user_configured").and_then(Value::as_bool), Some(true));
         let reparsed: GamepadConfig = serde_json::from_value(json).expect("deserialize");
         assert!(reparsed.user_configured);
+    }
+
+    #[test]
+    fn safe_default_radar_is_l3_rb_and_legacy_v1_migrates_safely() {
+        let defaults = safe_default_gamepad_bindings();
+        assert_eq!(defaults.get("radar_toggle").map(String::as_str), Some("l3+rb"));
+
+        // 1. Legacy v1 config (no profile_version) with `r3+lb` migrates to `l3+rb`.
+        let v1_json = serde_json::json!({
+            "enabled": true,
+            "bindings": {
+                "nav_mark": "r3+x",
+                "radar_toggle": "R3 + LB"
+            }
+        });
+        let cfg1 = GamepadConfig::from_json_map(v1_json.as_object().unwrap());
+        assert_eq!(cfg1.profile_version, CURRENT_GAMEPAD_PROFILE_VERSION);
+        assert_eq!(
+            cfg1.bindings.get("radar_toggle").map(String::as_str),
+            Some("l3+rb")
+        );
+
+        // 2. Legacy v1 config where another action already uses `l3+rb` does not duplicate it.
+        let v1_taken_json = serde_json::json!({
+            "enabled": true,
+            "bindings": {
+                "nav_mark": "l3+rb",
+                "radar_toggle": "r3+lb"
+            }
+        });
+        let cfg2 = GamepadConfig::from_json_map(v1_taken_json.as_object().unwrap());
+        assert_eq!(
+            cfg2.bindings.get("radar_toggle").map(String::as_str),
+            Some("r3+lb")
+        );
+
+        // 3. Legacy v1 config with custom `radar_toggle` preserves the custom binding.
+        let v1_custom_json = serde_json::json!({
+            "enabled": true,
+            "bindings": {
+                "radar_toggle": "r3+dpad_up"
+            }
+        });
+        let cfg3 = GamepadConfig::from_json_map(v1_custom_json.as_object().unwrap());
+        assert_eq!(
+            cfg3.bindings.get("radar_toggle").map(String::as_str),
+            Some("r3+dpad_up")
+        );
+
+        // 4. v2 config where the user explicitly chose `r3+lb` keeps `r3+lb`.
+        let v2_explicit_json = serde_json::json!({
+            "enabled": true,
+            "profile_version": 2,
+            "bindings": {
+                "radar_toggle": "r3+lb"
+            }
+        });
+        let cfg4 = GamepadConfig::from_json_map(v2_explicit_json.as_object().unwrap());
+        assert_eq!(
+            cfg4.bindings.get("radar_toggle").map(String::as_str),
+            Some("r3+lb")
+        );
     }
 }

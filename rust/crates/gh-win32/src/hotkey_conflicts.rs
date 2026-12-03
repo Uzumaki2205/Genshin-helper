@@ -1991,7 +1991,7 @@ pub const SAFE_GAMEPAD_SUGGESTION_POOL: &[&str] = &[
     "r3+a",
     "r3+y",
     "r3+rb",
-    "r3+lb",
+    "l3+rb",
     "l3+dpad_up",
     "l3+dpad_down",
     "l3+dpad_left",
@@ -2130,6 +2130,21 @@ impl HotkeyConflictAdvisor {
                         "detail": detail,
                     }));
                 }
+            } else if canon == "r3+lb" {
+                let detail = if is_vi {
+                    format!(
+                        "Tổ hợp '{display}' trùng thao tác giữ LB (Vòng phím tắt) + nhấn R3/RS (Quay lại) trong Genshin. Khuyên đổi sang L3 + RB."
+                    )
+                } else {
+                    format!(
+                        "Chord '{display}' conflicts with Genshin's Shortcut Wheel (hold LB + press R3/RS Return). Prefer L3 + RB."
+                    )
+                };
+                conflicts.push(json!({
+                    "severity": "warning",
+                    "source": "genshin_controller_chord",
+                    "detail": detail,
+                }));
             } else if !has_safe_anchor {
                 let detail = if is_vi {
                     "Tổ hợp không có R3/L3 làm modifier có thể vừa kích hoạt hành động trong game."
@@ -2600,6 +2615,7 @@ mod tests {
         risky.insert("nav_mark".to_string(), "dpad_up".to_string());
         risky.insert("nav_undo".to_string(), "r3+dpad_down".to_string());
         risky.insert("nav_next".to_string(), "r3+dpad_down".to_string());
+        risky.insert("radar_toggle".to_string(), "r3+lb".to_string());
         let res2 = HotkeyConflictAdvisor::analyze_gamepad_bindings(
             &risky,
             "en",
@@ -2620,6 +2636,22 @@ mod tests {
         assert_eq!(
             res2["actions"]["nav_undo"]["conflicts"][0]["source"],
             "duplicate_action"
+        );
+        assert_eq!(res2["actions"]["radar_toggle"]["ok"], false);
+        assert_eq!(
+            res2["actions"]["radar_toggle"]["conflicts"][0]["source"],
+            "genshin_controller_chord"
+        );
+        assert_eq!(
+            res2["actions"]["radar_toggle"]["conflicts"][0]["severity"],
+            "warning"
+        );
+        let radar_suggestions = res2["actions"]["radar_toggle"]["suggestions"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !radar_suggestions.iter().any(|s| s["combo"] == "r3+lb"),
+            "r3+lb must not appear in suggestions"
         );
     }
 }

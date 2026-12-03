@@ -2,7 +2,7 @@
 //! extended with optional overridable `hoyolab_sync` settings.
 
 use crate::atomic_io;
-use crate::gamepad::GamepadConfig;
+use crate::gamepad::{CURRENT_GAMEPAD_PROFILE_VERSION, GamepadConfig};
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -597,8 +597,19 @@ impl AppConfig {
                     .get("hotkey_profile_version")
                     .and_then(Value::as_u64)
                     .unwrap_or(1) as u32;
+                let prev_gp_ver = map
+                    .get("gamepad")
+                    .and_then(Value::as_object)
+                    .map(|gp| {
+                        gp.get("profile_version")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as u32
+                    })
+                    .unwrap_or(CURRENT_GAMEPAD_PROFILE_VERSION);
                 let cfg = Self::from_json_map(&map);
-                if prev_ver < CURRENT_HOTKEY_PROFILE_VERSION {
+                if prev_ver < CURRENT_HOTKEY_PROFILE_VERSION
+                    || prev_gp_ver < CURRENT_GAMEPAD_PROFILE_VERSION
+                {
                     let _ = cfg.save_to_file(path);
                 }
                 return cfg;
