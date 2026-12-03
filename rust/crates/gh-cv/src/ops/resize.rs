@@ -3,6 +3,30 @@
 
 use crate::ops::{BorderMode, CvError, CvResult, Interpolation, map_border_coord};
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3};
+use std::cell::RefCell;
+
+const MAX_RESIZE_SCRATCH_CAP: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct ResizeScratch {
+    horiz: Vec<f64>,
+    row_acc: Vec<f64>,
+}
+
+impl ResizeScratch {
+    fn trim_if_huge(&mut self) {
+        if self.horiz.capacity() > MAX_RESIZE_SCRATCH_CAP {
+            self.horiz = Vec::new();
+        }
+        if self.row_acc.capacity() > MAX_RESIZE_SCRATCH_CAP {
+            self.row_acc = Vec::new();
+        }
+    }
+}
+
+thread_local! {
+    static RESIZE_SCRATCH: RefCell<ResizeScratch> = RefCell::new(ResizeScratch::default());
+}
 
 /// Pads a 2D `u8` array using the specified `BorderMode`.
 pub fn copy_make_border_u8(
@@ -152,18 +176,41 @@ fn cubic_weights(t: f64) -> [f64; 4] {
 }
 
 struct AxisTaps {
-    // Packed variable-length spans per destination coordinate for Area downscale or fixed 2/4 taps
-    spans: Vec<Vec<(usize, f64)>>,
+    // CSR-packed variable-length spans per destination coordinate
+    offsets: Vec<usize>,
+    taps: Vec<(usize, f64)>,
+}
+
+impl AxisTaps {
+    #[inline]
+    fn span(&self, idx: usize) -> &[(usize, f64)] {
+        &self.taps[self.offsets[idx]..self.offsets[idx + 1]]
+    }
 }
 
 fn build_axis_taps(src_len: usize, dst_len: usize, interp: Interpolation) -> AxisTaps {
-    let mut spans = Vec::with_capacity(dst_len);
+    let mut offsets = Vec::with_capacity(dst_len + 1);
+    offsets.push(0);
+    let cap = match interp {
+        Interpolation::Nearest => dst_len,
+        Interpolation::Linear => dst_len * 2,
+        Interpolation::Area => {
+            if dst_len >= src_len {
+                dst_len * 2
+            } else {
+                dst_len * ((src_len / dst_len) + 3)
+            }
+        }
+        Interpolation::Cubic => dst_len * 4,
+    };
+    let mut taps = Vec::with_capacity(cap);
     match interp {
         Interpolation::Nearest => {
             let scale = src_len as f64 / dst_len as f64;
             for dx in 0..dst_len {
                 let sx = ((dx as f64) * scale).floor() as usize;
-                spans.push(vec![(sx.min(src_len - 1), 1.0)]);
+                taps.push((sx.min(src_len - 1), 1.0));
+                offsets.push(taps.len());
             }
         }
         Interpolation::Linear => {
@@ -175,10 +222,12 @@ fn build_axis_taps(src_len: usize, dst_len: usize, interp: Interpolation) -> Axi
                 let x0 = ix.clamp(0, src_len as isize - 1) as usize;
                 let x1 = (ix + 1).clamp(0, src_len as isize - 1) as usize;
                 if x0 == x1 {
-                    spans.push(vec![(x0, 1.0)]);
+                    taps.push((x0, 1.0));
                 } else {
-                    spans.push(vec![(x0, 1.0 - alpha), (x1, alpha)]);
+                    taps.push((x0, 1.0 - alpha));
+                    taps.push((x1, alpha));
                 }
+                offsets.push(taps.len());
             }
         }
         Interpolation::Area => {
@@ -192,10 +241,12 @@ fn build_axis_taps(src_len: usize, dst_len: usize, interp: Interpolation) -> Axi
                     let sx_c = sx.min(src_len - 1);
                     let alpha = ((dx + 1) as f64 - (sx + 1) as f64 * scale).clamp(0.0, 1.0);
                     if alpha <= 0.0 || sx_c + 1 >= src_len {
-                        spans.push(vec![(sx_c, 1.0)]);
+                        taps.push((sx_c, 1.0));
                     } else {
-                        spans.push(vec![(sx_c, 1.0 - alpha), (sx_c + 1, alpha)]);
+                        taps.push((sx_c, 1.0 - alpha));
+                        taps.push((sx_c + 1, alpha));
                     }
+                    offsets.push(taps.len());
                 }
             } else {
                 // Exact fractional box area overlap
@@ -205,24 +256,24 @@ fn build_axis_taps(src_len: usize, dst_len: usize, interp: Interpolation) -> Axi
                     let fx1 = (dx + 1) as f64 * scale;
                     let sx0 = fx0.floor() as usize;
                     let sx1 = (fx1.ceil() as usize).min(src_len);
-                    let mut row = Vec::with_capacity(sx1.saturating_sub(sx0));
+                    let start = taps.len();
                     let mut w_sum = 0.0f64;
                     for sx in sx0..sx1 {
                         let overlap = (fx1.min((sx + 1) as f64) - fx0.max(sx as f64)).max(0.0);
                         if overlap > 0.0 {
-                            row.push((sx, overlap));
+                            taps.push((sx, overlap));
                             w_sum += overlap;
                         }
                     }
                     if w_sum > 0.0 {
                         let inv = 1.0 / w_sum;
-                        for (_, w) in &mut row {
+                        for (_, w) in &mut taps[start..] {
                             *w *= inv;
                         }
                     } else {
-                        row.push((sx0.min(src_len - 1), 1.0));
+                        taps.push((sx0.min(src_len - 1), 1.0));
                     }
-                    spans.push(row);
+                    offsets.push(taps.len());
                 }
             }
         }
@@ -234,16 +285,97 @@ fn build_axis_taps(src_len: usize, dst_len: usize, interp: Interpolation) -> Axi
                 let ix = fx.floor() as isize;
                 let t = fx - ix as f64;
                 let w = cubic_weights(t);
-                spans.push(vec![
-                    ((ix - 1).clamp(0, last) as usize, w[0]),
-                    (ix.clamp(0, last) as usize, w[1]),
-                    ((ix + 1).clamp(0, last) as usize, w[2]),
-                    ((ix + 2).clamp(0, last) as usize, w[3]),
-                ]);
+                taps.push(((ix - 1).clamp(0, last) as usize, w[0]));
+                taps.push((ix.clamp(0, last) as usize, w[1]));
+                taps.push(((ix + 1).clamp(0, last) as usize, w[2]));
+                taps.push(((ix + 2).clamp(0, last) as usize, w[3]));
+                offsets.push(taps.len());
             }
         }
     }
-    AxisTaps { spans }
+    AxisTaps { offsets, taps }
+}
+
+/// Bit-exact 2x `Interpolation::Area` 2D downscaler (`(a+b+c+d+2)>>2 == ((a+b+c+d)*0.25).round()`).
+fn resize_u8_2x_area(src: ArrayView2<'_, u8>) -> Array2<u8> {
+    let (_, src_w) = src.dim();
+    let dst_w = src_w / 2;
+    let dst_h = src.dim().0 / 2;
+    let mut out = Array2::<u8>::zeros((dst_h, dst_w));
+    let out_s = out.as_slice_mut().expect("contiguous output");
+    for dy in 0..dst_h {
+        let r0 = src.row(2 * dy);
+        let r1 = src.row(2 * dy + 1);
+        let dst_row = &mut out_s[dy * dst_w..(dy + 1) * dst_w];
+        if let (Some(s0), Some(s1)) = (r0.as_slice(), r1.as_slice()) {
+            for (dx, dst) in dst_row.iter_mut().enumerate() {
+                let i = dx * 2;
+                let sum = s0[i] as u32 + s0[i + 1] as u32 + s1[i] as u32 + s1[i + 1] as u32;
+                *dst = ((sum + 2) >> 2) as u8;
+            }
+        } else {
+            for (dx, dst) in dst_row.iter_mut().enumerate() {
+                let i = dx * 2;
+                let sum = r0[i] as u32 + r0[i + 1] as u32 + r1[i] as u32 + r1[i + 1] as u32;
+                *dst = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Bit-exact 2x `Interpolation::Area` HWC downscaler.
+fn resize_u8_hwc_2x_area(src: ArrayView3<'_, u8>) -> Array3<u8> {
+    let (src_h, src_w, c) = src.dim();
+    let dst_w = src_w / 2;
+    let dst_h = src_h / 2;
+    let mut out = Array3::<u8>::zeros((dst_h, dst_w, c));
+    let out_s = out.as_slice_mut().expect("contiguous output");
+    let row_elems = dst_w * c;
+    for dy in 0..dst_h {
+        let r0 = src.index_axis(ndarray::Axis(0), 2 * dy);
+        let r1 = src.index_axis(ndarray::Axis(0), 2 * dy + 1);
+        let dst_row = &mut out_s[dy * row_elems..(dy + 1) * row_elems];
+        if c == 3
+            && let (Some(s0), Some(s1)) = (r0.as_slice(), r1.as_slice())
+        {
+            for dx in 0..dst_w {
+                let i = dx * 6;
+                let o = dx * 3;
+                dst_row[o] = ((s0[i] as u32
+                    + s0[i + 3] as u32
+                    + s1[i] as u32
+                    + s1[i + 3] as u32
+                    + 2)
+                    >> 2) as u8;
+                dst_row[o + 1] = ((s0[i + 1] as u32
+                    + s0[i + 4] as u32
+                    + s1[i + 1] as u32
+                    + s1[i + 4] as u32
+                    + 2)
+                    >> 2) as u8;
+                dst_row[o + 2] = ((s0[i + 2] as u32
+                    + s0[i + 5] as u32
+                    + s1[i + 2] as u32
+                    + s1[i + 5] as u32
+                    + 2)
+                    >> 2) as u8;
+            }
+        } else {
+            for dx in 0..dst_w {
+                let sx = dx * 2;
+                let o = dx * c;
+                for ch in 0..c {
+                    let sum = r0[[sx, ch]] as u32
+                        + r0[[sx + 1, ch]] as u32
+                        + r1[[sx, ch]] as u32
+                        + r1[[sx + 1, ch]] as u32;
+                    dst_row[o + ch] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Resizes a 2D `u8` grayscale image to `(dst_w, dst_h)`.
@@ -260,42 +392,103 @@ pub fn resize_u8(
     if src_w == dst_w && src_h == dst_h {
         return Ok(src.to_owned());
     }
+    if dst_w * 2 == src_w && dst_h * 2 == src_h && matches!(interp, Interpolation::Area) {
+        return Ok(resize_u8_2x_area(src));
+    }
     let xtaps = build_axis_taps(src_w, dst_w, interp);
     let ytaps = build_axis_taps(src_h, dst_h, interp);
 
     if matches!(interp, Interpolation::Nearest) {
         let mut out = Array2::<u8>::zeros((dst_h, dst_w));
-        for (dy, yspan) in ytaps.spans.iter().enumerate() {
-            let sy = yspan[0].0;
-            for (dx, xspan) in xtaps.spans.iter().enumerate() {
-                out[[dy, dx]] = src[[sy, xspan[0].0]];
+        let out_s = out.as_slice_mut().expect("contiguous");
+        for dy in 0..dst_h {
+            let sy = ytaps.span(dy)[0].0;
+            let row_view = src.row(sy);
+            let dst_row = &mut out_s[dy * dst_w..(dy + 1) * dst_w];
+            if let Some(s) = row_view.as_slice() {
+                for (dx, dst) in dst_row.iter_mut().enumerate() {
+                    *dst = s[xtaps.span(dx)[0].0];
+                }
+            } else {
+                for (dx, dst) in dst_row.iter_mut().enumerate() {
+                    *dst = row_view[xtaps.span(dx)[0].0];
+                }
             }
         }
         return Ok(out);
     }
 
-    let mut horiz = vec![0.0f64; src_h * dst_w];
-    for sy in 0..src_h {
-        let hrow = &mut horiz[sy * dst_w..(sy + 1) * dst_w];
-        for (dx, xspan) in xtaps.spans.iter().enumerate() {
-            let mut acc = 0.0f64;
-            for &(sx, w) in xspan {
-                acc += src[[sy, sx]] as f64 * w;
-            }
-            hrow[dx] = acc;
-        }
-    }
-
     let mut out = Array2::<u8>::zeros((dst_h, dst_w));
-    for (dy, yspan) in ytaps.spans.iter().enumerate() {
-        for dx in 0..dst_w {
-            let mut acc = 0.0f64;
-            for &(sy, w) in yspan {
-                acc += horiz[sy * dst_w + dx] * w;
-            }
-            out[[dy, dx]] = acc.round().clamp(0.0, 255.0) as u8;
+    let out_s = out.as_slice_mut().expect("contiguous");
+    RESIZE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let horiz_len = src_h * dst_w;
+        if sc.horiz.len() < horiz_len {
+            sc.horiz.resize(horiz_len, 0.0);
         }
-    }
+        if sc.row_acc.len() < dst_w {
+            sc.row_acc.resize(dst_w, 0.0);
+        }
+        let ResizeScratch { horiz, row_acc } = &mut *sc;
+        let horiz = &mut horiz[..horiz_len];
+        let row_acc = &mut row_acc[..dst_w];
+
+        for sy in 0..src_h {
+            let hrow = &mut horiz[sy * dst_w..(sy + 1) * dst_w];
+            let row_view = src.row(sy);
+            if let Some(s) = row_view.as_slice() {
+                for (dx, dst) in hrow.iter_mut().enumerate() {
+                    let mut acc = 0.0f64;
+                    for &(sx, w) in xtaps.span(dx) {
+                        acc += s[sx] as f64 * w;
+                    }
+                    *dst = acc;
+                }
+            } else {
+                for (dx, dst) in hrow.iter_mut().enumerate() {
+                    let mut acc = 0.0f64;
+                    for &(sx, w) in xtaps.span(dx) {
+                        acc += row_view[sx] as f64 * w;
+                    }
+                    *dst = acc;
+                }
+            }
+        }
+
+        for dy in 0..dst_h {
+            let yspan = ytaps.span(dy);
+            let dst_row = &mut out_s[dy * dst_w..(dy + 1) * dst_w];
+            match *yspan {
+                [(sy0, w0)] => {
+                    let h0 = &horiz[sy0 * dst_w..(sy0 + 1) * dst_w];
+                    for (d, &v) in dst_row.iter_mut().zip(h0.iter()) {
+                        *d = (v * w0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                [(sy0, w0), (sy1, w1)] => {
+                    let h0 = &horiz[sy0 * dst_w..(sy0 + 1) * dst_w];
+                    let h1 = &horiz[sy1 * dst_w..(sy1 + 1) * dst_w];
+                    for ((d, &v0), &v1) in dst_row.iter_mut().zip(h0.iter()).zip(h1.iter()) {
+                        let acc = (0.0f64 + v0 * w0) + v1 * w1;
+                        *d = acc.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                _ => {
+                    row_acc.fill(0.0);
+                    for &(sy, w) in yspan {
+                        let hrow = &horiz[sy * dst_w..(sy + 1) * dst_w];
+                        for (a, &v) in row_acc.iter_mut().zip(hrow.iter()) {
+                            *a += v * w;
+                        }
+                    }
+                    for (d, &a) in dst_row.iter_mut().zip(row_acc.iter()) {
+                        *d = a.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        sc.trim_if_huge();
+    });
     Ok(out)
 }
 
@@ -316,60 +509,140 @@ pub fn resize_u8_hwc(
     if dst_w == src_w * 2 && dst_h == src_h * 2 && matches!(interp, Interpolation::Linear) {
         return Ok(resize_u8_hwc_2x_linear(src));
     }
+    if dst_w * 2 == src_w && dst_h * 2 == src_h && matches!(interp, Interpolation::Area) {
+        return Ok(resize_u8_hwc_2x_area(src));
+    }
     let xtaps = build_axis_taps(src_w, dst_w, interp);
     let ytaps = build_axis_taps(src_h, dst_h, interp);
 
     if matches!(interp, Interpolation::Nearest) {
         let mut out = Array3::<u8>::zeros((dst_h, dst_w, c));
-        for (dy, yspan) in ytaps.spans.iter().enumerate() {
-            let sy = yspan[0].0;
-            for (dx, xspan) in xtaps.spans.iter().enumerate() {
-                let sx = xspan[0].0;
+        let out_s = out.as_slice_mut().expect("contiguous");
+        let row_elems = dst_w * c;
+        for dy in 0..dst_h {
+            let sy = ytaps.span(dy)[0].0;
+            let row_view = src.index_axis(ndarray::Axis(0), sy);
+            let dst_row = &mut out_s[dy * row_elems..(dy + 1) * row_elems];
+            for dx in 0..dst_w {
+                let sx = xtaps.span(dx)[0].0;
                 for ch in 0..c {
-                    out[[dy, dx, ch]] = src[[sy, sx, ch]];
+                    dst_row[dx * c + ch] = row_view[[sx, ch]];
                 }
             }
         }
         return Ok(out);
     }
 
-    let mut horiz = vec![0.0f64; src_h * dst_w * c];
-    for sy in 0..src_h {
-        for (dx, xspan) in xtaps.spans.iter().enumerate() {
-            let base = (sy * dst_w + dx) * c;
-            for &(sx, w) in xspan {
-                for ch in 0..c {
-                    horiz[base + ch] += src[[sy, sx, ch]] as f64 * w;
-                }
-            }
-        }
-    }
-
     let mut out = Array3::<u8>::zeros((dst_h, dst_w, c));
-    for (dy, yspan) in ytaps.spans.iter().enumerate() {
-        for dx in 0..dst_w {
-            let mut acc = [0.0f64; 4];
-            if c <= 4 {
-                for &(sy, w) in yspan {
-                    let base = (sy * dst_w + dx) * c;
-                    for ch in 0..c {
-                        acc[ch] += horiz[base + ch] * w;
+    let out_s = out.as_slice_mut().expect("contiguous");
+    let row_elems = dst_w * c;
+    RESIZE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let horiz_len = src_h * row_elems;
+        if sc.horiz.len() < horiz_len {
+            sc.horiz.resize(horiz_len, 0.0);
+        }
+        if sc.row_acc.len() < row_elems {
+            sc.row_acc.resize(row_elems, 0.0);
+        }
+        let ResizeScratch { horiz, row_acc } = &mut *sc;
+        let horiz = &mut horiz[..horiz_len];
+        let row_acc = &mut row_acc[..row_elems];
+
+        for sy in 0..src_h {
+            let hrow = &mut horiz[sy * row_elems..(sy + 1) * row_elems];
+            let row_view = src.index_axis(ndarray::Axis(0), sy);
+            if c == 3 {
+                if let Some(rs) = row_view.as_slice() {
+                    for dx in 0..dst_w {
+                        let mut a0 = 0.0f64;
+                        let mut a1 = 0.0f64;
+                        let mut a2 = 0.0f64;
+                        for &(sx, w) in xtaps.span(dx) {
+                            let p = sx * 3;
+                            a0 += rs[p] as f64 * w;
+                            a1 += rs[p + 1] as f64 * w;
+                            a2 += rs[p + 2] as f64 * w;
+                        }
+                        let o = dx * 3;
+                        hrow[o] = a0;
+                        hrow[o + 1] = a1;
+                        hrow[o + 2] = a2;
+                    }
+                } else {
+                    for dx in 0..dst_w {
+                        let mut a0 = 0.0f64;
+                        let mut a1 = 0.0f64;
+                        let mut a2 = 0.0f64;
+                        for &(sx, w) in xtaps.span(dx) {
+                            a0 += row_view[[sx, 0]] as f64 * w;
+                            a1 += row_view[[sx, 1]] as f64 * w;
+                            a2 += row_view[[sx, 2]] as f64 * w;
+                        }
+                        let o = dx * 3;
+                        hrow[o] = a0;
+                        hrow[o + 1] = a1;
+                        hrow[o + 2] = a2;
                     }
                 }
-                for (ch, &v) in acc.iter().take(c).enumerate() {
-                    out[[dy, dx, ch]] = v.round().clamp(0.0, 255.0) as u8;
+            } else if c <= 4 {
+                for dx in 0..dst_w {
+                    let mut acc = [0.0f64; 4];
+                    for &(sx, w) in xtaps.span(dx) {
+                        for ch in 0..c {
+                            acc[ch] += row_view[[sx, ch]] as f64 * w;
+                        }
+                    }
+                    let o = dx * c;
+                    hrow[o..o + c].copy_from_slice(&acc[..c]);
                 }
             } else {
-                for ch in 0..c {
-                    let mut v = 0.0f64;
-                    for &(sy, w) in yspan {
-                        v += horiz[(sy * dst_w + dx) * c + ch] * w;
+                hrow.fill(0.0);
+                for dx in 0..dst_w {
+                    let o = dx * c;
+                    for &(sx, w) in xtaps.span(dx) {
+                        for ch in 0..c {
+                            hrow[o + ch] += row_view[[sx, ch]] as f64 * w;
+                        }
                     }
-                    out[[dy, dx, ch]] = v.round().clamp(0.0, 255.0) as u8;
                 }
             }
         }
-    }
+
+        for dy in 0..dst_h {
+            let yspan = ytaps.span(dy);
+            let dst_row = &mut out_s[dy * row_elems..(dy + 1) * row_elems];
+            match *yspan {
+                [(sy0, w0)] => {
+                    let h0 = &horiz[sy0 * row_elems..(sy0 + 1) * row_elems];
+                    for (d, &v) in dst_row.iter_mut().zip(h0.iter()) {
+                        *d = (v * w0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                [(sy0, w0), (sy1, w1)] => {
+                    let h0 = &horiz[sy0 * row_elems..(sy0 + 1) * row_elems];
+                    let h1 = &horiz[sy1 * row_elems..(sy1 + 1) * row_elems];
+                    for ((d, &v0), &v1) in dst_row.iter_mut().zip(h0.iter()).zip(h1.iter()) {
+                        let acc = (0.0f64 + v0 * w0) + v1 * w1;
+                        *d = acc.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                _ => {
+                    row_acc.fill(0.0);
+                    for &(sy, w) in yspan {
+                        let hrow = &horiz[sy * row_elems..(sy + 1) * row_elems];
+                        for (a, &v) in row_acc.iter_mut().zip(hrow.iter()) {
+                            *a += v * w;
+                        }
+                    }
+                    for (d, &a) in dst_row.iter_mut().zip(row_acc.iter()) {
+                        *d = a.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        sc.trim_if_huge();
+    });
     Ok(out)
 }
 
@@ -393,28 +666,76 @@ pub fn resize_f32(
     let xtaps = build_axis_taps(src_w, dst_w, interp);
     let ytaps = build_axis_taps(src_h, dst_h, interp);
 
-    let mut horiz = vec![0.0f64; src_h * dst_w];
-    for sy in 0..src_h {
-        let hrow = &mut horiz[sy * dst_w..(sy + 1) * dst_w];
-        for (dx, xspan) in xtaps.spans.iter().enumerate() {
-            let mut acc = 0.0f64;
-            for &(sx, w) in xspan {
-                acc += src[[sy, sx]] as f64 * w;
-            }
-            hrow[dx] = acc;
-        }
-    }
-
     let mut out = Array2::<f32>::zeros((dst_h, dst_w));
-    for (dy, yspan) in ytaps.spans.iter().enumerate() {
-        for dx in 0..dst_w {
-            let mut acc = 0.0f64;
-            for &(sy, w) in yspan {
-                acc += horiz[sy * dst_w + dx] * w;
-            }
-            out[[dy, dx]] = acc as f32;
+    let out_s = out.as_slice_mut().expect("contiguous");
+    RESIZE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let horiz_len = src_h * dst_w;
+        if sc.horiz.len() < horiz_len {
+            sc.horiz.resize(horiz_len, 0.0);
         }
-    }
+        if sc.row_acc.len() < dst_w {
+            sc.row_acc.resize(dst_w, 0.0);
+        }
+        let ResizeScratch { horiz, row_acc } = &mut *sc;
+        let horiz = &mut horiz[..horiz_len];
+        let row_acc = &mut row_acc[..dst_w];
+
+        for sy in 0..src_h {
+            let hrow = &mut horiz[sy * dst_w..(sy + 1) * dst_w];
+            let row_view = src.row(sy);
+            if let Some(s) = row_view.as_slice() {
+                for (dx, dst) in hrow.iter_mut().enumerate() {
+                    let mut acc = 0.0f64;
+                    for &(sx, w) in xtaps.span(dx) {
+                        acc += s[sx] as f64 * w;
+                    }
+                    *dst = acc;
+                }
+            } else {
+                for (dx, dst) in hrow.iter_mut().enumerate() {
+                    let mut acc = 0.0f64;
+                    for &(sx, w) in xtaps.span(dx) {
+                        acc += row_view[sx] as f64 * w;
+                    }
+                    *dst = acc;
+                }
+            }
+        }
+
+        for dy in 0..dst_h {
+            let yspan = ytaps.span(dy);
+            let dst_row = &mut out_s[dy * dst_w..(dy + 1) * dst_w];
+            match *yspan {
+                [(sy0, w0)] => {
+                    let h0 = &horiz[sy0 * dst_w..(sy0 + 1) * dst_w];
+                    for (d, &v) in dst_row.iter_mut().zip(h0.iter()) {
+                        *d = (0.0f64 + v * w0) as f32;
+                    }
+                }
+                [(sy0, w0), (sy1, w1)] => {
+                    let h0 = &horiz[sy0 * dst_w..(sy0 + 1) * dst_w];
+                    let h1 = &horiz[sy1 * dst_w..(sy1 + 1) * dst_w];
+                    for ((d, &v0), &v1) in dst_row.iter_mut().zip(h0.iter()).zip(h1.iter()) {
+                        *d = ((0.0f64 + v0 * w0) + v1 * w1) as f32;
+                    }
+                }
+                _ => {
+                    row_acc.fill(0.0);
+                    for &(sy, w) in yspan {
+                        let hrow = &horiz[sy * dst_w..(sy + 1) * dst_w];
+                        for (a, &v) in row_acc.iter_mut().zip(hrow.iter()) {
+                            *a += v * w;
+                        }
+                    }
+                    for (d, &a) in dst_row.iter_mut().zip(row_acc.iter()) {
+                        *d = a as f32;
+                    }
+                }
+            }
+        }
+        sc.trim_if_huge();
+    });
     Ok(out)
 }
 
@@ -654,7 +975,8 @@ mod tests {
         let ytaps = build_axis_taps(sh, sh * 2, Interpolation::Linear);
         let mut horiz = vec![0.0f64; sh * sw * 2 * c];
         for sy in 0..sh {
-            for (dx, xspan) in xtaps.spans.iter().enumerate() {
+            for dx in 0..(sw * 2) {
+                let xspan = xtaps.span(dx);
                 let base = (sy * sw * 2 + dx) * c;
                 for &(sx, w) in xspan {
                     for ch in 0..c {
@@ -664,7 +986,8 @@ mod tests {
             }
         }
         let mut ref_hwc = Array3::<u8>::zeros((sh * 2, sw * 2, c));
-        for (dy, yspan) in ytaps.spans.iter().enumerate() {
+        for dy in 0..(sh * 2) {
+            let yspan = ytaps.span(dy);
             for dx in 0..sw * 2 {
                 let mut acc = [0.0f64; 3];
                 for &(sy, w) in yspan {
@@ -693,14 +1016,141 @@ mod tests {
         let fy = build_axis_taps(17, 34, Interpolation::Linear);
         let mut fh = vec![0.0f64; 17 * 38];
         for sy in 0..17 {
-            for (dx, xspan) in fx.spans.iter().enumerate() {
-                fh[sy * 38 + dx] = xspan.iter().map(|&(sx, w)| f_in[[sy, sx]] as f64 * w).sum();
+            for dx in 0..38 {
+                fh[sy * 38 + dx] = fx
+                    .span(dx)
+                    .iter()
+                    .map(|&(sx, w)| f_in[[sy, sx]] as f64 * w)
+                    .sum();
             }
         }
-        for (dy, yspan) in fy.spans.iter().enumerate() {
+        for dy in 0..34 {
+            let yspan = fy.span(dy);
             for dx in 0..38 {
                 let v: f64 = yspan.iter().map(|&(sy, w)| fh[sy * 38 + dx] * w).sum();
                 assert_eq!(fast_f32[[dy, dx]].to_bits(), (v as f32).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn fast_resize_matches_reference_bitwise_across_modes() {
+        let gray_big = Array2::from_shape_fn((101, 127), |(y, x)| {
+            ((y * 59 + x * 83 + y * x * 13) % 256) as u8
+        });
+        let gray_view = gray_big.slice(s![3..91, 5..117]); // 88x112
+        for &(dw, dh) in &[(56usize, 44usize), (73, 51), (120, 95), (56, 88)] {
+            for &interp in &[
+                Interpolation::Nearest,
+                Interpolation::Linear,
+                Interpolation::Area,
+                Interpolation::Cubic,
+            ] {
+                let got = resize_u8(gray_view, dw, dh, interp).unwrap();
+                let (sh, sw) = gray_view.dim();
+                let xt = build_axis_taps(sw, dw, interp);
+                let yt = build_axis_taps(sh, dh, interp);
+                let mut hbuf = vec![0.0f64; sh * dw];
+                for sy in 0..sh {
+                    for dx in 0..dw {
+                        let mut a = 0.0f64;
+                        for &(sx, w) in xt.span(dx) {
+                            a += gray_view[[sy, sx]] as f64 * w;
+                        }
+                        hbuf[sy * dw + dx] = a;
+                    }
+                }
+                for dy in 0..dh {
+                    for dx in 0..dw {
+                        let mut a = 0.0f64;
+                        for &(sy, w) in yt.span(dy) {
+                            a += hbuf[sy * dw + dx] * w;
+                        }
+                        let exp = a.round().clamp(0.0, 255.0) as u8;
+                        assert_eq!(got[[dy, dx]], exp, "u8 {interp:?} ({dw},{dh}) at ({dy},{dx})");
+                    }
+                }
+            }
+        }
+
+        let bgra = Array3::from_shape_fn((64, 84, 4), |(y, x, c)| {
+            ((y * 31 + x * 71 + c * 19) % 256) as u8
+        });
+        let bgr_strided = bgra.slice(s![2..58, 4..76, 0..3]); // 56x72x3
+        for &(dw, dh) in &[(36usize, 28usize), (47, 33), (90, 70)] {
+            for &interp in &[
+                Interpolation::Nearest,
+                Interpolation::Linear,
+                Interpolation::Area,
+                Interpolation::Cubic,
+            ] {
+                let got = resize_u8_hwc(bgr_strided, dw, dh, interp).unwrap();
+                let (sh, sw, c) = bgr_strided.dim();
+                let xt = build_axis_taps(sw, dw, interp);
+                let yt = build_axis_taps(sh, dh, interp);
+                let mut hbuf = vec![0.0f64; sh * dw * c];
+                for sy in 0..sh {
+                    for dx in 0..dw {
+                        for &(sx, w) in xt.span(dx) {
+                            for ch in 0..c {
+                                hbuf[(sy * dw + dx) * c + ch] +=
+                                    bgr_strided[[sy, sx, ch]] as f64 * w;
+                            }
+                        }
+                    }
+                }
+                for dy in 0..dh {
+                    for dx in 0..dw {
+                        for ch in 0..c {
+                            let mut a = 0.0f64;
+                            for &(sy, w) in yt.span(dy) {
+                                a += hbuf[(sy * dw + dx) * c + ch] * w;
+                            }
+                            let exp = a.round().clamp(0.0, 255.0) as u8;
+                            assert_eq!(
+                                got[[dy, dx, ch]],
+                                exp,
+                                "hwc {interp:?} ({dw},{dh}) at ({dy},{dx},{ch})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let f_src = Array2::from_shape_fn((43, 53), |(y, x)| {
+            ((y * 17 + x * 29) as f32) * 0.25 - 10.0
+        });
+        let f_view = f_src.slice(s![2..39, 3..47]);
+        for &(dw, dh) in &[(22usize, 18usize), (31, 25)] {
+            for &interp in &[Interpolation::Linear, Interpolation::Area, Interpolation::Cubic] {
+                let got = resize_f32(f_view, dw, dh, interp).unwrap();
+                let (sh, sw) = f_view.dim();
+                let xt = build_axis_taps(sw, dw, interp);
+                let yt = build_axis_taps(sh, dh, interp);
+                let mut hbuf = vec![0.0f64; sh * dw];
+                for sy in 0..sh {
+                    for dx in 0..dw {
+                        let mut a = 0.0f64;
+                        for &(sx, w) in xt.span(dx) {
+                            a += f_view[[sy, sx]] as f64 * w;
+                        }
+                        hbuf[sy * dw + dx] = a;
+                    }
+                }
+                for dy in 0..dh {
+                    for dx in 0..dw {
+                        let mut a = 0.0f64;
+                        for &(sy, w) in yt.span(dy) {
+                            a += hbuf[sy * dw + dx] * w;
+                        }
+                        assert_eq!(
+                            got[[dy, dx]].to_bits(),
+                            (a as f32).to_bits(),
+                            "f32 {interp:?} ({dw},{dh}) at ({dy},{dx})"
+                        );
+                    }
+                }
             }
         }
     }

@@ -362,10 +362,124 @@ pub fn magnitude_f32(gx: ArrayView2<'_, f32>, gy: ArrayView2<'_, f32>) -> CvResu
     Ok(out)
 }
 
-/// Convenience: 3x3 Sobel gradient magnitude on `u8` grayscale.
+/// Convenience: 3x3 Sobel gradient magnitude on `u8` grayscale (single-pass, zero extra buffers).
 pub fn sobel_magnitude_u8_f32(src: ArrayView2<'_, u8>) -> CvResult<Array2<f32>> {
-    let (gx, gy) = sobel_3x3_u8_f32(src)?;
-    magnitude_f32(gx.view(), gy.view())
+    let (h, w) = src.dim();
+    if h == 0 || w == 0 {
+        return Err(CvError::EmptyInput("sobel_magnitude_u8_f32 empty".into()));
+    }
+    let mut out = Array2::<f32>::zeros((h, w));
+    let out_s = out.as_slice_mut().expect("contiguous");
+
+    if let Some(s) = src.as_slice() {
+        for y in 0..h {
+            let ym = if h == 1 {
+                0
+            } else if y == 0 {
+                1
+            } else if y + 1 == h {
+                h - 2
+            } else {
+                y - 1
+            };
+            let yp = if h == 1 {
+                0
+            } else if y == 0 {
+                1
+            } else if y + 1 == h {
+                h - 2
+            } else {
+                y + 1
+            };
+            let rm = &s[ym * w..(ym + 1) * w];
+            let rc = &s[y * w..(y + 1) * w];
+            let rp = &s[yp * w..(yp + 1) * w];
+            let dst = &mut out_s[y * w..(y + 1) * w];
+            sobel_mag_row(rm, rc, rp, dst, h >= 3 && y > 0 && y + 1 < h);
+        }
+    } else {
+        let mut bm = vec![0u8; w];
+        let mut bc = vec![0u8; w];
+        let mut bp = vec![0u8; w];
+        let copy_row = |ry: usize, buf: &mut [u8]| {
+            let rv = src.row(ry);
+            if let Some(rs) = rv.as_slice() {
+                buf.copy_from_slice(rs);
+            } else {
+                for (d, &v) in buf.iter_mut().zip(rv.iter()) {
+                    *d = v;
+                }
+            }
+        };
+        for y in 0..h {
+            let (ym, yp) = if h == 1 {
+                (0, 0)
+            } else if y == 0 {
+                (1, 1)
+            } else if y + 1 == h {
+                (h - 2, h - 2)
+            } else {
+                (y - 1, y + 1)
+            };
+            copy_row(ym, &mut bm);
+            copy_row(y, &mut bc);
+            copy_row(yp, &mut bp);
+            let dst = &mut out_s[y * w..(y + 1) * w];
+            sobel_mag_row(&bm, &bc, &bp, dst, h >= 3 && y > 0 && y + 1 < h);
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn sobel_mag_row(rm: &[u8], rc: &[u8], rp: &[u8], dst: &mut [f32], do_dy: bool) {
+    let w = dst.len();
+    if w == 1 {
+        let gy = if do_dy {
+            4.0f32 * rp[0] as f32 - 4.0f32 * rm[0] as f32
+        } else {
+            0.0f32
+        };
+        dst[0] = (gy * gy).sqrt();
+        return;
+    }
+    // x = 0: gx = 0
+    {
+        let gy = if do_dy {
+            (2.0f32 * rp[0] as f32 + 2.0f32 * rp[1] as f32)
+                - (2.0f32 * rm[0] as f32 + 2.0f32 * rm[1] as f32)
+        } else {
+            0.0f32
+        };
+        dst[0] = (gy * gy).sqrt();
+    }
+    if do_dy {
+        for x in 1..(w - 1) {
+            let gx = (rm[x + 1] as f32 - rm[x - 1] as f32)
+                + 2.0f32 * (rc[x + 1] as f32 - rc[x - 1] as f32)
+                + (rp[x + 1] as f32 - rp[x - 1] as f32);
+            let gy = (rp[x - 1] as f32 + 2.0f32 * rp[x] as f32 + rp[x + 1] as f32)
+                - (rm[x - 1] as f32 + 2.0f32 * rm[x] as f32 + rm[x + 1] as f32);
+            dst[x] = (gx * gx + gy * gy).sqrt();
+        }
+    } else {
+        for x in 1..(w - 1) {
+            let gx = (rm[x + 1] as f32 - rm[x - 1] as f32)
+                + 2.0f32 * (rc[x + 1] as f32 - rc[x - 1] as f32)
+                + (rp[x + 1] as f32 - rp[x - 1] as f32);
+            dst[x] = (gx * gx).sqrt();
+        }
+    }
+    // x = w - 1: gx = 0
+    {
+        let gy = if do_dy {
+            (2.0f32 * rp[w - 2] as f32 + 2.0f32 * rp[w - 1] as f32)
+                - (2.0f32 * rm[w - 2] as f32 + 2.0f32 * rm[w - 1] as f32)
+        } else {
+            0.0f32
+        };
+        dst[w - 1] = (gy * gy).sqrt();
+    }
 }
 
 #[cfg(test)]
@@ -385,5 +499,34 @@ mod tests {
 
         let sy = scharr_dy_u8_f32(img.view()).unwrap();
         assert_eq!(sy.row(1).to_vec(), vec![512.0, 512.0, 512.0, 512.0, 512.0]);
+    }
+
+    #[test]
+    fn fused_sobel_magnitude_matches_two_pass_bitwise() {
+        for &(h, w) in &[(1usize, 1usize), (1, 5), (5, 1), (2, 2), (3, 3), (17, 23)] {
+            let img = Array2::from_shape_fn((h, w), |(y, x)| {
+                ((y * 73 + x * 41 + y * x * 17) % 256) as u8
+            });
+            let (gx, gy) = sobel_3x3_u8_f32(img.view()).unwrap();
+            let ref_m = magnitude_f32(gx.view(), gy.view()).unwrap();
+            let fast_m = sobel_magnitude_u8_f32(img.view()).unwrap();
+            for y in 0..h {
+                for x in 0..w {
+                    assert_eq!(
+                        fast_m[[y, x]].to_bits(),
+                        ref_m[[y, x]].to_bits(),
+                        "mismatch at ({y},{x}) for ({h},{w})"
+                    );
+                }
+            }
+        }
+        let big = Array2::from_shape_fn((35, 41), |(y, x)| ((y * 97 + x * 31) % 256) as u8);
+        let view = big.slice(ndarray::s![4..27, 5..34]);
+        let (gx, gy) = sobel_3x3_u8_f32(view).unwrap();
+        let ref_m = magnitude_f32(gx.view(), gy.view()).unwrap();
+        let fast_m = sobel_magnitude_u8_f32(view).unwrap();
+        for (a, b) in fast_m.iter().zip(ref_m.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }

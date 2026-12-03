@@ -137,6 +137,23 @@ pub fn frame_view_as_bgr(view: FrameView<'_>) -> Option<ArrayView3<'_, u8>> {
     ArrayView3::from_shape((h, w, 3).strides((view.stride, 3, 1)), data).ok()
 }
 
+/// Zero-copy BGR or BGRA view of a `Bgr8`/`Bgra8` frame (row stride honoured); `None` for any
+/// other format or a malformed view.
+pub fn frame_view_as_bgr_or_bgra(view: FrameView<'_>) -> Option<ArrayView3<'_, u8>> {
+    use ndarray::ShapeBuilder;
+    let (w, h) = (view.width as usize, view.height as usize);
+    let ch = match view.format {
+        PixelFormat::Bgr8 => 3usize,
+        PixelFormat::Bgra8 => 4usize,
+        _ => return None,
+    };
+    if w == 0 || h == 0 || view.stride < w * ch {
+        return None;
+    }
+    let data = view.data.get(..(h - 1) * view.stride + w * ch)?;
+    ArrayView3::from_shape((h, w, ch).strides((view.stride, ch, 1)), data).ok()
+}
+
 /// Converts an `Array2<u8>` into a `FrameBuf` (`Gray8`).
 pub fn gray_array_to_frame_buf(arr: ArrayView2<'_, u8>) -> FrameBuf {
     let (h, w) = arr.dim();
@@ -213,16 +230,44 @@ pub fn bgr_to_gray(src: ArrayView3<'_, u8>) -> CvResult<Array2<u8>> {
     let mut out = Array2::<u8>::zeros((h, w));
     let d = out.as_slice_mut().expect("contiguous");
     if let Some(s) = src.as_slice() {
-        for (dst, px) in d.iter_mut().zip(s.chunks_exact(c)) {
-            *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+        match c {
+            3 => {
+                for (dst, px) in d.iter_mut().zip(s.as_chunks::<3>().0.iter()) {
+                    *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
+            4 => {
+                for (dst, px) in d.iter_mut().zip(s.as_chunks::<4>().0.iter()) {
+                    *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
+            _ => {
+                for (dst, px) in d.iter_mut().zip(s.chunks_exact(c)) {
+                    *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
         }
     } else {
         for y in 0..h {
             let row = src.index_axis(ndarray::Axis(0), y);
             let dst_row = &mut d[y * w..(y + 1) * w];
             if let Some(rs) = row.as_slice() {
-                for (dst, px) in dst_row.iter_mut().zip(rs.chunks_exact(c)) {
-                    *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                match c {
+                    3 => {
+                        for (dst, px) in dst_row.iter_mut().zip(rs.as_chunks::<3>().0.iter()) {
+                            *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                        }
+                    }
+                    4 => {
+                        for (dst, px) in dst_row.iter_mut().zip(rs.as_chunks::<4>().0.iter()) {
+                            *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                        }
+                    }
+                    _ => {
+                        for (dst, px) in dst_row.iter_mut().zip(rs.chunks_exact(c)) {
+                            *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                        }
+                    }
                 }
             } else {
                 for (x, dst) in dst_row.iter_mut().enumerate() {

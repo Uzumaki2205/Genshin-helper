@@ -1,10 +1,14 @@
 //! Visual 3-Anchor Map (M) detector, 4-state FSM, and RGB64 Bhattacharyya scene-cut (`src/map_state.py`).
 
 use crate::ops::color::{
-    bhattacharyya_distance as ops_bhattacharyya_distance, bgr_to_gray, frame_view_to_bgr,
-    rgb_hist64_sampled,
+    bhattacharyya_distance as ops_bhattacharyya_distance, bgr_to_gray,
+    frame_view_as_bgr_or_bgra, frame_view_to_bgr, rgb_hist64_sampled,
 };
-use crate::ops::ncc::{match_template_u8_hwc, min_max_loc_f32};
+use crate::ops::ncc::{
+    PreparedTemplateHwcFft, match_template_u8_hwc,
+    match_template_u8_hwc_ccoeff_prepared_argmax, min_max_loc_f32,
+    prepare_ccoeff_template_fft_u8_hwc,
+};
 use crate::ops::resize::resize_u8_hwc;
 use crate::ops::resize::resize_u8;
 use crate::ops::{Interpolation, TemplateMatchMode};
@@ -16,6 +20,7 @@ use gh_core::ui_layout::{Anchor9, ReferenceRect, ui_scale_1440};
 use ndarray::{Array2, Array3, ArrayView3, s};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 pub const ANCHOR_THRESHOLD: f64 = 0.82;
 pub const SLIDER_THRESHOLD: f64 = 0.88;
@@ -67,10 +72,59 @@ pub struct MapStepResult {
     pub check: MapOpenCheck,
 }
 
+#[derive(Debug)]
+struct CachedAnchorTpl {
+    tpl: Array3<u8>,
+    fft_cache: Mutex<HashMap<(usize, usize), Arc<PreparedTemplateHwcFft>>>,
+}
+
+impl CachedAnchorTpl {
+    fn new(tpl: Array3<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            tpl,
+            fft_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn get_or_prepare_fft(&self, ih: usize, iw: usize) -> Option<Arc<PreparedTemplateHwcFft>> {
+        let key = (ih, iw);
+        if let Ok(guard) = self.fft_cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Some(Arc::clone(hit));
+        }
+        let prep = prepare_ccoeff_template_fft_u8_hwc(self.tpl.view(), ih, iw).ok()?;
+        if let Ok(mut guard) = self.fft_cache.lock() {
+            guard.insert(key, Arc::clone(&prep));
+        }
+        Some(prep)
+    }
+}
+
+fn match_anchor_argmax(img_bgr3: ArrayView3<'_, u8>, anchor: &CachedAnchorTpl) -> Option<f64> {
+    let (ih, iw, _) = img_bgr3.dim();
+    let (kh, kw, _) = anchor.tpl.dim();
+    if kh > ih || kw > iw {
+        return None;
+    }
+    let out_cells = (ih - kh + 1) * (iw - kw + 1);
+    if out_cells > 256
+        && (out_cells * kh * kw) > 250_000
+        && let Some(prep) = anchor.get_or_prepare_fft(ih, iw)
+        && let Ok((max_val, _)) = match_template_u8_hwc_ccoeff_prepared_argmax(img_bgr3, &prep)
+    {
+        return Some(max_val as f64);
+    }
+    let res =
+        match_template_u8_hwc(img_bgr3, anchor.tpl.view(), TemplateMatchMode::CcoeffNormed).ok()?;
+    let (_, max_val, _, _) = min_max_loc_f32(res.view()).ok()?;
+    Some(max_val as f64)
+}
+
 #[derive(Debug, Clone, Default)]
 struct ScaledAnchorPair {
-    gear: Option<Array3<u8>>,
-    close: Option<Array3<u8>>,
+    gear: Option<Arc<CachedAnchorTpl>>,
+    close: Option<Arc<CachedAnchorTpl>>,
 }
 
 pub struct MapScreenStateMachine {
@@ -220,7 +274,10 @@ impl MapScreenStateMachine {
         self.tpl_gear.is_some() && self.tpl_close_x.is_some()
     }
 
-    fn get_scaled_anchors(&mut self, scale_ui: f64) -> (Option<Array3<u8>>, Option<Array3<u8>>) {
+    fn get_scaled_anchors(
+        &mut self,
+        scale_ui: f64,
+    ) -> (Option<Arc<CachedAnchorTpl>>, Option<Arc<CachedAnchorTpl>>) {
         let sz = ((28.0 * scale_ui).round_ties_even() as isize).max(12) as usize;
         if let Some(cached) = self.scaled_cache.get(&sz) {
             return (cached.gear.clone(), cached.close.clone());
@@ -231,18 +288,20 @@ impl MapScreenStateMachine {
             Interpolation::Linear
         };
         let gear = self.tpl_gear.as_ref().and_then(|t| {
-            if t.dim().0 == sz && t.dim().1 == sz {
-                Some(t.clone())
+            let scaled = if t.dim().0 == sz && t.dim().1 == sz {
+                t.clone()
             } else {
-                resize_u8_hwc(t.view(), sz, sz, interp).ok()
-            }
+                resize_u8_hwc(t.view(), sz, sz, interp).ok()?
+            };
+            Some(CachedAnchorTpl::new(scaled))
         });
         let close = self.tpl_close_x.as_ref().and_then(|t| {
-            if t.dim().0 == sz && t.dim().1 == sz {
-                Some(t.clone())
+            let scaled = if t.dim().0 == sz && t.dim().1 == sz {
+                t.clone()
             } else {
-                resize_u8_hwc(t.view(), sz, sz, interp).ok()
-            }
+                resize_u8_hwc(t.view(), sz, sz, interp).ok()?
+            };
+            Some(CachedAnchorTpl::new(scaled))
         });
         self.scaled_cache.insert(
             sz,
@@ -304,6 +363,9 @@ impl MapScreenStateMachine {
         let Some(fv) = slider_roi else {
             return (false, 0.0);
         };
+        if let Some(bgr) = frame_view_as_bgr_or_bgra(fv) {
+            return Self::is_slider_probe(Some(bgr), frame_w, frame_h);
+        }
         let Ok(bgr) = frame_view_to_bgr(fv) else {
             return (false, 0.0);
         };
@@ -359,7 +421,7 @@ impl MapScreenStateMachine {
         let (_, Some(tpl_close)) = self.get_scaled_anchors(scale_ui) else {
             return (false, 0.0);
         };
-        let (th, tw, _) = tpl_close.dim();
+        let (th, tw, _) = tpl_close.tpl.dim();
         let roi_3 = if rc > 3 {
             roi.slice(s![.., .., 0..3])
         } else {
@@ -373,15 +435,9 @@ impl MapScreenStateMachine {
         ) else {
             return (false, 0.0);
         };
-        let Ok(res_c) =
-            match_template_u8_hwc(ch.view(), tpl_close.view(), TemplateMatchMode::CcoeffNormed)
-        else {
+        let Some(score) = match_anchor_argmax(ch.view(), &tpl_close) else {
             return (false, 0.0);
         };
-        let Ok((_, max_val, _, _)) = min_max_loc_f32(res_c.view()) else {
-            return (false, 0.0);
-        };
-        let score = max_val as f64;
         (score >= threshold, score)
     }
 
@@ -394,6 +450,9 @@ impl MapScreenStateMachine {
         let Some(fv) = close_roi else {
             return (false, 0.0);
         };
+        if let Some(bgr) = frame_view_as_bgr_or_bgra(fv) {
+            return self.is_close_x_probe(Some(bgr), frame_h, threshold);
+        }
         let Ok(bgr) = frame_view_to_bgr(fv) else {
             return (false, 0.0);
         };
@@ -505,19 +564,15 @@ impl MapScreenStateMachine {
                     } else {
                         gear_roi
                     };
-                    let (th, tw, _) = tg.dim();
+                    let (th, tw, _) = tg.tpl.dim();
                     if let Ok(resized) = resize_u8_hwc(
                         roi_3,
                         (gw / 2).max(tw),
                         (gh / 2).max(th),
                         Interpolation::Area,
-                    ) && let Ok(res_g) = match_template_u8_hwc(
-                        resized.view(),
-                        tg.view(),
-                        TemplateMatchMode::CcoeffNormed,
-                    ) && let Ok((_, max_val, _, _)) = min_max_loc_f32(res_g.view())
+                    ) && let Some(score) = match_anchor_argmax(resized.view(), &tg)
                     {
-                        gear_score = max_val as f64;
+                        gear_score = score;
                     }
                 }
             }
@@ -563,6 +618,9 @@ impl MapScreenStateMachine {
         let Some(fv) = frame else {
             return MapOpenCheck::default();
         };
+        if let Some(bgr) = frame_view_as_bgr_or_bgra(fv) {
+            return self.is_map_m_open(Some(bgr));
+        }
         let Ok(bgr) = frame_view_to_bgr(fv) else {
             return MapOpenCheck::default();
         };
@@ -750,8 +808,14 @@ impl MapScreenStateMachine {
     }
 
     pub fn step_frame(&mut self, frame: Option<FrameView<'_>>) -> MapStepResult {
-        let bgr = frame.and_then(|fv| frame_view_to_bgr(fv).ok());
-        self.step(bgr.as_ref().map(|a| a.view()))
+        if let Some(fv) = frame {
+            if let Some(bgr) = frame_view_as_bgr_or_bgra(fv) {
+                return self.step(Some(bgr));
+            }
+            let bgr = frame_view_to_bgr(fv).ok();
+            return self.step(bgr.as_ref().map(|a| a.view()));
+        }
+        self.step(None)
     }
 
     pub fn mark_synced(&mut self, frame: Option<ArrayView3<'_, u8>>) {

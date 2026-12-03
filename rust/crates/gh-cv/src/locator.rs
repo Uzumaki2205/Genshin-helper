@@ -2,7 +2,9 @@
 //! edge compass rejection, and cave alpha-mask matching (`src/locator.py`).
 
 use crate::heading360::wrap_angle_360;
-use crate::ops::color::{bgr_px_to_gray, bgr_to_gray, bgr_to_hsv, frame_view_to_bgr};
+use crate::ops::color::{bgr_px_to_gray, bgr_to_hsv, frame_view_to_bgr};
+#[cfg(test)]
+use crate::ops::color::bgr_to_gray;
 use crate::ops::contours::{
     arc_length, approx_poly_dp, bounding_rect, contour_area, contour_moments, convex_hull,
     min_enclosing_triangle,
@@ -1870,22 +1872,6 @@ impl MapLocator {
         if h == 0 || w == 0 || c < 3 {
             return None;
         }
-        let hsv_owned;
-        let hsv = match hsv_opt {
-            Some(v) => v,
-            None => {
-                let bgr3 = if c > 3 {
-                    frame_bgr.slice(s![.., .., 0..3])
-                } else {
-                    frame_bgr
-                };
-                hsv_owned = bgr_to_hsv(bgr3).ok()?;
-                hsv_owned.view()
-            }
-        };
-
-        let hsv_cow = hsv.as_standard_layout();
-        let hsv_s = hsv_cow.as_slice()?;
         let su = ui_scale_1440(w, h);
         let sf = su * su;
         let min_area = 550.0 * sf;
@@ -1906,16 +1892,82 @@ impl MapLocator {
             if y_bot < h {
                 mask_buf[y_bot * w..n_px].fill(0);
             }
-            for y in y_top..y_bot {
-                let row_px = y * w;
-                let dst_row = &mut mask_buf[row_px..row_px + w];
-                let src_row = &hsv_s[row_px * 3..(row_px + w) * 3];
-                for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
-                    *dst = if (88..=99).contains(&px[0]) && px[1] >= 215 && px[2] >= 230 {
-                        255
+            if let Some(hsv) = hsv_opt {
+                let hsv_cow = hsv.as_standard_layout();
+                let Some(hsv_s) = hsv_cow.as_slice() else {
+                    return Vec::new();
+                };
+                for y in y_top..y_bot {
+                    let row_px = y * w;
+                    let dst_row = &mut mask_buf[row_px..row_px + w];
+                    let src_row = &hsv_s[row_px * 3..(row_px + w) * 3];
+                    for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                        *dst = if (88..=99).contains(&px[0]) && px[1] >= 215 && px[2] >= 230 {
+                            255
+                        } else {
+                            0
+                        };
+                    }
+                }
+            } else if let Some(s) = frame_bgr.as_slice() {
+                for y in y_top..y_bot {
+                    let row_px = y * w;
+                    let dst_row = &mut mask_buf[row_px..row_px + w];
+                    let src_row = &s[row_px * c..(row_px + w) * c];
+                    match c {
+                        3 => {
+                            for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                                *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
+                            }
+                        }
+                        4 => {
+                            for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                                *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
+                            }
+                        }
+                        _ => {
+                            for (dst, px) in dst_row.iter_mut().zip(src_row.chunks_exact(c)) {
+                                *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
+                            }
+                        }
+                    }
+                }
+            } else {
+                for y in y_top..y_bot {
+                    let row_px = y * w;
+                    let dst_row = &mut mask_buf[row_px..row_px + w];
+                    let row_v = frame_bgr.index_axis(ndarray::Axis(0), y);
+                    if let Some(rs) = row_v.as_slice() {
+                        match c {
+                            3 => {
+                                for (dst, px) in dst_row.iter_mut().zip(rs.as_chunks::<3>().0) {
+                                    *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
+                                }
+                            }
+                            4 => {
+                                for (dst, px) in dst_row.iter_mut().zip(rs.as_chunks::<4>().0) {
+                                    *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
+                                }
+                            }
+                            _ => {
+                                for (dst, px) in dst_row.iter_mut().zip(rs.chunks_exact(c)) {
+                                    *dst = if bgr_matches_arrow(px[0], px[1], px[2]) { 255 } else { 0 };
+                                }
+                            }
+                        }
                     } else {
-                        0
-                    };
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            *dst = if bgr_matches_arrow(
+                                frame_bgr[[y, x, 0]],
+                                frame_bgr[[y, x, 1]],
+                                frame_bgr[[y, x, 2]],
+                            ) {
+                                255
+                            } else {
+                                0
+                            };
+                        }
+                    }
                 }
             }
             let c1_inset = ultrawide_hud_inset_x_px(w, h) * inv_ui_scale_1440(w, h);
@@ -2002,16 +2054,31 @@ impl MapLocator {
                         let dx = x as f64 - ccx;
                         let dist = dx.hypot(dy) / su;
                         if (22.0..=38.0).contains(&dist) {
-                            let v = hsv[[y, x, 2]];
+                            let v = if let Some(hsv) = hsv_opt {
+                                hsv[[y, x, 2]]
+                            } else {
+                                frame_bgr[[y, x, 0]]
+                                    .max(frame_bgr[[y, x, 1]])
+                                    .max(frame_bgr[[y, x, 2]])
+                            };
                             if v < 65 {
                                 dark_cnt += 1;
                             }
                             v_disc.push(v);
                         } else if (44.0..=74.0).contains(&dist) {
-                            let hh = hsv[[y, x, 0]];
-                            let ss = hsv[[y, x, 1]];
-                            let vv = hsv[[y, x, 2]];
-                            if (18..=34).contains(&hh) && ss >= 140 && vv >= 200 {
+                            let is_yel = if let Some(hsv) = hsv_opt {
+                                let hh = hsv[[y, x, 0]];
+                                let ss = hsv[[y, x, 1]];
+                                let vv = hsv[[y, x, 2]];
+                                (18..=34).contains(&hh) && ss >= 140 && vv >= 200
+                            } else {
+                                bgr_matches_yellow_ptr(
+                                    frame_bgr[[y, x, 0]],
+                                    frame_bgr[[y, x, 1]],
+                                    frame_bgr[[y, x, 2]],
+                                )
+                            };
+                            if is_yel {
                                 yel_ptr += 1;
                             }
                         }
@@ -2806,38 +2873,41 @@ impl MapLocator {
         if h == 0 || w == 0 || c < 3 {
             return Vec::new();
         }
-        let bgr3 = if c > 3 {
-            frame_bgr.slice(s![.., .., 0..3])
-        } else {
-            frame_bgr
+        let hsv_cow = hsv_opt.as_ref().map(|h| h.as_standard_layout());
+        let hsv_s = match &hsv_cow {
+            Some(cow) => match cow.as_slice() {
+                Some(s) => Some(s),
+                None => return Vec::new(),
+            },
+            None => None,
         };
-        let hsv_owned;
-        let hsv = match hsv_opt {
-            Some(v) => v,
-            None => {
-                hsv_owned = bgr_to_hsv(bgr3).ok();
-                match &hsv_owned {
-                    Some(a) => a.view(),
-                    None => return Vec::new(),
-                }
-            }
-        };
-        let gray_owned;
-        let gray_frame = match gray_opt {
-            Some(g) => g,
-            None => {
-                let Ok(g) = bgr_to_gray(bgr3) else {
-                    return Vec::new();
-                };
-                gray_owned = g;
-                gray_owned.view()
-            }
-        };
+        let gray_cow = gray_opt.as_ref().map(|g| g.as_standard_layout());
+        let gray_s = gray_cow.as_ref().and_then(|cow| cow.as_slice());
 
-        let hsv_cow = hsv.as_standard_layout();
-        let Some(hsv_s) = hsv_cow.as_slice() else {
-            return Vec::new();
-        };
+        #[inline(always)]
+        fn px_gray(frame_bgr: ArrayView3<'_, u8>, gray_opt: Option<ArrayView2<'_, u8>>, y: usize, x: usize) -> u8 {
+            if let Some(g) = gray_opt {
+                g[[y, x]]
+            } else {
+                bgr_px_to_gray(
+                    frame_bgr[[y, x, 0]],
+                    frame_bgr[[y, x, 1]],
+                    frame_bgr[[y, x, 2]],
+                )
+            }
+        }
+        #[inline(always)]
+        fn px_sat(frame_bgr: ArrayView3<'_, u8>, hsv_opt: Option<ArrayView3<'_, u8>>, y: usize, x: usize) -> u8 {
+            if let Some(hsv) = hsv_opt {
+                hsv[[y, x, 1]]
+            } else {
+                bgr_px_sat(
+                    frame_bgr[[y, x, 0]],
+                    frame_bgr[[y, x, 1]],
+                    frame_bgr[[y, x, 2]],
+                )
+            }
+        }
 
         let scale_ui = ui_scale_1440(w, h);
         let scale_factor = scale_ui * scale_ui;
@@ -2858,46 +2928,54 @@ impl MapLocator {
             if ws.tmp_buf.len() < n_px {
                 ws.tmp_buf.resize(n_px, 0);
             }
+            if ws.row_nz.len() < h {
+                ws.row_nz.resize(h, 0);
+            }
+            if ws.tmp_nz.len() < h {
+                ws.tmp_nz.resize(h, 0);
+            }
+            if ws.ui_spans.h != h || ws.ui_spans.w != w {
+                ws.ui_spans = compute_ui_allowed_row_spans(h, w);
+            }
             let ws_ref = &mut *ws;
             let mask_buf = &mut ws_ref.mask_buf[..n_px];
             let tmp_buf = &mut ws_ref.tmp_buf[..n_px];
-            for (i, dst) in mask_buf.iter_mut().enumerate() {
-                let p = i * 3;
-                let hv = hsv_s[p];
-                let sv = hsv_s[p + 1];
-                let vv = hsv_s[p + 2];
-                *dst = if (85..=126).contains(&hv) && sv >= 115 && vv >= 130 {
-                    255
-                } else {
-                    0
-                };
-            }
-            zero_ui_exclusion_rects(mask_buf, h, w);
+            let row_nz = &mut ws_ref.row_nz[..h];
+            let tmp_nz = &mut ws_ref.tmp_nz[..h];
+            let ui_spans = &ws_ref.ui_spans;
+
+            let p1_active = if let Some(hs) = hsv_s {
+                fill_wp_mask_from_hsv_spans(hs, mask_buf, row_nz, ui_spans, |hv, sv, vv| {
+                    (85..=126).contains(&hv) && sv >= 115 && vv >= 130
+                })
+            } else {
+                fill_wp_mask_from_bgr_spans(frame_bgr, mask_buf, row_nz, ui_spans, bgr_matches_wp_p1)
+            };
             // Blue-cyan moon terrain (e.g. Map 40) floods the permissive S>=115 mask over >15%
             // of the frame, merging real waypoint rings into background blobs. Tighten to the
             // high-saturation waypoint halo band when flooded.
-            let p1_active = mask_buf.iter().filter(|&&v| v != 0).count();
             let p1_flooded = (p1_active as f64) > (n_px as f64 * PASS1_CYAN_FLOOD_FRAC);
             if p1_flooded {
-                for (i, dst) in mask_buf.iter_mut().enumerate() {
-                    let p = i * 3;
-                    let hv = hsv_s[p];
-                    let sv = hsv_s[p + 1];
-                    let vv = hsv_s[p + 2];
-                    *dst = if (85..=126).contains(&hv)
-                        && sv >= PASS1_STRICT_MIN_S
-                        && vv >= PASS1_STRICT_MIN_V
-                    {
-                        255
-                    } else {
-                        0
-                    };
+                if let Some(hs) = hsv_s {
+                    fill_wp_mask_from_hsv_spans(hs, mask_buf, row_nz, ui_spans, |hv, sv, vv| {
+                        (85..=126).contains(&hv)
+                            && sv >= PASS1_STRICT_MIN_S
+                            && vv >= PASS1_STRICT_MIN_V
+                    });
+                } else {
+                    fill_wp_mask_from_bgr_spans(
+                        frame_bgr,
+                        mask_buf,
+                        row_nz,
+                        ui_spans,
+                        bgr_matches_wp_p1_strict,
+                    );
                 }
-                zero_ui_exclusion_rects(mask_buf, h, w);
             }
-            fast_open_rect_binary(mask_buf, tmp_buf, h, w, k_size);
-            let contours = extract_filtered_contours_external_slice(
+            fast_open_rect_binary_sparse(mask_buf, tmp_buf, row_nz, tmp_nz, h, w, k_size);
+            let contours = extract_filtered_contours_external_slice_sparse(
                 mask_buf,
+                Some(row_nz),
                 h,
                 w,
                 min_area,
@@ -2945,7 +3023,7 @@ impl MapLocator {
                 let mut inner_white = 0usize;
                 for y in iy0..iy1 {
                     for x in ix0..ix1 {
-                        if gray_frame[[y, x]] > 200 {
+                        if px_gray(frame_bgr, gray_opt, y, x) > 200 {
                             inner_white += 1;
                         }
                     }
@@ -2965,7 +3043,7 @@ impl MapLocator {
                 for x in rx0..rx1 {
                     if mask_buf[row_off + x] != 0 {
                         p1_in_rect += 1;
-                        if hsv[[y, x, 1]] >= 175 {
+                        if px_sat(frame_bgr, hsv_opt, y, x) >= 175 {
                             high_sat_in_rect += 1;
                         }
                     }
@@ -2984,7 +3062,7 @@ impl MapLocator {
             let mut white_px = 0usize;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    if gray_frame[[y, x]] > 200 {
+                    if px_gray(frame_bgr, gray_opt, y, x) > 200 {
                         white_px += 1;
                     }
                 }
@@ -2996,7 +3074,9 @@ impl MapLocator {
                 let mut neutral_white = 0usize;
                 for y in y0..y1 {
                     for x in x0..x1 {
-                        if gray_frame[[y, x]] > 198 && hsv[[y, x, 1]] < 65 {
+                        if px_gray(frame_bgr, gray_opt, y, x) > 198
+                            && px_sat(frame_bgr, hsv_opt, y, x) < 65
+                        {
                             neutral_white += 1;
                         }
                     }
@@ -3011,7 +3091,7 @@ impl MapLocator {
                     let mut dark_outline_px = 0usize;
                     for y in y0..y1 {
                         for x in x0..x1 {
-                            if gray_frame[[y, x]] < 95 {
+                            if px_gray(frame_bgr, gray_opt, y, x) < 95 {
                                 dark_outline_px += 1;
                             }
                         }
@@ -3025,7 +3105,7 @@ impl MapLocator {
                 let mut dark_px = 0usize;
                 for y in y0..y1 {
                     for x in x0..x1 {
-                        if gray_frame[[y, x]] < 65 {
+                        if px_gray(frame_bgr, gray_opt, y, x) < 65 {
                             dark_px += 1;
                         }
                     }
@@ -3034,8 +3114,15 @@ impl MapLocator {
                     candidates.push((cx, cy, (white_px + dark_px) as i32 + sat_bonus));
                 }
             } else if is_high_sat_wp
-                && let Some((silver_cnt, _)) =
-                    score_silver_ring_contrast(gray_frame, hsv, cx, cy, outer_rad, min_silver)
+                && let Some((silver_cnt, _)) = score_silver_ring_contrast_opt(
+                    frame_bgr,
+                    gray_opt,
+                    hsv_opt,
+                    cx,
+                    cy,
+                    outer_rad,
+                    min_silver,
+                )
             {
                 candidates.push((cx, cy, silver_cnt as i32 + sat_bonus));
             }
@@ -3059,23 +3146,18 @@ impl MapLocator {
 
         // Pass 2b: Dimmed / Anemo-teal / inactive-layer waypoints with ring contrast
         if high_sat_clean_count < 6 && !p1_flooded {
-            for (i, dst) in mask_buf.iter_mut().enumerate() {
-                let p = i * 3;
-                let hv = hsv_s[p];
-                let sv = hsv_s[p + 1];
-                let vv = hsv_s[p + 2];
-                *dst = if (82..=126).contains(&hv) && sv >= 78 && vv >= 105 {
-                    255
-                } else {
-                    0
-                };
-            }
-            zero_ui_exclusion_rects(mask_buf, h, w);
-            let p2b_active = mask_buf.iter().filter(|&&v| v != 0).count();
+            let p2b_active = if let Some(hs) = hsv_s {
+                fill_wp_mask_from_hsv_spans(hs, mask_buf, row_nz, ui_spans, |hv, sv, vv| {
+                    (82..=126).contains(&hv) && sv >= 78 && vv >= 105
+                })
+            } else {
+                fill_wp_mask_from_bgr_spans(frame_bgr, mask_buf, row_nz, ui_spans, bgr_matches_wp_p2b)
+            };
             if (p2b_active as f64) <= (n_px as f64 * PASS2B_CYAN_FLOOD_FRAC) {
-                fast_open_rect_binary(mask_buf, tmp_buf, h, w, 2);
-                let cnts2 = extract_filtered_contours_external_slice(
+                fast_open_rect_binary_sparse(mask_buf, tmp_buf, row_nz, tmp_nz, h, w, 2);
+                let cnts2 = extract_filtered_contours_external_slice_sparse(
                     mask_buf,
+                    Some(row_nz),
                     h,
                     w,
                     min_area,
@@ -3101,9 +3183,15 @@ impl MapLocator {
                     {
                         continue;
                     }
-                    let Some((silver_cnt, neutral_arrow_cnt)) =
-                        score_silver_ring_contrast(gray_frame, hsv, cx, cy, outer_rad, min_silver)
-                    else {
+                    let Some((silver_cnt, neutral_arrow_cnt)) = score_silver_ring_contrast_opt(
+                        frame_bgr,
+                        gray_opt,
+                        hsv_opt,
+                        cx,
+                        cy,
+                        outer_rad,
+                        min_silver,
+                    ) else {
                         continue;
                     };
                     if let Some((ax, ay)) = arrow_pos
@@ -3128,28 +3216,63 @@ impl MapLocator {
 
         // Pass 2c: Locked/dark-backdrop neutral white teardrop pins
         if clean.len() < 5 {
-            let gray_cow = gray_frame.as_standard_layout();
-            if let Some(gray_s) = gray_cow.as_slice() {
-                for (i, dst) in mask_buf.iter_mut().enumerate() {
-                    *dst = if gray_s[i] > 205 && hsv_s[i * 3 + 1] < 50 {
-                        255
-                    } else {
-                        0
-                    };
+            match (hsv_s, gray_s) {
+                (None, None) => {
+                    fill_wp_mask_from_bgr_spans(
+                        frame_bgr,
+                        mask_buf,
+                        row_nz,
+                        ui_spans,
+                        bgr_matches_wp_p2c,
+                    );
                 }
-                zero_ui_exclusion_rects(mask_buf, h, w);
-                let min_w_area = 16.0f64.max(22.0 * scale_factor);
-                let max_w_area = 120.0f64.max(650.0 * scale_factor);
-                let cnts_w = extract_filtered_contours_external_slice(
-                    mask_buf,
-                    h,
-                    w,
-                    min_w_area,
-                    max_w_area,
-                    1,
-                    max_dim.ceil() as i32,
-                );
-                {
+                (Some(hs), Some(gs)) => {
+                    fill_wp_mask_spans(mask_buf, row_nz, ui_spans, h, w, |y, ax0, _ax1, dst| {
+                        let base = y * w;
+                        let mut cnt = 0usize;
+                        for (dx, d) in dst.iter_mut().enumerate() {
+                            let idx = base + ax0 + dx;
+                            if gs[idx] > 205 && hs[idx * 3 + 1] < 50 {
+                                *d = 255;
+                                cnt += 1;
+                            } else {
+                                *d = 0;
+                            }
+                        }
+                        cnt
+                    });
+                }
+                _ => {
+                    fill_wp_mask_spans(mask_buf, row_nz, ui_spans, h, w, |y, ax0, _ax1, dst| {
+                        let mut cnt = 0usize;
+                        for (dx, d) in dst.iter_mut().enumerate() {
+                            let x = ax0 + dx;
+                            if px_gray(frame_bgr, gray_opt, y, x) > 205
+                                && px_sat(frame_bgr, hsv_opt, y, x) < 50
+                            {
+                                *d = 255;
+                                cnt += 1;
+                            } else {
+                                *d = 0;
+                            }
+                        }
+                        cnt
+                    });
+                }
+            }
+            let min_w_area = 16.0f64.max(22.0 * scale_factor);
+            let max_w_area = 120.0f64.max(650.0 * scale_factor);
+            let cnts_w = extract_filtered_contours_external_slice_sparse(
+                mask_buf,
+                Some(row_nz),
+                h,
+                w,
+                min_w_area,
+                max_w_area,
+                1,
+                max_dim.ceil() as i32,
+            );
+            {
                 let outer_rad = ((20.0 * scale_ui).round_ties_even() as isize).max(14);
                 let mut cands3: Vec<(f64, f64, i32)> = Vec::new();
                 for cnt in &cnts_w {
@@ -3189,25 +3312,25 @@ impl MapLocator {
                         // Replicates Python's border slice concatenation mean
                         for y in y0..y0 + 3 {
                             for x in x0..x1 {
-                                b_sum += gray_frame[[y, x]] as u64;
+                                b_sum += px_gray(frame_bgr, gray_opt, y, x) as u64;
                                 b_cnt += 1;
                             }
                         }
                         for y in y1 - 3..y1 {
                             for x in x0..x1 {
-                                b_sum += gray_frame[[y, x]] as u64;
+                                b_sum += px_gray(frame_bgr, gray_opt, y, x) as u64;
                                 b_cnt += 1;
                             }
                         }
                         for y in y0..y1 {
                             for x in x0..x0 + 3 {
-                                b_sum += gray_frame[[y, x]] as u64;
+                                b_sum += px_gray(frame_bgr, gray_opt, y, x) as u64;
                                 b_cnt += 1;
                             }
                         }
                         for y in y0..y1 {
                             for x in x1 - 3..x1 {
-                                b_sum += gray_frame[[y, x]] as u64;
+                                b_sum += px_gray(frame_bgr, gray_opt, y, x) as u64;
                                 b_cnt += 1;
                             }
                         }
@@ -3224,7 +3347,6 @@ impl MapLocator {
                     {
                         clean.push(c_item);
                     }
-                }
                 }
             }
         }
@@ -3394,14 +3516,12 @@ impl MapLocator {
         if rx1 <= rx0 || ry1 <= ry0 {
             return None;
         }
-        let crop = frame_gray.slice(s![ry0..ry1, rx0..rx1]);
         let cw = (((rx1 - rx0) as f64 * scale * pow2z).round_ties_even() as usize).max(24);
         let ch = (((ry1 - ry0) as f64 * scale * pow2z).round_ties_even() as usize).max(24);
         if cw >= ch_w || ch >= ch_h {
             return None;
         }
 
-        let q = resize_u8(crop, cw, ch, Interpolation::Area).ok()?;
         let x0_f = ((rx0 as f64 * scale + tx) + orig_x) * pow2z - tx0 * 256.0;
         let y0_f = ((ry0 as f64 * scale + ty) + orig_y) * pow2z - ty0 * 256.0;
         if !x0_f.is_finite()
@@ -3462,11 +3582,98 @@ impl MapLocator {
             return None;
         }
 
-        let q_sub = q.slice(s![qy0..qy1, qx0..qx1]);
         let roi = raster.gray.slice(s![ry_a..ry_b, rx_a..rx_b]);
         let nz_cnt = roi.iter().filter(|&&v| v > 2).count();
         let nz_mean = nz_cnt as f64 / roi.len() as f64;
-        if nz_mean < 0.40 || array_std_u8(roi) < 6.0 || array_std_u8(q_sub) < 6.0 {
+        if nz_mean < 0.40 || array_std_u8(roi) < 6.0 {
+            return None;
+        }
+
+        let crop = frame_gray.slice(s![ry0..ry1, rx0..rx1]);
+        let frame_ptr = frame_gray.as_ptr() as usize;
+        let key = (cw, ch, qx0, qy0, qx1, qy1, is_underground);
+
+        let scope_active = TERRAIN_QUERY_CACHE.with(|cell| {
+            let c = cell.borrow();
+            c.active && c.frame_ptr == frame_ptr && c.fh == fh && c.fw == fw
+        });
+
+        if scope_active {
+            let entry_idx = TERRAIN_QUERY_CACHE.with(|cell| -> Option<usize> {
+                let mut c = cell.borrow_mut();
+                if let Some(idx) = c.sobel_sub.iter().position(|e| e.q_sub_key == key) {
+                    return Some(idx);
+                }
+                let q_idx = if let Some(idx) = c.resized_q.iter().position(|&(d, _)| d == (cw, ch)) {
+                    idx
+                } else {
+                    let q = resize_u8(crop, cw, ch, Interpolation::Area).ok()?;
+                    c.resized_q.push(((cw, ch), q));
+                    c.resized_q.len() - 1
+                };
+                let q_sub = c.resized_q[q_idx].1.slice(s![qy0..qy1, qx0..qx1]);
+                let q_std = array_std_u8(q_sub);
+                if q_std < 6.0 {
+                    c.sobel_sub.push(TerrainQueryEntry {
+                        q_sub_key: key,
+                        q_std,
+                        qg: Array2::zeros((0, 0)),
+                        ug_mask: None,
+                    });
+                    return Some(c.sobel_sub.len() - 1);
+                }
+                let mut qg = sobel_magnitude_u8_f32(q_sub).ok()?;
+                let ug_mask = if is_underground {
+                    Some(mask_bright_cave_sobel_with_mask(q_sub, &mut qg))
+                } else {
+                    None
+                };
+                c.sobel_sub.push(TerrainQueryEntry {
+                    q_sub_key: key,
+                    q_std,
+                    qg,
+                    ug_mask,
+                });
+                Some(c.sobel_sub.len() - 1)
+            })?;
+
+            return TERRAIN_QUERY_CACHE.with(|cell| {
+                let c = cell.borrow();
+                let entry = &c.sobel_sub[entry_idx];
+                if entry.q_std < 6.0 {
+                    return None;
+                }
+                let (surface_kept_frac, tex_surf_frac) = if is_underground {
+                    let (kept_frac, ref eroded) = *entry.ug_mask.as_ref()?;
+                    let tex_frac = self.compute_non_cave_textured_surface_frac(
+                        map_id,
+                        (sub_x0_f, sub_y0_f),
+                        raster.meta,
+                        eroded,
+                        &entry.qg,
+                    );
+                    (kept_frac, tex_frac)
+                } else {
+                    (1.0, 1.0)
+                };
+                let rg = sobel_magnitude_u8_f32(roi).ok()?;
+                let res = fast_match_template_ccoeff_f32(rg.view(), entry.qg.view())?;
+                Some((
+                    res,
+                    sub_x0_f,
+                    sub_y0_f,
+                    rx_a,
+                    ry_a,
+                    pow2z,
+                    surface_kept_frac,
+                    tex_surf_frac,
+                ))
+            });
+        }
+
+        let q = resize_u8(crop, cw, ch, Interpolation::Area).ok()?;
+        let q_sub = q.slice(s![qy0..qy1, qx0..qx1]);
+        if array_std_u8(q_sub) < 6.0 {
             return None;
         }
 
@@ -3619,7 +3826,7 @@ impl MapLocator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn refine_transform_with_terrain(
+    pub(crate) fn refine_transform_with_terrain_and_peak(
         &self,
         frame_gray: Option<ArrayView2<'_, u8>>,
         map_id: i32,
@@ -3628,17 +3835,17 @@ impl MapLocator {
         ty: f64,
         search_pad: usize,
         is_underground: bool,
-    ) -> (f64, f64, bool) {
+    ) -> (f64, f64, bool, Option<f64>) {
         let Some(fg) = frame_gray else {
-            return (tx, ty, false);
+            return (tx, ty, false, None);
         };
         let Some((res, x0_f, y0_f, rx_a, ry_a, pow2z, _, _)) =
             self.match_terrain_patch_ug(fg, map_id, scale, tx, ty, search_pad, is_underground)
         else {
-            return (tx, ty, false);
+            return (tx, ty, false, None);
         };
         let Ok((_, max_val_f, _, (mx, my))) = min_max_loc_f32(res.view()) else {
-            return (tx, ty, false);
+            return (tx, ty, false, None);
         };
         let max_val = max_val_f as f64;
         let (rh, rw) = res.dim();
@@ -3650,7 +3857,7 @@ impl MapLocator {
         res_sup.slice_mut(s![sy0..sy1, sx0..sx1]).fill(-1.0);
         let second_val = min_max_loc_f32(res_sup.view()).map_or(-1.0, |(_, m, _, _)| m as f64);
         if max_val < 0.30 || (max_val - second_val) < 0.06 {
-            return (tx, ty, false);
+            return (tx, ty, false, Some(max_val));
         }
 
         let mut sx_off = 0.0f64;
@@ -3678,9 +3885,32 @@ impl MapLocator {
         let dwy = ((ry_a as f64 + my as f64 + sy_off) - y0_f) / pow2z;
         let max_shift = if is_underground { 12.0 } else { 8.0 };
         if dwx.abs() > max_shift || dwy.abs() > max_shift {
-            return (tx, ty, false);
+            return (tx, ty, false, Some(max_val));
         }
-        (tx + dwx, ty + dwy, true)
+        (tx + dwx, ty + dwy, true, Some(max_val))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_transform_with_terrain(
+        &self,
+        frame_gray: Option<ArrayView2<'_, u8>>,
+        map_id: i32,
+        scale: f64,
+        tx: f64,
+        ty: f64,
+        search_pad: usize,
+        is_underground: bool,
+    ) -> (f64, f64, bool) {
+        let (rx, ry, ok, _) = self.refine_transform_with_terrain_and_peak(
+            frame_gray,
+            map_id,
+            scale,
+            tx,
+            ty,
+            search_pad,
+            is_underground,
+        );
+        (rx, ry, ok)
     }
 
     #[cfg(test)]
@@ -4973,7 +5203,6 @@ impl MapLocator {
         ty: f64,
         layer_info: &LayerInfo,
         inliers: &[((f64, f64, i32), &WaypointEntry)],
-        frame_v_u8: ArrayView2<'_, u8>,
     ) -> FloorResolveResult {
         if !layer_info.is_underground {
             return FloorResolveResult::default();
@@ -5133,7 +5362,11 @@ impl MapLocator {
                                     as isize)
                                     .clamp(0, mh as isize - 1) as usize;
                                 for (dx, &mx) in xs.iter().enumerate() {
-                                    let pv = frame_v_u8[[y, x0 + dx]] as f64;
+                                    let x = x0 + dx;
+                                    let pv = frame_bgr[[y, x, 0]]
+                                        .max(frame_bgr[[y, x, 1]])
+                                        .max(frame_bgr[[y, x, 2]])
+                                        as f64;
                                     if al.is_nonzero(my, mx) {
                                         in_sum += pv;
                                         in_cnt += 1;
@@ -5261,22 +5494,7 @@ impl MapLocator {
             frame_bgr
         };
         let n_px = h * w;
-        LOCATOR_IMG_SCRATCH.with(|cell| {
-            let mut im = cell.borrow_mut();
-            if im.hsv_buf.len() < n_px * 3 {
-                im.hsv_buf.resize(n_px * 3, 0);
-            }
-            if im.gray_buf.len() < n_px {
-                im.gray_buf.resize(n_px, 0);
-            }
-            let im_ref = &mut *im;
-            let hsv_s = &mut im_ref.hsv_buf[..n_px * 3];
-            let gray_s = &mut im_ref.gray_buf[..n_px];
-            fill_hsv_and_gray_into(frame_bgr, hsv_s, gray_s);
-            let hsv = ArrayView3::from_shape((h, w, 3), hsv_s).ok()?;
-            let frame_gray = ArrayView2::from_shape((h, w), gray_s).ok()?;
-
-        let Some((px, py, angle)) = self.detect_player_arrow(bgr3, Some(hsv.view())) else {
+        let Some((px, py, angle)) = self.detect_player_arrow(frame_bgr, None) else {
             if debug {
                 return Some(LocateResult {
                     detected: false,
@@ -5331,7 +5549,7 @@ impl MapLocator {
         let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
             Some(s) => Some(s),
             None => {
-                owned_slider = ZoomSliderDetector::detect_slider(bgr3);
+                owned_slider = ZoomSliderDetector::detect_slider(frame_bgr);
                 owned_slider.as_ref()
             }
         };
@@ -5339,10 +5557,10 @@ impl MapLocator {
         let known_scale_m2 = ZoomSliderDetector::get_map_scale_for_dims(slider_res, 2, w, h);
 
         let candidates = self.detect_waypoint_candidates_with_gray(
-            bgr3,
+            frame_bgr,
             Some((px, py)),
-            Some(hsv.view()),
-            Some(frame_gray.view()),
+            None,
+            None,
         );
         if self.db.maps.is_empty() {
             return Some(LocateResult {
@@ -5391,6 +5609,16 @@ impl MapLocator {
                 debug_included: debug,
             });
         }
+
+        LOCATOR_IMG_SCRATCH.with(|cell| {
+            let mut im = cell.borrow_mut();
+            if im.gray_buf.len() < n_px {
+                im.gray_buf.resize(n_px, 0);
+            }
+            let gray_s = &mut im.gray_buf[..n_px];
+            fill_gray_into(frame_bgr, gray_s);
+            let frame_gray = ArrayView2::from_shape((h, w), gray_s).ok()?;
+            let _terrain_scope = TerrainQueryScope::enter(frame_gray);
 
         let (target_map_id, target_area_id, region_text) = self.detect_region_name(bgr3);
         let is_ug_hint = layer_info.is_underground;
@@ -5934,9 +6162,8 @@ impl MapLocator {
                 }
             }
 
-            let frame_v_u8 = hsv.slice(s![.., .., 2]);
             let floor_resolved = self.resolve_exact_hoyolab_floor(
-                bgr3,
+                frame_bgr,
                 mdata.id,
                 world_x,
                 world_y,
@@ -5945,7 +6172,6 @@ impl MapLocator {
                 ty,
                 &layer_info,
                 &inliers,
-                frame_v_u8,
             );
 
             if let Ok(mut guard) = self.tracking.lock() {
@@ -6308,43 +6534,178 @@ fn mask_bright_cave_sobel_with_mask(q_gray: ArrayView2<'_, u8>, qg: &mut Array2<
     if n_total == 0 {
         return (0.0, Vec::new());
     }
-    let mut vals: Vec<u8> = q_gray.iter().copied().collect();
-    let p20_idx = vals.len() / 5;
-    let (_, p20, _) = vals.select_nth_unstable(p20_idx);
-    let thr = ((*p20 as f64) + 40.0).clamp(95.0, 130.0).round_ties_even() as u8;
+    let mut hist = [0usize; 256];
+    if let Some(s) = q_gray.as_slice() {
+        for &v in s {
+            hist[v as usize] += 1;
+        }
+    } else {
+        for &v in q_gray {
+            hist[v as usize] += 1;
+        }
+    }
+    let p20_idx = n_total / 5;
+    let mut acc = 0usize;
+    let mut p20 = 255u8;
+    for (val, &cnt) in hist.iter().enumerate() {
+        acc += cnt;
+        if acc > p20_idx {
+            p20 = val as u8;
+            break;
+        }
+    }
+    let thr = ((p20 as f64) + 40.0).clamp(95.0, 130.0).round_ties_even() as u8;
 
-    let mut keep = vec![0u8; n_total];
+    let rad = if h.min(w) >= 100 { 2 } else { 1 };
+    let mut h_erode = vec![0u8; n_total];
+    let mut row_keep = vec![0u8; w];
     for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            if q_gray[[y, x]] < thr {
-                keep[row + x] = 1;
+        let row_v = q_gray.row(y);
+        if let Some(rs) = row_v.as_slice() {
+            for (d, &s) in row_keep.iter_mut().zip(rs) {
+                *d = u8::from(s < thr);
             }
+        } else {
+            for (x, d) in row_keep.iter_mut().enumerate() {
+                *d = u8::from(q_gray[[y, x]] < thr);
+            }
+        }
+        let dst = &mut h_erode[y * w..(y + 1) * w];
+        if w == 1 {
+            dst[0] = row_keep[0];
+        } else if rad == 1 {
+            dst[0] = row_keep[0] & row_keep[1];
+            for x in 1..w - 1 {
+                dst[x] = row_keep[x - 1] & row_keep[x] & row_keep[x + 1];
+            }
+            dst[w - 1] = row_keep[w - 2] & row_keep[w - 1];
+        } else if w < 5 {
+            for (x, d) in dst.iter_mut().enumerate() {
+                let x0 = x.saturating_sub(2);
+                let x1 = (x + 3).min(w);
+                *d = u8::from(row_keep[x0..x1].iter().all(|&v| v != 0));
+            }
+        } else {
+            dst[0] = row_keep[0] & row_keep[1] & row_keep[2];
+            dst[1] = row_keep[0] & row_keep[1] & row_keep[2] & row_keep[3];
+            for x in 2..w - 2 {
+                dst[x] =
+                    row_keep[x - 2] & row_keep[x - 1] & row_keep[x] & row_keep[x + 1] & row_keep[x + 2];
+            }
+            dst[w - 2] = row_keep[w - 4] & row_keep[w - 3] & row_keep[w - 2] & row_keep[w - 1];
+            dst[w - 1] = row_keep[w - 3] & row_keep[w - 2] & row_keep[w - 1];
         }
     }
 
-    let rad = if h.min(w) >= 100 { 2 } else { 1 };
     let mut eroded = vec![0u8; n_total];
     let mut kept = 0usize;
-    for y in 0..h {
-        let ny0 = y.saturating_sub(rad);
-        let ny1 = (y + rad + 1).min(h);
-        for x in 0..w {
-            let nx0 = x.saturating_sub(rad);
-            let nx1 = (x + rad + 1).min(w);
-            let mut all_one = true;
-            'nbr: for ny in ny0..ny1 {
-                let n_row = ny * w;
-                for nx in nx0..nx1 {
-                    if keep[n_row + nx] == 0 {
-                        all_one = false;
-                        break 'nbr;
-                    }
+    if h == 1 {
+        eroded.copy_from_slice(&h_erode);
+        kept = eroded.iter().map(|&v| v as usize).sum();
+    } else if rad == 1 {
+        {
+            let r0 = &h_erode[0..w];
+            let r1 = &h_erode[w..2 * w];
+            let dst = &mut eroded[0..w];
+            for x in 0..w {
+                let v = r0[x] & r1[x];
+                dst[x] = v;
+                kept += v as usize;
+            }
+        }
+        for y in 1..h - 1 {
+            let r0 = &h_erode[(y - 1) * w..y * w];
+            let r1 = &h_erode[y * w..(y + 1) * w];
+            let r2 = &h_erode[(y + 1) * w..(y + 2) * w];
+            let dst = &mut eroded[y * w..(y + 1) * w];
+            for x in 0..w {
+                let v = r0[x] & r1[x] & r2[x];
+                dst[x] = v;
+                kept += v as usize;
+            }
+        }
+        {
+            let r0 = &h_erode[(h - 2) * w..(h - 1) * w];
+            let r1 = &h_erode[(h - 1) * w..h * w];
+            let dst = &mut eroded[(h - 1) * w..h * w];
+            for x in 0..w {
+                let v = r0[x] & r1[x];
+                dst[x] = v;
+                kept += v as usize;
+            }
+        }
+    } else if h < 5 {
+        for y in 0..h {
+            let ny0 = y.saturating_sub(2);
+            let ny1 = (y + 3).min(h);
+            let dst = &mut eroded[y * w..(y + 1) * w];
+            dst.copy_from_slice(&h_erode[ny0 * w..(ny0 + 1) * w]);
+            for ny in ny0 + 1..ny1 {
+                let r = &h_erode[ny * w..(ny + 1) * w];
+                for x in 0..w {
+                    dst[x] &= r[x];
                 }
             }
-            if all_one {
-                eroded[y * w + x] = 1;
-                kept += 1;
+            kept += dst.iter().map(|&v| v as usize).sum::<usize>();
+        }
+    } else {
+        {
+            let r0 = &h_erode[0..w];
+            let r1 = &h_erode[w..2 * w];
+            let r2 = &h_erode[2 * w..3 * w];
+            let dst = &mut eroded[0..w];
+            for x in 0..w {
+                let v = r0[x] & r1[x] & r2[x];
+                dst[x] = v;
+                kept += v as usize;
+            }
+        }
+        {
+            let r0 = &h_erode[0..w];
+            let r1 = &h_erode[w..2 * w];
+            let r2 = &h_erode[2 * w..3 * w];
+            let r3 = &h_erode[3 * w..4 * w];
+            let dst = &mut eroded[w..2 * w];
+            for x in 0..w {
+                let v = r0[x] & r1[x] & r2[x] & r3[x];
+                dst[x] = v;
+                kept += v as usize;
+            }
+        }
+        for y in 2..h - 2 {
+            let r0 = &h_erode[(y - 2) * w..(y - 1) * w];
+            let r1 = &h_erode[(y - 1) * w..y * w];
+            let r2 = &h_erode[y * w..(y + 1) * w];
+            let r3 = &h_erode[(y + 1) * w..(y + 2) * w];
+            let r4 = &h_erode[(y + 2) * w..(y + 3) * w];
+            let dst = &mut eroded[y * w..(y + 1) * w];
+            for x in 0..w {
+                let v = r0[x] & r1[x] & r2[x] & r3[x] & r4[x];
+                dst[x] = v;
+                kept += v as usize;
+            }
+        }
+        {
+            let r0 = &h_erode[(h - 4) * w..(h - 3) * w];
+            let r1 = &h_erode[(h - 3) * w..(h - 2) * w];
+            let r2 = &h_erode[(h - 2) * w..(h - 1) * w];
+            let r3 = &h_erode[(h - 1) * w..h * w];
+            let dst = &mut eroded[(h - 2) * w..(h - 1) * w];
+            for x in 0..w {
+                let v = r0[x] & r1[x] & r2[x] & r3[x];
+                dst[x] = v;
+                kept += v as usize;
+            }
+        }
+        {
+            let r0 = &h_erode[(h - 3) * w..(h - 2) * w];
+            let r1 = &h_erode[(h - 2) * w..(h - 1) * w];
+            let r2 = &h_erode[(h - 1) * w..h * w];
+            let dst = &mut eroded[(h - 1) * w..h * w];
+            for x in 0..w {
+                let v = r0[x] & r1[x] & r2[x];
+                dst[x] = v;
+                kept += v as usize;
             }
         }
     }
@@ -6353,11 +6714,19 @@ fn mask_bright_cave_sobel_with_mask(q_gray: ArrayView2<'_, u8>, qg: &mut Array2<
     if kept * 4 < n_total {
         return (kept_frac, eroded);
     }
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            if eroded[row + x] == 0 {
-                qg[[y, x]] = 0.0;
+    if let Some(qs) = qg.as_slice_mut() {
+        for (dst, &k) in qs.iter_mut().zip(&eroded) {
+            if k == 0 {
+                *dst = 0.0;
+            }
+        }
+    } else {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if eroded[row + x] == 0 {
+                    qg[[y, x]] = 0.0;
+                }
             }
         }
     }
@@ -6388,15 +6757,19 @@ fn compress_chain_simple_local(pts: &[Point2i]) -> Vec<Point2i> {
     out
 }
 
-fn score_silver_ring_contrast(
-    gray_frame: ArrayView2<'_, u8>,
-    hsv: ArrayView3<'_, u8>,
+#[inline(always)]
+fn score_silver_ring_contrast_with<F>(
+    h: usize,
+    w: usize,
     cx: f64,
     cy: f64,
     outer_rad: isize,
     min_silver: usize,
-) -> Option<(usize, usize)> {
-    let (h, w) = gray_frame.dim();
+    mut sample_gs: F,
+) -> Option<(usize, usize)>
+where
+    F: FnMut(usize, usize) -> (u8, u8),
+{
     let y0 = (cy as isize - outer_rad).max(0) as usize;
     let y1 = (cy as isize + outer_rad).min(h as isize).max(0) as usize;
     let x0 = (cx as isize - outer_rad).max(0) as usize;
@@ -6415,9 +6788,10 @@ fn score_silver_ring_contrast(
     let mut neutral_arrow_cnt = 0usize;
     for py in 0..ph {
         let on_ring_y = py < 3 || py + 3 >= ph;
+        let y = y0 + py;
         for px_i in 0..pw {
-            let g = gray_frame[[y0 + py, x0 + px_i]];
-            let s_val = hsv[[y0 + py, x0 + px_i, 1]];
+            let x = x0 + px_i;
+            let (g, s_val) = sample_gs(y, x);
             let on_border = on_ring_y || px_i < 3 || px_i + 3 >= pw;
             if on_border {
                 border_all_cnt += 1;
@@ -6457,7 +6831,55 @@ fn score_silver_ring_contrast(
     }
 }
 
-fn zero_ui_exclusion_rects(buf: &mut [u8], h: usize, w: usize) {
+fn score_silver_ring_contrast_opt(
+    frame_bgr: ArrayView3<'_, u8>,
+    gray_opt: Option<ArrayView2<'_, u8>>,
+    hsv_opt: Option<ArrayView3<'_, u8>>,
+    cx: f64,
+    cy: f64,
+    outer_rad: isize,
+    min_silver: usize,
+) -> Option<(usize, usize)> {
+    let (h, w, _) = frame_bgr.dim();
+    score_silver_ring_contrast_with(h, w, cx, cy, outer_rad, min_silver, |y, x| {
+        match (gray_opt, hsv_opt) {
+            (Some(gf), Some(hf)) => (gf[[y, x]], hf[[y, x, 1]]),
+            _ => {
+                let b = frame_bgr[[y, x, 0]];
+                let gr = frame_bgr[[y, x, 1]];
+                let r = frame_bgr[[y, x, 2]];
+                let g_v = if let Some(gf) = gray_opt {
+                    gf[[y, x]]
+                } else {
+                    bgr_px_to_gray(b, gr, r)
+                };
+                let s_v = if let Some(hf) = hsv_opt {
+                    hf[[y, x, 1]]
+                } else {
+                    bgr_px_sat(b, gr, r)
+                };
+                (g_v, s_v)
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+fn score_silver_ring_contrast(
+    gray_frame: ArrayView2<'_, u8>,
+    hsv: ArrayView3<'_, u8>,
+    cx: f64,
+    cy: f64,
+    outer_rad: isize,
+    min_silver: usize,
+) -> Option<(usize, usize)> {
+    let (h, w) = gray_frame.dim();
+    score_silver_ring_contrast_with(h, w, cx, cy, outer_rad, min_silver, |y, x| {
+        (gray_frame[[y, x]], hsv[[y, x, 1]])
+    })
+}
+
+fn ui_exclusion_rects(h: usize, w: usize) -> ([(usize, usize, usize, usize); 7], usize) {
     let inset_px = ultrawide_hud_inset_x_px(w, h) * inv_ui_scale_1440(w, h);
     let specs = [
         ReferenceRect {
@@ -6510,8 +6932,15 @@ fn zero_ui_exclusion_rects(buf: &mut [u8], h: usize, w: usize) {
             anchor: Anchor9::MidRight,
         },
     ];
-    for rect in specs {
-        let (x0, y0, x1, y1) = rect.resolve_in_frame(w, h, 2560.0, 1440.0);
+    let rects = specs.map(|rect| rect.resolve_in_frame(w, h, 2560.0, 1440.0));
+    let top_bar_h = ((94.0 * ui_scale_1440(w, h)).round_ties_even() as usize).min(h);
+    (rects, top_bar_h)
+}
+
+#[cfg(test)]
+fn zero_ui_exclusion_rects(buf: &mut [u8], h: usize, w: usize) {
+    let (rects, top_bar_h) = ui_exclusion_rects(h, w);
+    for (x0, y0, x1, y1) in rects {
         if y0 < y1 && x0 < x1 {
             for y in y0..y1 {
                 buf[y * w + x0..y * w + x1].fill(0);
@@ -6519,90 +6948,446 @@ fn zero_ui_exclusion_rects(buf: &mut [u8], h: usize, w: usize) {
         }
     }
     // Top bar on extreme ultrawides (> 32:9)
-    let top_bar_h = ((94.0 * ui_scale_1440(w, h)).round_ties_even() as usize).min(h);
     if top_bar_h > 0 {
         buf[..top_bar_h * w].fill(0);
     }
 }
 
-/// Bit-exact separable binary `MorphOp::Open` for `{0, 255}` masks with `Rect(k, k)` (`k=2` or `k=3`).
-fn fast_open_rect_binary(src: &mut [u8], tmp: &mut [u8], h: usize, w: usize, k: usize) {
+#[derive(Default)]
+struct UiAllowedSpans {
+    h: usize,
+    w: usize,
+    row_ranges: Vec<(u32, u32)>,
+    spans: Vec<(usize, usize)>,
+}
+
+fn compute_ui_allowed_row_spans(h: usize, w: usize) -> UiAllowedSpans {
+    let (rects, top_bar_h) = ui_exclusion_rects(h, w);
+    let mut row_ranges = Vec::with_capacity(h);
+    let mut spans = Vec::with_capacity(h * 2);
+    let mut excl = [(0usize, 0usize); 7];
+    for y in 0..h {
+        let start = spans.len() as u32;
+        if y >= top_bar_h && w > 0 {
+            let mut n = 0usize;
+            for &(x0, y0, x1, y1) in &rects {
+                if y0 <= y && y < y1 && x0 < x1 {
+                    let a = x0.min(w);
+                    let b = x1.min(w);
+                    if a < b {
+                        excl[n] = (a, b);
+                        n += 1;
+                    }
+                }
+            }
+            excl[..n].sort_unstable_by_key(|&(a, _)| a);
+            let mut cur_x = 0usize;
+            for &(ex0, ex1) in &excl[..n] {
+                if ex0 > cur_x {
+                    spans.push((cur_x, ex0));
+                }
+                cur_x = cur_x.max(ex1);
+            }
+            if cur_x < w {
+                spans.push((cur_x, w));
+            }
+        }
+        row_ranges.push((start, spans.len() as u32));
+    }
+    UiAllowedSpans {
+        h,
+        w,
+        row_ranges,
+        spans,
+    }
+}
+
+#[inline(always)]
+fn fill_wp_mask_spans<F>(
+    mask_buf: &mut [u8],
+    row_nz: &mut [u8],
+    ui_spans: &UiAllowedSpans,
+    h: usize,
+    w: usize,
+    mut eval_span: F,
+) -> usize
+where
+    F: FnMut(usize, usize, usize, &mut [u8]) -> usize,
+{
+    let mut total_active = 0usize;
+    for y in 0..h {
+        let row_off = y * w;
+        let dst_row = &mut mask_buf[row_off..row_off + w];
+        let (s0, s1) = ui_spans.row_ranges[y];
+        if s0 == s1 {
+            dst_row.fill(0);
+            row_nz[y] = 0;
+            continue;
+        }
+        let mut cur = 0usize;
+        let mut row_cnt = 0usize;
+        for &(ax0, ax1) in &ui_spans.spans[s0 as usize..s1 as usize] {
+            if ax0 > cur {
+                dst_row[cur..ax0].fill(0);
+            }
+            row_cnt += eval_span(y, ax0, ax1, &mut dst_row[ax0..ax1]);
+            cur = ax1;
+        }
+        if cur < w {
+            dst_row[cur..w].fill(0);
+        }
+        row_nz[y] = u8::from(row_cnt > 0);
+        total_active += row_cnt;
+    }
+    total_active
+}
+
+fn fill_wp_mask_from_hsv_spans<P>(
+    hsv_s: &[u8],
+    mask_buf: &mut [u8],
+    row_nz: &mut [u8],
+    ui_spans: &UiAllowedSpans,
+    mut pred: P,
+) -> usize
+where
+    P: FnMut(u8, u8, u8) -> bool,
+{
+    let h = ui_spans.h;
+    let w = ui_spans.w;
+    fill_wp_mask_spans(mask_buf, row_nz, ui_spans, h, w, |y, ax0, ax1, dst| {
+        let src_row = &hsv_s[(y * w + ax0) * 3..(y * w + ax1) * 3];
+        let mut cnt = 0usize;
+        for (d, px) in dst.iter_mut().zip(src_row.as_chunks::<3>().0) {
+            if pred(px[0], px[1], px[2]) {
+                *d = 255;
+                cnt += 1;
+            } else {
+                *d = 0;
+            }
+        }
+        cnt
+    })
+}
+
+fn fill_wp_mask_from_bgr_spans<P>(
+    frame_bgr: ArrayView3<'_, u8>,
+    mask_buf: &mut [u8],
+    row_nz: &mut [u8],
+    ui_spans: &UiAllowedSpans,
+    mut pred: P,
+) -> usize
+where
+    P: FnMut(u8, u8, u8) -> bool,
+{
+    let (h, w, c) = frame_bgr.dim();
+    if let Some(s) = frame_bgr.as_slice() {
+        fill_wp_mask_spans(mask_buf, row_nz, ui_spans, h, w, |y, ax0, ax1, dst| {
+            let src_row = &s[(y * w + ax0) * c..(y * w + ax1) * c];
+            let mut cnt = 0usize;
+            match c {
+                3 => {
+                    for (d, px) in dst.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                        if pred(px[0], px[1], px[2]) {
+                            *d = 255;
+                            cnt += 1;
+                        } else {
+                            *d = 0;
+                        }
+                    }
+                }
+                4 => {
+                    for (d, px) in dst.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                        if pred(px[0], px[1], px[2]) {
+                            *d = 255;
+                            cnt += 1;
+                        } else {
+                            *d = 0;
+                        }
+                    }
+                }
+                _ => {
+                    for (d, px) in dst.iter_mut().zip(src_row.chunks_exact(c)) {
+                        if pred(px[0], px[1], px[2]) {
+                            *d = 255;
+                            cnt += 1;
+                        } else {
+                            *d = 0;
+                        }
+                    }
+                }
+            }
+            cnt
+        })
+    } else {
+        fill_wp_mask_spans(mask_buf, row_nz, ui_spans, h, w, |y, ax0, ax1, dst| {
+            let mut cnt = 0usize;
+            let row_v = frame_bgr.index_axis(ndarray::Axis(0), y);
+            if let Some(rs) = row_v.as_slice() {
+                let src_row = &rs[ax0 * c..ax1 * c];
+                match c {
+                    3 => {
+                        for (d, px) in dst.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                            if pred(px[0], px[1], px[2]) {
+                                *d = 255;
+                                cnt += 1;
+                            } else {
+                                *d = 0;
+                            }
+                        }
+                    }
+                    4 => {
+                        for (d, px) in dst.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                            if pred(px[0], px[1], px[2]) {
+                                *d = 255;
+                                cnt += 1;
+                            } else {
+                                *d = 0;
+                            }
+                        }
+                    }
+                    _ => {
+                        for (d, px) in dst.iter_mut().zip(src_row.chunks_exact(c)) {
+                            if pred(px[0], px[1], px[2]) {
+                                *d = 255;
+                                cnt += 1;
+                            } else {
+                                *d = 0;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (dx, d) in dst.iter_mut().enumerate() {
+                    let x = ax0 + dx;
+                    if pred(
+                        frame_bgr[[y, x, 0]],
+                        frame_bgr[[y, x, 1]],
+                        frame_bgr[[y, x, 2]],
+                    ) {
+                        *d = 255;
+                        cnt += 1;
+                    } else {
+                        *d = 0;
+                    }
+                }
+            }
+            cnt
+        })
+    }
+}
+
+/// Bit-exact separable binary `MorphOp::Open` for `{0, 255}` masks with `Rect(k, k)` (`k=2` or `k=3`),
+/// skipping all-zero rows via `row_nz`.
+fn fast_open_rect_binary_sparse(
+    src: &mut [u8],
+    tmp: &mut [u8],
+    row_nz: &mut [u8],
+    tmp_nz: &mut [u8],
+    h: usize,
+    w: usize,
+    k: usize,
+) {
     if h == 0 || w == 0 || k <= 1 {
         return;
     }
     if k == 3 {
         // 1. Erode horizontal (src -> tmp, OOB=255)
-        if w == 1 {
-            tmp.copy_from_slice(src);
-        } else {
-            for y in 0..h {
-                let s = &src[y * w..(y + 1) * w];
-                let d = &mut tmp[y * w..(y + 1) * w];
-                d[0] = s[0] & s[1];
+        for y in 0..h {
+            if row_nz[y] == 0 {
+                tmp_nz[y] = 0;
+                continue;
+            }
+            let s = &src[y * w..(y + 1) * w];
+            let d = &mut tmp[y * w..(y + 1) * w];
+            if w == 1 {
+                d[0] = s[0];
+                tmp_nz[y] = u8::from(s[0] != 0);
+            } else {
+                let mut acc = s[0] & s[1];
+                d[0] = acc;
                 for x in 1..w - 1 {
-                    d[x] = s[x - 1] & s[x] & s[x + 1];
+                    let v = s[x - 1] & s[x] & s[x + 1];
+                    d[x] = v;
+                    acc |= v;
                 }
-                d[w - 1] = s[w - 2] & s[w - 1];
+                let v_last = s[w - 2] & s[w - 1];
+                d[w - 1] = v_last;
+                acc |= v_last;
+                tmp_nz[y] = u8::from(acc != 0);
             }
         }
         // 2. Erode vertical (tmp -> src, OOB=255)
         if h == 1 {
-            src.copy_from_slice(tmp);
+            if tmp_nz[0] != 0 {
+                src[..w].copy_from_slice(&tmp[..w]);
+                row_nz[0] = 1;
+            } else if row_nz[0] != 0 {
+                src[..w].fill(0);
+                row_nz[0] = 0;
+            }
         } else {
-            for x in 0..w {
-                src[x] = tmp[x] & tmp[w + x];
+            if tmp_nz[0] != 0 && tmp_nz[1] != 0 {
+                let r0 = &tmp[0..w];
+                let r1 = &tmp[w..2 * w];
+                let dst = &mut src[0..w];
+                let mut acc = 0u8;
+                for x in 0..w {
+                    let v = r0[x] & r1[x];
+                    dst[x] = v;
+                    acc |= v;
+                }
+                row_nz[0] = u8::from(acc != 0);
+            } else {
+                if row_nz[0] != 0 {
+                    src[0..w].fill(0);
+                }
+                row_nz[0] = 0;
             }
             for y in 1..h - 1 {
-                let r_prev = &tmp[(y - 1) * w..y * w];
-                let r_cur = &tmp[y * w..(y + 1) * w];
-                let r_next = &tmp[(y + 1) * w..(y + 2) * w];
-                let dst = &mut src[y * w..(y + 1) * w];
-                for x in 0..w {
-                    dst[x] = r_prev[x] & r_cur[x] & r_next[x];
+                if tmp_nz[y - 1] != 0 && tmp_nz[y] != 0 && tmp_nz[y + 1] != 0 {
+                    let r_prev = &tmp[(y - 1) * w..y * w];
+                    let r_cur = &tmp[y * w..(y + 1) * w];
+                    let r_next = &tmp[(y + 1) * w..(y + 2) * w];
+                    let dst = &mut src[y * w..(y + 1) * w];
+                    let mut acc = 0u8;
+                    for x in 0..w {
+                        let v = r_prev[x] & r_cur[x] & r_next[x];
+                        dst[x] = v;
+                        acc |= v;
+                    }
+                    row_nz[y] = u8::from(acc != 0);
+                } else {
+                    if row_nz[y] != 0 {
+                        src[y * w..(y + 1) * w].fill(0);
+                    }
+                    row_nz[y] = 0;
                 }
             }
-            let r_prev = &tmp[(h - 2) * w..(h - 1) * w];
-            let r_cur = &tmp[(h - 1) * w..h * w];
-            let dst = &mut src[(h - 1) * w..h * w];
-            for x in 0..w {
-                dst[x] = r_prev[x] & r_cur[x];
+            if tmp_nz[h - 2] != 0 && tmp_nz[h - 1] != 0 {
+                let r_prev = &tmp[(h - 2) * w..(h - 1) * w];
+                let r_cur = &tmp[(h - 1) * w..h * w];
+                let dst = &mut src[(h - 1) * w..h * w];
+                let mut acc = 0u8;
+                for x in 0..w {
+                    let v = r_prev[x] & r_cur[x];
+                    dst[x] = v;
+                    acc |= v;
+                }
+                row_nz[h - 1] = u8::from(acc != 0);
+            } else {
+                if row_nz[h - 1] != 0 {
+                    src[(h - 1) * w..h * w].fill(0);
+                }
+                row_nz[h - 1] = 0;
             }
         }
         // 3. Dilate horizontal (src -> tmp, OOB=0)
-        if w == 1 {
-            tmp.copy_from_slice(src);
-        } else {
-            for y in 0..h {
-                let s = &src[y * w..(y + 1) * w];
-                let d = &mut tmp[y * w..(y + 1) * w];
+        for y in 0..h {
+            if row_nz[y] == 0 {
+                tmp_nz[y] = 0;
+                continue;
+            }
+            let s = &src[y * w..(y + 1) * w];
+            let d = &mut tmp[y * w..(y + 1) * w];
+            if w == 1 {
+                d[0] = s[0];
+            } else {
                 d[0] = s[0] | s[1];
                 for x in 1..w - 1 {
                     d[x] = s[x - 1] | s[x] | s[x + 1];
                 }
                 d[w - 1] = s[w - 2] | s[w - 1];
             }
+            tmp_nz[y] = 1;
         }
         // 4. Dilate vertical (tmp -> src, OOB=0)
         if h == 1 {
-            src.copy_from_slice(tmp);
-        } else {
-            for x in 0..w {
-                src[x] = tmp[x] | tmp[w + x];
+            if tmp_nz[0] != 0 {
+                src[..w].copy_from_slice(&tmp[..w]);
+                row_nz[0] = 1;
             }
-            for y in 1..h - 1 {
-                let r_prev = &tmp[(y - 1) * w..y * w];
-                let r_cur = &tmp[y * w..(y + 1) * w];
-                let r_next = &tmp[(y + 1) * w..(y + 2) * w];
-                let dst = &mut src[y * w..(y + 1) * w];
+            return;
+        }
+        match (tmp_nz[0] != 0, tmp_nz[1] != 0) {
+            (false, false) => {}
+            (true, false) => {
+                src[0..w].copy_from_slice(&tmp[0..w]);
+                row_nz[0] = 1;
+            }
+            (false, true) => {
+                src[0..w].copy_from_slice(&tmp[w..2 * w]);
+                row_nz[0] = 1;
+            }
+            (true, true) => {
+                let r0 = &tmp[0..w];
+                let r1 = &tmp[w..2 * w];
+                let dst = &mut src[0..w];
                 for x in 0..w {
-                    dst[x] = r_prev[x] | r_cur[x] | r_next[x];
+                    dst[x] = r0[x] | r1[x];
+                }
+                row_nz[0] = 1;
+            }
+        }
+        for y in 1..h - 1 {
+            let mut active = [0usize; 3];
+            let mut n = 0usize;
+            if tmp_nz[y - 1] != 0 {
+                active[n] = y - 1;
+                n += 1;
+            }
+            if tmp_nz[y] != 0 {
+                active[n] = y;
+                n += 1;
+            }
+            if tmp_nz[y + 1] != 0 {
+                active[n] = y + 1;
+                n += 1;
+            }
+            let dst = &mut src[y * w..(y + 1) * w];
+            match n {
+                0 => {}
+                1 => {
+                    let r0 = active[0];
+                    dst.copy_from_slice(&tmp[r0 * w..(r0 + 1) * w]);
+                    row_nz[y] = 1;
+                }
+                2 => {
+                    let a = &tmp[active[0] * w..(active[0] + 1) * w];
+                    let b = &tmp[active[1] * w..(active[1] + 1) * w];
+                    for x in 0..w {
+                        dst[x] = a[x] | b[x];
+                    }
+                    row_nz[y] = 1;
+                }
+                _ => {
+                    let a = &tmp[(y - 1) * w..y * w];
+                    let b = &tmp[y * w..(y + 1) * w];
+                    let c = &tmp[(y + 1) * w..(y + 2) * w];
+                    for x in 0..w {
+                        dst[x] = a[x] | b[x] | c[x];
+                    }
+                    row_nz[y] = 1;
                 }
             }
-            let r_prev = &tmp[(h - 2) * w..(h - 1) * w];
-            let r_cur = &tmp[(h - 1) * w..h * w];
-            let dst = &mut src[(h - 1) * w..h * w];
-            for x in 0..w {
-                dst[x] = r_prev[x] | r_cur[x];
+        }
+        match (tmp_nz[h - 2] != 0, tmp_nz[h - 1] != 0) {
+            (false, false) => {}
+            (true, false) => {
+                src[(h - 1) * w..h * w].copy_from_slice(&tmp[(h - 2) * w..(h - 1) * w]);
+                row_nz[h - 1] = 1;
+            }
+            (false, true) => {
+                src[(h - 1) * w..h * w].copy_from_slice(&tmp[(h - 1) * w..h * w]);
+                row_nz[h - 1] = 1;
+            }
+            (true, true) => {
+                let r_prev = &tmp[(h - 2) * w..(h - 1) * w];
+                let r_cur = &tmp[(h - 1) * w..h * w];
+                let dst = &mut src[(h - 1) * w..h * w];
+                for x in 0..w {
+                    dst[x] = r_prev[x] | r_cur[x];
+                }
+                row_nz[h - 1] = 1;
             }
         }
         return;
@@ -6610,37 +7395,86 @@ fn fast_open_rect_binary(src: &mut [u8], tmp: &mut [u8], h: usize, w: usize, k: 
     if k == 2 {
         // Offsets (-1, -1), (0, -1), (-1, 0), (0, 0)
         for y in 0..h {
+            if row_nz[y] == 0 {
+                tmp_nz[y] = 0;
+                continue;
+            }
             let s = &src[y * w..(y + 1) * w];
             let d = &mut tmp[y * w..(y + 1) * w];
-            d[0] = s[0];
+            let mut acc = s[0];
+            d[0] = acc;
             for x in 1..w {
-                d[x] = s[x - 1] & s[x];
+                let v = s[x - 1] & s[x];
+                d[x] = v;
+                acc |= v;
             }
+            tmp_nz[y] = u8::from(acc != 0);
         }
-        src[0..w].copy_from_slice(&tmp[0..w]);
+        if tmp_nz[0] != 0 {
+            src[0..w].copy_from_slice(&tmp[0..w]);
+            row_nz[0] = 1;
+        } else {
+            if row_nz[0] != 0 {
+                src[0..w].fill(0);
+            }
+            row_nz[0] = 0;
+        }
         for y in 1..h {
-            let r_prev = &tmp[(y - 1) * w..y * w];
-            let r_cur = &tmp[y * w..(y + 1) * w];
-            let dst = &mut src[y * w..(y + 1) * w];
-            for x in 0..w {
-                dst[x] = r_prev[x] & r_cur[x];
+            if tmp_nz[y - 1] != 0 && tmp_nz[y] != 0 {
+                let r_prev = &tmp[(y - 1) * w..y * w];
+                let r_cur = &tmp[y * w..(y + 1) * w];
+                let dst = &mut src[y * w..(y + 1) * w];
+                let mut acc = 0u8;
+                for x in 0..w {
+                    let v = r_prev[x] & r_cur[x];
+                    dst[x] = v;
+                    acc |= v;
+                }
+                row_nz[y] = u8::from(acc != 0);
+            } else {
+                if row_nz[y] != 0 {
+                    src[y * w..(y + 1) * w].fill(0);
+                }
+                row_nz[y] = 0;
             }
         }
         for y in 0..h {
+            if row_nz[y] == 0 {
+                tmp_nz[y] = 0;
+                continue;
+            }
             let s = &src[y * w..(y + 1) * w];
             let d = &mut tmp[y * w..(y + 1) * w];
             d[0] = s[0];
             for x in 1..w {
                 d[x] = s[x - 1] | s[x];
             }
+            tmp_nz[y] = 1;
         }
-        src[0..w].copy_from_slice(&tmp[0..w]);
+        if tmp_nz[0] != 0 {
+            src[0..w].copy_from_slice(&tmp[0..w]);
+            row_nz[0] = 1;
+        }
         for y in 1..h {
-            let r_prev = &tmp[(y - 1) * w..y * w];
-            let r_cur = &tmp[y * w..(y + 1) * w];
-            let dst = &mut src[y * w..(y + 1) * w];
-            for x in 0..w {
-                dst[x] = r_prev[x] | r_cur[x];
+            match (tmp_nz[y - 1] != 0, tmp_nz[y] != 0) {
+                (false, false) => {}
+                (true, false) => {
+                    src[y * w..(y + 1) * w].copy_from_slice(&tmp[(y - 1) * w..y * w]);
+                    row_nz[y] = 1;
+                }
+                (false, true) => {
+                    src[y * w..(y + 1) * w].copy_from_slice(&tmp[y * w..(y + 1) * w]);
+                    row_nz[y] = 1;
+                }
+                (true, true) => {
+                    let r_prev = &tmp[(y - 1) * w..y * w];
+                    let r_cur = &tmp[y * w..(y + 1) * w];
+                    let dst = &mut src[y * w..(y + 1) * w];
+                    for x in 0..w {
+                        dst[x] = r_prev[x] | r_cur[x];
+                    }
+                    row_nz[y] = 1;
+                }
             }
         }
         return;
@@ -6651,11 +7485,22 @@ fn fast_open_rect_binary(src: &mut [u8], tmp: &mut [u8], h: usize, w: usize, k: 
         && let Some(sl) = opened.as_slice()
     {
         src.copy_from_slice(sl);
+        for y in 0..h {
+            row_nz[y] = u8::from(src[y * w..(y + 1) * w].iter().any(|&v| v != 0));
+        }
     }
+}
+
+#[cfg(test)]
+fn fast_open_rect_binary(src: &mut [u8], tmp: &mut [u8], h: usize, w: usize, k: usize) {
+    let mut row_nz = vec![1u8; h];
+    let mut tmp_nz = vec![1u8; h];
+    fast_open_rect_binary_sparse(src, tmp, &mut row_nz, &mut tmp_nz, h, w, k);
 }
 
 #[derive(Default)]
 struct ImgScratch {
+    #[cfg(test)]
     hsv_buf: Vec<u8>,
     gray_buf: Vec<u8>,
 }
@@ -6680,65 +7525,170 @@ const RECIP_U32_SHIFT32_LOC: [u64; 256] = {
     t
 };
 
-fn fill_hsv_and_gray_into(src: ArrayView3<'_, u8>, hsv_out: &mut [u8], gray_out: &mut [u8]) {
-    let (h, w, c) = src.dim();
-    #[inline(always)]
-    fn proc_px(b: u8, g: u8, r: u8) -> (u8, u8, u8, u8) {
-        let gray = bgr_px_to_gray(b, g, r);
-        let vmax = b.max(g).max(r);
-        let vmin = b.min(g).min(r);
-        let diff = vmax - vmin;
-        let s = if vmax == 0 {
-            0u8
-        } else {
-            let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
-            ((num * RECIP_U32_SHIFT32_LOC[vmax as usize]) >> 32).min(255) as u8
-        };
-        let h_val = if diff == 0 {
-            0u8
-        } else {
-            let inv = INV_30_F32_LOC[diff as usize];
-            let (base, delta) = if vmax == r {
-                (180.0f32, (g as i32 - b as i32) as f32)
-            } else if vmax == g {
-                (240.0f32, (b as i32 - r as i32) as f32)
-            } else {
-                (300.0f32, (r as i32 - g as i32) as f32)
-            };
-            let h_shifted = (base + delta * inv + 0.5) as i32;
-            (if h_shifted >= 180 {
-                h_shifted - 180
-            } else {
-                h_shifted
-            }) as u8
-        };
-        (h_val, s, vmax, gray)
+#[inline(always)]
+fn bgr_px_sat(b: u8, g: u8, r: u8) -> u8 {
+    let vmax = b.max(g).max(r);
+    if vmax == 0 {
+        return 0;
     }
+    let vmin = b.min(g).min(r);
+    let diff = vmax - vmin;
+    let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+    ((num * RECIP_U32_SHIFT32_LOC[vmax as usize]) >> 32).min(255) as u8
+}
 
+#[inline(always)]
+fn bgr_px_hue(b: u8, g: u8, r: u8, vmax: u8, diff: u8) -> u8 {
+    if diff == 0 {
+        return 0;
+    }
+    let inv = INV_30_F32_LOC[diff as usize];
+    let (base, delta) = if vmax == r {
+        (180.0f32, (g as i32 - b as i32) as f32)
+    } else if vmax == g {
+        (240.0f32, (b as i32 - r as i32) as f32)
+    } else {
+        (300.0f32, (r as i32 - g as i32) as f32)
+    };
+    let h_shifted = (base + delta * inv + 0.5) as i32;
+    (if h_shifted >= 180 {
+        h_shifted - 180
+    } else {
+        h_shifted
+    }) as u8
+}
+
+#[inline(always)]
+fn bgr_matches_arrow(b: u8, g: u8, r: u8) -> bool {
+    let vmax = b.max(g).max(r);
+    if vmax < 230 || vmax == r {
+        return false;
+    }
+    let vmin = b.min(g).min(r);
+    let diff = vmax - vmin;
+    let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+    let s = ((num * RECIP_U32_SHIFT32_LOC[vmax as usize]) >> 32).min(255) as u8;
+    if s < 215 {
+        return false;
+    }
+    (88..=99).contains(&bgr_px_hue(b, g, r, vmax, diff))
+}
+
+#[inline(always)]
+fn bgr_matches_yellow_ptr(b: u8, g: u8, r: u8) -> bool {
+    let vmax = b.max(g).max(r);
+    if vmax < 200 {
+        return false;
+    }
+    let vmin = b.min(g).min(r);
+    let diff = vmax - vmin;
+    let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+    let s = ((num * RECIP_U32_SHIFT32_LOC[vmax as usize]) >> 32).min(255) as u8;
+    if s < 140 {
+        return false;
+    }
+    (18..=34).contains(&bgr_px_hue(b, g, r, vmax, diff))
+}
+
+#[inline(always)]
+fn bgr_matches_wp_p1(b: u8, g: u8, r: u8) -> bool {
+    let vmax = b.max(g).max(r);
+    if vmax < 130 || vmax == r {
+        return false;
+    }
+    let vmin = b.min(g).min(r);
+    let diff = vmax - vmin;
+    let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+    let s = ((num * RECIP_U32_SHIFT32_LOC[vmax as usize]) >> 32).min(255) as u8;
+    if s < 115 {
+        return false;
+    }
+    (85..=126).contains(&bgr_px_hue(b, g, r, vmax, diff))
+}
+
+#[inline(always)]
+fn bgr_matches_wp_p1_strict(b: u8, g: u8, r: u8) -> bool {
+    let vmax = b.max(g).max(r);
+    if vmax < PASS1_STRICT_MIN_V || vmax == r {
+        return false;
+    }
+    let vmin = b.min(g).min(r);
+    let diff = vmax - vmin;
+    let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+    let s = ((num * RECIP_U32_SHIFT32_LOC[vmax as usize]) >> 32).min(255) as u8;
+    if s < PASS1_STRICT_MIN_S {
+        return false;
+    }
+    (85..=126).contains(&bgr_px_hue(b, g, r, vmax, diff))
+}
+
+#[inline(always)]
+fn bgr_matches_wp_p2b(b: u8, g: u8, r: u8) -> bool {
+    let vmax = b.max(g).max(r);
+    if vmax < 105 || vmax == r {
+        return false;
+    }
+    let vmin = b.min(g).min(r);
+    let diff = vmax - vmin;
+    let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+    let s = ((num * RECIP_U32_SHIFT32_LOC[vmax as usize]) >> 32).min(255) as u8;
+    if s < 78 {
+        return false;
+    }
+    (82..=126).contains(&bgr_px_hue(b, g, r, vmax, diff))
+}
+
+#[inline(always)]
+fn bgr_matches_wp_p2c(b: u8, g: u8, r: u8) -> bool {
+    bgr_px_to_gray(b, g, r) > 205 && bgr_px_sat(b, g, r) < 50
+}
+
+pub(crate) fn fill_gray_into(src: ArrayView3<'_, u8>, gray_out: &mut [u8]) {
+    let (h, w, c) = src.dim();
     if let Some(s) = src.as_slice() {
-        for ((dst_h, dst_g), px) in hsv_out
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(gray_out.iter_mut())
-            .zip(s.chunks_exact(c))
-        {
-            let (hv, sv, vv, gv) = proc_px(px[0], px[1], px[2]);
-            dst_h[0] = hv;
-            dst_h[1] = sv;
-            dst_h[2] = vv;
-            *dst_g = gv;
+        match c {
+            3 => {
+                for (dst, px) in gray_out.iter_mut().zip(s.as_chunks::<3>().0) {
+                    *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
+            4 => {
+                for (dst, px) in gray_out.iter_mut().zip(s.as_chunks::<4>().0) {
+                    *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
+            _ => {
+                for (dst, px) in gray_out.iter_mut().zip(s.chunks_exact(c)) {
+                    *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                }
+            }
         }
     } else {
         for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let (hv, sv, vv, gv) = proc_px(src[[y, x, 0]], src[[y, x, 1]], src[[y, x, 2]]);
-                let ho = (row + x) * 3;
-                hsv_out[ho] = hv;
-                hsv_out[ho + 1] = sv;
-                hsv_out[ho + 2] = vv;
-                gray_out[row + x] = gv;
+            let row_slice = &mut gray_out[y * w..(y + 1) * w];
+            let row_v = src.index_axis(ndarray::Axis(0), y);
+            if let Some(rs) = row_v.as_slice() {
+                match c {
+                    3 => {
+                        for (dst, px) in row_slice.iter_mut().zip(rs.as_chunks::<3>().0) {
+                            *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                        }
+                    }
+                    4 => {
+                        for (dst, px) in row_slice.iter_mut().zip(rs.as_chunks::<4>().0) {
+                            *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                        }
+                    }
+                    _ => {
+                        for (dst, px) in row_slice.iter_mut().zip(rs.chunks_exact(c)) {
+                            *dst = bgr_px_to_gray(px[0], px[1], px[2]);
+                        }
+                    }
+                }
+            } else {
+                for (x, dst) in row_slice.iter_mut().enumerate() {
+                    *dst = bgr_px_to_gray(src[[y, x, 0]], src[[y, x, 1]], src[[y, x, 2]]);
+                }
             }
         }
     }
@@ -6748,6 +7698,9 @@ fn fill_hsv_and_gray_into(src: ArrayView3<'_, u8>, hsv_out: &mut [u8], gray_out:
 struct WpScratch {
     mask_buf: Vec<u8>,
     tmp_buf: Vec<u8>,
+    row_nz: Vec<u8>,
+    tmp_nz: Vec<u8>,
+    ui_spans: UiAllowedSpans,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -6763,17 +7716,75 @@ struct CcStat {
 
 #[derive(Default)]
 struct ContourScratch {
+    #[cfg(test)]
     labels: Vec<i32>,
+    prev_runs: Vec<(usize, usize, usize)>,
+    cur_runs: Vec<(usize, usize, usize)>,
     parent: Vec<usize>,
     stats: Vec<CcStat>,
+    local_vis: Vec<u8>,
     ext_bg: Vec<u8>,
     stk: Vec<(u32, u32)>,
+}
+
+struct TerrainQueryEntry {
+    q_sub_key: (usize, usize, usize, usize, usize, usize, bool),
+    q_std: f64,
+    qg: Array2<f32>,
+    ug_mask: Option<(f64, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct TerrainQueryCache {
+    active: bool,
+    frame_ptr: usize,
+    fh: usize,
+    fw: usize,
+    resized_q: Vec<((usize, usize), Array2<u8>)>,
+    sobel_sub: Vec<TerrainQueryEntry>,
+}
+
+pub(crate) struct TerrainQueryScope {
+    _private: (),
+}
+
+impl TerrainQueryScope {
+    pub(crate) fn enter(frame_gray: ArrayView2<'_, u8>) -> Self {
+        let (fh, fw) = frame_gray.dim();
+        let ptr = frame_gray.as_ptr() as usize;
+        TERRAIN_QUERY_CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.active = true;
+            c.frame_ptr = ptr;
+            c.fh = fh;
+            c.fw = fw;
+            c.resized_q.clear();
+            c.sobel_sub.clear();
+        });
+        Self { _private: () }
+    }
+}
+
+impl Drop for TerrainQueryScope {
+    fn drop(&mut self) {
+        let _ = TERRAIN_QUERY_CACHE.try_with(|cell| {
+            if let Ok(mut c) = cell.try_borrow_mut() {
+                c.active = false;
+                c.frame_ptr = 0;
+                c.fh = 0;
+                c.fw = 0;
+                c.resized_q.clear();
+                c.sobel_sub.clear();
+            }
+        });
+    }
 }
 
 thread_local! {
     static LOCATOR_IMG_SCRATCH: RefCell<ImgScratch> = RefCell::new(ImgScratch::default());
     static WP_SCRATCH: RefCell<WpScratch> = RefCell::new(WpScratch::default());
     static CONTOUR_SCRATCH: RefCell<ContourScratch> = RefCell::new(ContourScratch::default());
+    static TERRAIN_QUERY_CACHE: RefCell<TerrainQueryCache> = RefCell::new(TerrainQueryCache::default());
 }
 
 /// Drops retained thread-local full-frame scratch buffers when M-Map is closed or blocking
@@ -6792,6 +7803,16 @@ pub fn release_thread_scratch() {
     let _ = CONTOUR_SCRATCH.try_with(|cell| {
         if let Ok(mut cs) = cell.try_borrow_mut() {
             *cs = ContourScratch::default();
+        }
+    });
+    let _ = TERRAIN_QUERY_CACHE.try_with(|cell| {
+        if let Ok(mut tc) = cell.try_borrow_mut() {
+            *tc = TerrainQueryCache::default();
+        }
+    });
+    let _ = LOCATOR_FFT_SCRATCH.try_with(|cell| {
+        if let Ok(mut fs) = cell.try_borrow_mut() {
+            *fs = LocatorFftScratch::default();
         }
     });
 }
@@ -6864,6 +7885,29 @@ fn extract_filtered_contours_external_slice(
     min_dim: i32,
     max_dim: i32,
 ) -> Vec<Vec<Point2i>> {
+    extract_filtered_contours_external_slice_sparse(
+        m,
+        None,
+        h,
+        w,
+        min_contour_area,
+        max_contour_area,
+        min_dim,
+        max_dim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_filtered_contours_external_slice_sparse(
+    m: &[u8],
+    row_nz: Option<&[u8]>,
+    h: usize,
+    w: usize,
+    min_contour_area: f64,
+    max_contour_area: f64,
+    min_dim: i32,
+    max_dim: i32,
+) -> Vec<Vec<Point2i>> {
     if h == 0 || w == 0 || m.len() < h * w {
         return Vec::new();
     }
@@ -6877,45 +7921,42 @@ fn extract_filtered_contours_external_slice(
         x
     }
 
-    #[inline]
-    fn find_root_const(parent: &[usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            x = parent[x];
-        }
-        x
-    }
-
     CONTOUR_SCRATCH.with(|cell| {
     let mut cs = cell.borrow_mut();
     let n_px = h * w;
-    if cs.labels.len() < n_px {
-        cs.labels.resize(n_px, 0);
-    }
     let cs_ref = &mut *cs;
-    let labels = &mut cs_ref.labels[..n_px];
-    labels.fill(0);
     let parent = &mut cs_ref.parent;
     parent.clear();
     parent.push(0usize);
     let stats = &mut cs_ref.stats;
     stats.clear();
     stats.push(CcStat::default());
+    let prev_runs = &mut cs_ref.prev_runs;
+    let cur_runs = &mut cs_ref.cur_runs;
+    prev_runs.clear();
+    cur_runs.clear();
 
     for y in 0..h {
+        if row_nz.is_some_and(|nz| nz[y] == 0) {
+            prev_runs.clear();
+            continue;
+        }
         let row_off = y * w;
+        let row = &m[row_off..row_off + w];
         let mut x = 0usize;
+        let mut p_idx = 0usize;
         while x < w {
-            while x + 8 <= w && m[row_off + x..row_off + x + 8] == [0u8; 8] {
+            while x + 8 <= w && row[x..x + 8] == [0u8; 8] {
                 x += 8;
             }
-            while x < w && m[row_off + x] == 0 {
+            while x < w && row[x] == 0 {
                 x += 1;
             }
             if x >= w {
                 break;
             }
             let x0 = x;
-            while x < w && m[row_off + x] != 0 {
+            while x < w && row[x] != 0 {
                 x += 1;
             }
             let x1 = x;
@@ -6931,36 +7972,32 @@ fn extract_filtered_contours_external_slice(
                 sx: x0,
                 sy: y,
             });
-            labels[row_off + x0..row_off + x1].fill(r as i32);
+            cur_runs.push((x0, x1, r));
 
-            if y > 0 {
-                let prev_off = (y - 1) * w;
-                let mut px = x0.saturating_sub(1);
-                let px_end = (x1 + 1).min(w);
-                while px < px_end {
-                    let p = labels[prev_off + px] as usize;
-                    if p != 0 {
-                        let mut r1 = find_root(parent, r);
-                        let mut r2 = find_root(parent, p);
-                        if r1 != r2 {
-                            if r2 < r1 {
-                                std::mem::swap(&mut r1, &mut r2);
-                            }
-                            parent[r2] = r1;
-                            stats[r1].min_x = stats[r1].min_x.min(stats[r2].min_x);
-                            stats[r1].max_x = stats[r1].max_x.max(stats[r2].max_x);
-                            stats[r1].min_y = stats[r1].min_y.min(stats[r2].min_y);
-                            stats[r1].max_y = stats[r1].max_y.max(stats[r2].max_y);
-                            stats[r1].area += stats[r2].area;
-                        }
-                        while px + 1 < px_end && labels[prev_off + px + 1] as usize == p {
-                            px += 1;
-                        }
+            while p_idx < prev_runs.len() && prev_runs[p_idx].1 < x0 {
+                p_idx += 1;
+            }
+            let mut j = p_idx;
+            while j < prev_runs.len() && prev_runs[j].0 <= x1 {
+                let p = prev_runs[j].2;
+                let mut r1 = find_root(parent, r);
+                let mut r2 = find_root(parent, p);
+                if r1 != r2 {
+                    if r2 < r1 {
+                        std::mem::swap(&mut r1, &mut r2);
                     }
-                    px += 1;
+                    parent[r2] = r1;
+                    stats[r1].min_x = stats[r1].min_x.min(stats[r2].min_x);
+                    stats[r1].max_x = stats[r1].max_x.max(stats[r2].max_x);
+                    stats[r1].min_y = stats[r1].min_y.min(stats[r2].min_y);
+                    stats[r1].max_y = stats[r1].max_y.max(stats[r2].max_y);
+                    stats[r1].area += stats[r2].area;
                 }
+                j += 1;
             }
         }
+        std::mem::swap(prev_runs, cur_runs);
+        cur_runs.clear();
     }
 
     let roots: Vec<usize> = (1..stats.len()).filter(|&r| parent[r] == r).collect();
@@ -7026,86 +8063,165 @@ fn extract_filtered_contours_external_slice(
         let bw = st.max_x - st.min_x + 1;
         let bh = st.max_y - st.min_y + 1;
 
-        if !enclosers.is_empty()
-            && enclosers.iter().any(|&other_id| {
+        if !enclosers.is_empty() && st.sx > 0 {
+            let mut has_encloser = false;
+            let mut ux0 = usize::MAX;
+            let mut uy0 = usize::MAX;
+            let mut ux1 = 0usize;
+            let mut uy1 = 0usize;
+            for &other_id in &enclosers {
                 if other_id == root_id {
-                    return false;
+                    continue;
                 }
                 let other = stats[other_id];
-                other.min_x < st.min_x
+                if other.min_x < st.min_x
                     && other.min_y < st.min_y
                     && other.max_x > st.max_x
                     && other.max_y > st.max_y
-            })
-        {
-            if !ext_bg_ready {
-                if cs_ref.ext_bg.len() < n_px {
-                    cs_ref.ext_bg.resize(n_px, 0);
+                {
+                    has_encloser = true;
+                    ux0 = ux0.min(other.min_x as usize);
+                    uy0 = uy0.min(other.min_y as usize);
+                    ux1 = ux1.max(other.max_x as usize);
+                    uy1 = uy1.max(other.max_y as usize);
                 }
-                let bg = &mut cs_ref.ext_bg[..n_px];
-                bg.fill(0);
-                let stk = &mut cs_ref.stk;
-                stk.clear();
-                for x in 0..w {
-                    if labels[x] == 0 {
-                        stk.push((x as u32, 0));
+            }
+            if has_encloser {
+                let ubw = ux1 - ux0 + 1;
+                let ubh = uy1 - uy0 + 1;
+                if !ext_bg_ready && ubw * ubh <= n_px / 4 {
+                    let ulen = ubw * ubh;
+                    if cs_ref.local_vis.len() < ulen {
+                        cs_ref.local_vis.resize(ulen, 0);
                     }
-                    let bot = (h - 1) * w + x;
-                    if labels[bot] == 0 {
-                        stk.push((x as u32, (h - 1) as u32));
-                    }
-                }
-                for y in 0..h {
-                    if labels[y * w] == 0 {
-                        stk.push((0, y as u32));
-                    }
-                    if labels[y * w + (w - 1)] == 0 {
-                        stk.push(((w - 1) as u32, y as u32));
-                    }
-                }
-                while let Some((qx, qy)) = stk.pop() {
-                    let uy = qy as usize;
-                    let row = uy * w;
-                    let ux = qx as usize;
-                    if bg[row + ux] != 0 || labels[row + ux] != 0 {
-                        continue;
-                    }
-                    let mut lx = ux;
-                    while lx > 0 && labels[row + lx - 1] == 0 {
-                        lx -= 1;
-                    }
-                    let mut rx = ux;
-                    while rx + 1 < w && labels[row + rx + 1] == 0 {
-                        rx += 1;
-                    }
-                    bg[row + lx..=row + rx].fill(1);
-                    for ny in [
-                        uy.checked_sub(1),
-                        if uy + 1 < h { Some(uy + 1) } else { None },
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        let nrow = ny * w;
-                        let mut x = lx;
-                        while x <= rx {
-                            while x <= rx && (labels[nrow + x] != 0 || bg[nrow + x] != 0) {
-                                x += 1;
-                            }
-                            if x > rx {
-                                break;
-                            }
-                            stk.push((x as u32, ny as u32));
-                            while x <= rx && labels[nrow + x] == 0 && bg[nrow + x] == 0 {
-                                x += 1;
+                    let lvis = &mut cs_ref.local_vis[..ulen];
+                    lvis.fill(0);
+                    let stk = &mut cs_ref.stk;
+                    stk.clear();
+                    stk.push(((st.sx - 1) as u32, st.sy as u32));
+                    let mut escaped = false;
+                    while let Some((qx, qy)) = stk.pop() {
+                        let uy = qy as usize;
+                        let ux = qx as usize;
+                        let row = uy * w;
+                        let lrow = (uy - uy0) * ubw;
+                        if lvis[lrow + (ux - ux0)] != 0 || m[row + ux] != 0 {
+                            continue;
+                        }
+                        if uy == uy0 || uy == uy1 {
+                            escaped = true;
+                            break;
+                        }
+                        let mut lx = ux;
+                        while lx > ux0 && m[row + lx - 1] == 0 {
+                            lx -= 1;
+                        }
+                        if lx == ux0 {
+                            escaped = true;
+                            break;
+                        }
+                        let mut rx = ux;
+                        while rx < ux1 && m[row + rx + 1] == 0 {
+                            rx += 1;
+                        }
+                        if rx == ux1 {
+                            escaped = true;
+                            break;
+                        }
+                        lvis[lrow + (lx - ux0)..=lrow + (rx - ux0)].fill(1);
+                        for ny in [uy - 1, uy + 1] {
+                            let nrow = ny * w;
+                            let nlrow = (ny - uy0) * ubw;
+                            let mut x = lx;
+                            while x <= rx {
+                                while x <= rx && (m[nrow + x] != 0 || lvis[nlrow + (x - ux0)] != 0)
+                                {
+                                    x += 1;
+                                }
+                                if x > rx {
+                                    break;
+                                }
+                                stk.push((x as u32, ny as u32));
+                                while x <= rx && m[nrow + x] == 0 && lvis[nlrow + (x - ux0)] == 0 {
+                                    x += 1;
+                                }
                             }
                         }
                     }
+                    if !escaped {
+                        continue;
+                    }
+                } else {
+                    if !ext_bg_ready {
+                        if cs_ref.ext_bg.len() < n_px {
+                            cs_ref.ext_bg.resize(n_px, 0);
+                        }
+                        let bg = &mut cs_ref.ext_bg[..n_px];
+                        bg.fill(0);
+                        let stk = &mut cs_ref.stk;
+                        stk.clear();
+                        for x in 0..w {
+                            if m[x] == 0 {
+                                stk.push((x as u32, 0));
+                            }
+                            let bot = (h - 1) * w + x;
+                            if m[bot] == 0 {
+                                stk.push((x as u32, (h - 1) as u32));
+                            }
+                        }
+                        for y in 0..h {
+                            if m[y * w] == 0 {
+                                stk.push((0, y as u32));
+                            }
+                            if m[y * w + (w - 1)] == 0 {
+                                stk.push(((w - 1) as u32, y as u32));
+                            }
+                        }
+                        while let Some((qx, qy)) = stk.pop() {
+                            let uy = qy as usize;
+                            let row = uy * w;
+                            let ux = qx as usize;
+                            if bg[row + ux] != 0 || m[row + ux] != 0 {
+                                continue;
+                            }
+                            let mut lx = ux;
+                            while lx > 0 && m[row + lx - 1] == 0 {
+                                lx -= 1;
+                            }
+                            let mut rx = ux;
+                            while rx + 1 < w && m[row + rx + 1] == 0 {
+                                rx += 1;
+                            }
+                            bg[row + lx..=row + rx].fill(1);
+                            for ny in [
+                                uy.checked_sub(1),
+                                if uy + 1 < h { Some(uy + 1) } else { None },
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                let nrow = ny * w;
+                                let mut x = lx;
+                                while x <= rx {
+                                    while x <= rx && (m[nrow + x] != 0 || bg[nrow + x] != 0) {
+                                        x += 1;
+                                    }
+                                    if x > rx {
+                                        break;
+                                    }
+                                    stk.push((x as u32, ny as u32));
+                                    while x <= rx && m[nrow + x] == 0 && bg[nrow + x] == 0 {
+                                        x += 1;
+                                    }
+                                }
+                            }
+                        }
+                        ext_bg_ready = true;
+                    }
+                    if cs_ref.ext_bg[st.sy * w + (st.sx - 1)] == 0 {
+                        continue;
+                    }
                 }
-                ext_bg_ready = true;
-            }
-            if st.sx > 0 && cs_ref.ext_bg[st.sy * w + (st.sx - 1)] == 0 {
-                continue;
             }
         }
 
@@ -7132,12 +8248,10 @@ fn extract_filtered_contours_external_slice(
                     && nx <= st.max_x as isize
                     && ny >= st.min_y as isize
                     && ny <= st.max_y as isize
+                    && m[ny as usize * w + nx as usize] != 0
                 {
-                    let nl = labels[ny as usize * w + nx as usize] as usize;
-                    if nl != 0 && find_root_const(parent, nl) == root_id {
-                        found = Some((nx, ny, d));
-                        break;
-                    }
+                    found = Some((nx, ny, d));
+                    break;
                 }
             }
             let Some((nx, ny, hit_dir)) = found else {
@@ -7177,8 +8291,19 @@ fn extract_filtered_contours_external_slice(
     })
 }
 
+#[derive(Default)]
+struct LocatorFftScratch {
+    t_vec: Vec<f64>,
+    int_i: Vec<f64>,
+    int_i2: Vec<f64>,
+    z: Vec<Complex<f32>>,
+    tmp: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
+}
+
 thread_local! {
     static LOCATOR_FFT_PLANNER: RefCell<FftPlanner<f32>> = RefCell::new(FftPlanner::new());
+    static LOCATOR_FFT_SCRATCH: RefCell<LocatorFftScratch> = RefCell::new(LocatorFftScratch::default());
 }
 
 #[inline]
@@ -7201,17 +8326,18 @@ fn next_smooth_len_235(n: usize) -> usize {
     }
 }
 
-fn transpose_c32_blocked(
+fn transpose_c32_blocked_cols(
     src: &[Complex<f32>],
     dst: &mut [Complex<f32>],
     rows: usize,
     cols: usize,
+    out_cols: usize,
 ) {
     const BLK: usize = 16;
     for r0 in (0..rows).step_by(BLK) {
         let r1 = (r0 + BLK).min(rows);
-        for c0 in (0..cols).step_by(BLK) {
-            let c1 = (c0 + BLK).min(cols);
+        for c0 in (0..out_cols).step_by(BLK) {
+            let c1 = (c0 + BLK).min(out_cols);
             for r in r0..r1 {
                 let srow = r * cols;
                 for c in c0..c1 {
@@ -7220,6 +8346,15 @@ fn transpose_c32_blocked(
             }
         }
     }
+}
+
+fn transpose_c32_blocked(
+    src: &[Complex<f32>],
+    dst: &mut [Complex<f32>],
+    rows: usize,
+    cols: usize,
+) {
+    transpose_c32_blocked_cols(src, dst, rows, cols, cols);
 }
 
 /// Fast `CcoeffNormed` 1-channel template matcher using a thread-local cached `rustfft::FftPlanner<f32>`,
@@ -7240,167 +8375,239 @@ fn fast_match_template_ccoeff_f32(
     let n_tpl = (kh * kw) as f64;
 
     let mut sum_i_all = 0.0f64;
-    for &v in img.iter() {
-        sum_i_all += v as f64;
+    if let Some(s) = img.as_slice() {
+        for &v in s {
+            sum_i_all += v as f64;
+        }
+    } else {
+        for &v in img.iter() {
+            sum_i_all += v as f64;
+        }
     }
     let mean_shift = sum_i_all / ((ih * iw) as f64);
 
     let mut t_mean = 0.0f64;
-    for &v in tpl.iter() {
-        t_mean += v as f64;
+    if let Some(s) = tpl.as_slice() {
+        for &v in s {
+            t_mean += v as f64;
+        }
+    } else {
+        for &v in tpl.iter() {
+            t_mean += v as f64;
+        }
     }
     t_mean /= n_tpl;
 
-    let mut t_vec = Vec::with_capacity(kh * kw);
-    let mut t_sq_sum = 0.0f64;
-    for y in 0..kh {
-        for x in 0..kw {
-            let tv = tpl[[y, x]] as f64 - t_mean;
-            t_sq_sum += tv * tv;
-            t_vec.push(tv);
-        }
-    }
-    if t_sq_sum <= 1e-12 {
-        return Some(Array2::<f32>::zeros((oh, ow)));
-    }
-
-    if out_cells <= 256 || (out_cells * kh * kw) <= 250_000 {
-        let mut out = Array2::<f32>::zeros((oh, ow));
-        for oy in 0..oh {
-            for ox in 0..ow {
-                let mut sum_i = 0.0f64;
-                let mut sum_i2 = 0.0f64;
-                let mut dot = 0.0f64;
-                for ky in 0..kh {
-                    let trow = &t_vec[ky * kw..(ky + 1) * kw];
-                    for kx in 0..kw {
-                        let iv = img[[oy + ky, ox + kx]] as f64 - mean_shift;
-                        let tv = trow[kx];
-                        sum_i += iv;
-                        sum_i2 += iv * iv;
-                        dot += iv * tv;
-                    }
+    LOCATOR_FFT_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.t_vec.clear();
+        let n_k = kh * kw;
+        sc.t_vec.reserve(n_k);
+        let mut t_sq_sum = 0.0f64;
+        if let Some(ts) = tpl.as_slice() {
+            for &v in ts {
+                let tv = v as f64 - t_mean;
+                t_sq_sum += tv * tv;
+                sc.t_vec.push(tv);
+            }
+        } else {
+            for y in 0..kh {
+                for x in 0..kw {
+                    let tv = tpl[[y, x]] as f64 - t_mean;
+                    t_sq_sum += tv * tv;
+                    sc.t_vec.push(tv);
                 }
-                let var_i = (sum_i2 - (sum_i * sum_i) / n_tpl).max(0.0);
+            }
+        }
+        if t_sq_sum <= 1e-12 {
+            return Some(Array2::<f32>::zeros((oh, ow)));
+        }
+
+        if out_cells <= 256 || (out_cells * kh * kw) <= 250_000 {
+            let mut out = Array2::<f32>::zeros((oh, ow));
+            let t_vec = &sc.t_vec;
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut sum_i = 0.0f64;
+                    let mut sum_i2 = 0.0f64;
+                    let mut dot = 0.0f64;
+                    for ky in 0..kh {
+                        let trow = &t_vec[ky * kw..(ky + 1) * kw];
+                        for (kx, &tv) in trow.iter().enumerate() {
+                            let iv = img[[oy + ky, ox + kx]] as f64 - mean_shift;
+                            sum_i += iv;
+                            sum_i2 += iv * iv;
+                            dot += iv * tv;
+                        }
+                    }
+                    let var_i = (sum_i2 - (sum_i * sum_i) / n_tpl).max(0.0);
+                    let denom = (var_i * t_sq_sum).sqrt();
+                    let val = if denom <= 1e-12 || var_i <= 1e-12 * n_tpl {
+                        0.0
+                    } else {
+                        (dot / denom).clamp(-1.0, 1.0)
+                    };
+                    out[[oy, ox]] = if val.is_finite() { val as f32 } else { 0.0 };
+                }
+            }
+            return Some(out);
+        }
+
+        let fh = next_smooth_len_235(ih);
+        let fw = next_smooth_len_235(iw);
+
+        let stride_int = iw + 1;
+        let int_len = (ih + 1) * stride_int;
+        let f_len = fh * fw;
+        if sc.int_i.len() < int_len {
+            sc.int_i.resize(int_len, 0.0);
+        }
+        if sc.int_i2.len() < int_len {
+            sc.int_i2.resize(int_len, 0.0);
+        }
+        if sc.z.len() < f_len {
+            sc.z.resize(f_len, Complex::new(0.0, 0.0));
+        }
+        if sc.tmp.len() < f_len {
+            sc.tmp.resize(f_len, Complex::new(0.0, 0.0));
+        }
+
+        let sc_ref = &mut *sc;
+        let int_i = &mut sc_ref.int_i[..int_len];
+        let int_i2 = &mut sc_ref.int_i2[..int_len];
+        int_i[..stride_int].fill(0.0);
+        int_i2[..stride_int].fill(0.0);
+        let z = &mut sc_ref.z[..f_len];
+        z.fill(Complex::new(0.0, 0.0));
+        let tmp = &mut sc_ref.tmp[..f_len];
+        let t_vec = &sc_ref.t_vec[..n_k];
+
+        if let Some(img_s) = img.as_slice() {
+            for y in 0..ih {
+                let mut row_s1 = 0.0f64;
+                let mut row_s2 = 0.0f64;
+                let zrow = y * fw;
+                let srow = y * iw;
+                let prev_row = y * stride_int;
+                let cur_row = (y + 1) * stride_int;
+                int_i[cur_row] = 0.0;
+                int_i2[cur_row] = 0.0;
+                for x in 0..iw {
+                    let v = img_s[srow + x] as f64 - mean_shift;
+                    z[zrow + x].re = v as f32;
+                    row_s1 += v;
+                    row_s2 += v * v;
+                    int_i[cur_row + x + 1] = int_i[prev_row + x + 1] + row_s1;
+                    int_i2[cur_row + x + 1] = int_i2[prev_row + x + 1] + row_s2;
+                }
+            }
+        } else {
+            for y in 0..ih {
+                let mut row_s1 = 0.0f64;
+                let mut row_s2 = 0.0f64;
+                let zrow = y * fw;
+                let prev_row = y * stride_int;
+                let cur_row = (y + 1) * stride_int;
+                int_i[cur_row] = 0.0;
+                int_i2[cur_row] = 0.0;
+                for x in 0..iw {
+                    let v = img[[y, x]] as f64 - mean_shift;
+                    z[zrow + x].re = v as f32;
+                    row_s1 += v;
+                    row_s2 += v * v;
+                    int_i[cur_row + x + 1] = int_i[prev_row + x + 1] + row_s1;
+                    int_i2[cur_row + x + 1] = int_i2[prev_row + x + 1] + row_s2;
+                }
+            }
+        }
+        for y in 0..kh {
+            let zrow = y * fw;
+            let trow = y * kw;
+            for x in 0..kw {
+                z[zrow + x].im = t_vec[trow + x] as f32;
+            }
+        }
+
+        let (row_fwd, col_fwd, row_inv, col_inv) = LOCATOR_FFT_PLANNER.with(|pcell| {
+            let mut p = pcell.borrow_mut();
+            (
+                p.plan_fft_forward(fw),
+                p.plan_fft_forward(fh),
+                p.plan_fft_inverse(fw),
+                p.plan_fft_inverse(fh),
+            )
+        });
+
+        let scratch_len = row_fwd
+            .get_inplace_scratch_len()
+            .max(col_fwd.get_inplace_scratch_len())
+            .max(row_inv.get_inplace_scratch_len())
+            .max(col_inv.get_inplace_scratch_len());
+        if sc_ref.scratch.len() < scratch_len {
+            sc_ref.scratch.resize(scratch_len, Complex::new(0.0, 0.0));
+        }
+        let scratch = &mut sc_ref.scratch[..scratch_len];
+
+        for r in 0..ih {
+            row_fwd.process_with_scratch(&mut z[r * fw..(r + 1) * fw], scratch);
+        }
+        transpose_c32_blocked(z, tmp, fh, fw);
+        for c in 0..fw {
+            col_fwd.process_with_scratch(&mut tmp[c * fh..(c + 1) * fh], scratch);
+        }
+        transpose_c32_blocked(tmp, z, fw, fh);
+
+        for r in 0..fh {
+            let r_neg = if r == 0 { 0 } else { fh - r };
+            let zrow = r * fw;
+            let nrow = r_neg * fw;
+            for c in 0..fw {
+                let c_neg = if c == 0 { 0 } else { fw - c };
+                let f = z[zrow + c];
+                let f_neg = z[nrow + c_neg].conj();
+                let f_img = Complex::new(0.5 * (f.re + f_neg.re), 0.5 * (f.im + f_neg.im));
+                let f_kern_conj = Complex::new(0.5 * (f.im - f_neg.im), 0.5 * (f.re - f_neg.re));
+                tmp[zrow + c] = f_img * f_kern_conj;
+            }
+        }
+
+        for r in 0..fh {
+            row_inv.process_with_scratch(&mut tmp[r * fw..(r + 1) * fw], scratch);
+        }
+        transpose_c32_blocked_cols(tmp, z, fh, fw, ow);
+        for c in 0..ow {
+            col_inv.process_with_scratch(&mut z[c * fh..(c + 1) * fh], scratch);
+        }
+
+        let norm = 1.0 / ((fh * fw) as f64);
+        let mut out = Array2::<f32>::zeros((oh, ow));
+        let out_slice = out.as_slice_mut().expect("contiguous output");
+        for oy in 0..oh {
+            let y0 = oy;
+            let y1 = oy + kh;
+            let row0 = y0 * stride_int;
+            let row1 = y1 * stride_int;
+            let orow = oy * ow;
+            for ox in 0..ow {
+                let x0 = ox;
+                let x1 = ox + kw;
+                let s1 = int_i[row1 + x1] - int_i[row0 + x1] - int_i[row1 + x0] + int_i[row0 + x0];
+                let s2 =
+                    int_i2[row1 + x1] - int_i2[row0 + x1] - int_i2[row1 + x0] + int_i2[row0 + x0];
+                // Read directly from transposed `z[ox * fh + oy]` to save one transpose!
+                let dot = z[ox * fh + oy].re as f64 * norm;
+                let var_i = (s2 - (s1 * s1) / n_tpl).max(0.0);
                 let denom = (var_i * t_sq_sum).sqrt();
                 let val = if denom <= 1e-12 || var_i <= 1e-12 * n_tpl {
                     0.0
                 } else {
                     (dot / denom).clamp(-1.0, 1.0)
                 };
-                out[[oy, ox]] = if val.is_finite() { val as f32 } else { 0.0 };
+                out_slice[orow + ox] = if val.is_finite() { val as f32 } else { 0.0 };
             }
         }
-        return Some(out);
-    }
-
-    let fh = next_smooth_len_235(ih);
-    let fw = next_smooth_len_235(iw);
-
-    let stride_int = iw + 1;
-    let mut int_i = vec![0.0f64; (ih + 1) * stride_int];
-    let mut int_i2 = vec![0.0f64; (ih + 1) * stride_int];
-    let mut z = vec![Complex::new(0.0f32, 0.0f32); fh * fw];
-    for y in 0..ih {
-        let mut row_s1 = 0.0f64;
-        let mut row_s2 = 0.0f64;
-        let zrow = y * fw;
-        for x in 0..iw {
-            let v = img[[y, x]] as f64 - mean_shift;
-            z[zrow + x].re = v as f32;
-            row_s1 += v;
-            row_s2 += v * v;
-            let idx = (y + 1) * stride_int + (x + 1);
-            int_i[idx] = int_i[y * stride_int + (x + 1)] + row_s1;
-            int_i2[idx] = int_i2[y * stride_int + (x + 1)] + row_s2;
-        }
-    }
-    for y in 0..kh {
-        let zrow = y * fw;
-        let trow = y * kw;
-        for x in 0..kw {
-            z[zrow + x].im = t_vec[trow + x] as f32;
-        }
-    }
-
-    let (row_fwd, col_fwd, row_inv, col_inv) = LOCATOR_FFT_PLANNER.with(|cell| {
-        let mut p = cell.borrow_mut();
-        (
-            p.plan_fft_forward(fw),
-            p.plan_fft_forward(fh),
-            p.plan_fft_inverse(fw),
-            p.plan_fft_inverse(fh),
-        )
-    });
-
-    let scratch_len = row_fwd
-        .get_inplace_scratch_len()
-        .max(col_fwd.get_inplace_scratch_len())
-        .max(row_inv.get_inplace_scratch_len())
-        .max(col_inv.get_inplace_scratch_len());
-    let mut scratch = vec![Complex::new(0.0f32, 0.0f32); scratch_len];
-    let mut tmp = vec![Complex::new(0.0f32, 0.0f32); fh * fw];
-
-    for r in 0..fh {
-        row_fwd.process_with_scratch(&mut z[r * fw..(r + 1) * fw], &mut scratch);
-    }
-    transpose_c32_blocked(&z, &mut tmp, fh, fw);
-    for c in 0..fw {
-        col_fwd.process_with_scratch(&mut tmp[c * fh..(c + 1) * fh], &mut scratch);
-    }
-    transpose_c32_blocked(&tmp, &mut z, fw, fh);
-
-    for r in 0..fh {
-        let r_neg = if r == 0 { 0 } else { fh - r };
-        let zrow = r * fw;
-        let nrow = r_neg * fw;
-        for c in 0..fw {
-            let c_neg = if c == 0 { 0 } else { fw - c };
-            let f = z[zrow + c];
-            let f_neg = z[nrow + c_neg].conj();
-            let f_img = Complex::new(0.5 * (f.re + f_neg.re), 0.5 * (f.im + f_neg.im));
-            let f_kern_conj = Complex::new(0.5 * (f.im - f_neg.im), 0.5 * (f.re - f_neg.re));
-            tmp[zrow + c] = f_img * f_kern_conj;
-        }
-    }
-
-    for r in 0..fh {
-        row_inv.process_with_scratch(&mut tmp[r * fw..(r + 1) * fw], &mut scratch);
-    }
-    transpose_c32_blocked(&tmp, &mut z, fh, fw);
-    for c in 0..fw {
-        col_inv.process_with_scratch(&mut z[c * fh..(c + 1) * fh], &mut scratch);
-    }
-
-    let norm = 1.0 / ((fh * fw) as f64);
-    let mut out = Array2::<f32>::zeros((oh, ow));
-    for oy in 0..oh {
-        let y0 = oy;
-        let y1 = oy + kh;
-        for ox in 0..ow {
-            let x0 = ox;
-            let x1 = ox + kw;
-            let s1 = int_i[y1 * stride_int + x1]
-                - int_i[y0 * stride_int + x1]
-                - int_i[y1 * stride_int + x0]
-                + int_i[y0 * stride_int + x0];
-            let s2 = int_i2[y1 * stride_int + x1]
-                - int_i2[y0 * stride_int + x1]
-                - int_i2[y1 * stride_int + x0]
-                + int_i2[y0 * stride_int + x0];
-            // Read directly from transposed `z[ox * fh + oy]` to save one transpose!
-            let dot = z[ox * fh + oy].re as f64 * norm;
-            let var_i = (s2 - (s1 * s1) / n_tpl).max(0.0);
-            let denom = (var_i * t_sq_sum).sqrt();
-            let val = if denom <= 1e-12 || var_i <= 1e-12 * n_tpl {
-                0.0
-            } else {
-                (dot / denom).clamp(-1.0, 1.0)
-            };
-            out[[oy, ox]] = if val.is_finite() { val as f32 } else { 0.0 };
-        }
-    }
-    Some(out)
+        Some(out)
+    })
 }
 
 #[cfg(test)]
@@ -7686,6 +8893,45 @@ mod tests {
             assert_eq!(cs.labels.capacity(), 0);
             assert_eq!(cs.parent.capacity(), 0);
             assert_eq!(cs.ext_bg.capacity(), 0);
+        });
+    }
+
+    #[test]
+    fn release_thread_scratch_resets_new_buffers_to_zero() {
+        WP_SCRATCH.with(|cell| {
+            let mut ws = cell.borrow_mut();
+            ws.row_nz.resize(128, 1);
+            ws.tmp_nz.resize(128, 1);
+        });
+        CONTOUR_SCRATCH.with(|cell| {
+            let mut cs = cell.borrow_mut();
+            cs.prev_runs.resize(128, (0, 1, 1));
+            cs.cur_runs.resize(128, (0, 1, 1));
+            cs.local_vis.resize(256, 1);
+        });
+        LOCATOR_FFT_SCRATCH.with(|cell| {
+            let mut fs = cell.borrow_mut();
+            fs.t_vec.resize(64, 1.0);
+            fs.z.resize(64, Complex::new(1.0, 0.0));
+        });
+
+        release_thread_scratch();
+
+        WP_SCRATCH.with(|cell| {
+            let ws = cell.borrow();
+            assert_eq!(ws.row_nz.capacity(), 0);
+            assert_eq!(ws.tmp_nz.capacity(), 0);
+        });
+        CONTOUR_SCRATCH.with(|cell| {
+            let cs = cell.borrow();
+            assert_eq!(cs.prev_runs.capacity(), 0);
+            assert_eq!(cs.cur_runs.capacity(), 0);
+            assert_eq!(cs.local_vis.capacity(), 0);
+        });
+        LOCATOR_FFT_SCRATCH.with(|cell| {
+            let fs = cell.borrow();
+            assert_eq!(fs.t_vec.capacity(), 0);
+            assert_eq!(fs.z.capacity(), 0);
         });
     }
 
@@ -9062,6 +10308,31 @@ mod tests {
     }
 
     #[test]
+    fn score_silver_ring_contrast_opt_direct_bgr_matches_legacy() {
+        let mut bgr_ice = Array3::<u8>::from_elem((100, 100, 3), 205u8);
+        for y in 44..56usize {
+            for x in 44..56usize {
+                bgr_ice[[y, x, 0]] = 232;
+                bgr_ice[[y, x, 1]] = 228;
+                bgr_ice[[y, x, 2]] = 225;
+            }
+        }
+        assert!(
+            score_silver_ring_contrast_opt(bgr_ice.view(), None, None, 50.0, 50.0, 20, 14).is_none(),
+            "wide bright pale-ice patch direct BGR must also be rejected"
+        );
+
+        let mut bgr_ring = Array3::<u8>::from_elem((100, 100, 3), 55u8);
+        paint_disc_bgr(&mut bgr_ring, 50.0, 50.0, 10.0, [195, 195, 195]);
+        let g_ring = bgr_to_gray(bgr_ring.view()).unwrap();
+        let hsv_ring = bgr_to_hsv(bgr_ring.view()).unwrap();
+        assert_eq!(
+            score_silver_ring_contrast_opt(bgr_ring.view(), None, None, 50.0, 50.0, 20, 14),
+            score_silver_ring_contrast(g_ring.view(), hsv_ring.view(), 50.0, 50.0, 20, 14)
+        );
+    }
+
+    #[test]
     fn mask_bright_cave_sobel_restores_correlation_on_bright_cave_overlay() {
         let base = make_temp_dir("cave_mask_sobel");
         let mm_path = base.join("multimap.json");
@@ -9513,5 +10784,725 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bgr_predicates_match_proc_px_exhaustively() {
+        #[inline(always)]
+        fn ref_hsv_gray(b: u8, g: u8, r: u8) -> (u8, u8, u8, u8) {
+            let gray = bgr_px_to_gray(b, g, r);
+            let vmax = b.max(g).max(r);
+            let vmin = b.min(g).min(r);
+            let diff = vmax - vmin;
+            let s = if vmax == 0 {
+                0u8
+            } else {
+                let num = 255u64 * diff as u64 + (vmax as u64 >> 1);
+                ((num * RECIP_U32_SHIFT32_LOC[vmax as usize]) >> 32).min(255) as u8
+            };
+            let h_val = if diff == 0 {
+                0u8
+            } else {
+                let inv = INV_30_F32_LOC[diff as usize];
+                let (base, delta) = if vmax == r {
+                    (180.0f32, (g as i32 - b as i32) as f32)
+                } else if vmax == g {
+                    (240.0f32, (b as i32 - r as i32) as f32)
+                } else {
+                    (300.0f32, (r as i32 - g as i32) as f32)
+                };
+                let h_shifted = (base + delta * inv + 0.5) as i32;
+                (if h_shifted >= 180 {
+                    h_shifted - 180
+                } else {
+                    h_shifted
+                }) as u8
+            };
+            (h_val, s, vmax, gray)
+        }
+
+        for b in 0u8..=255 {
+            for g in 0u8..=255 {
+                for r in 0u8..=255 {
+                    let (hv, sv, vv, gv) = ref_hsv_gray(b, g, r);
+                    assert_eq!(bgr_px_sat(b, g, r), sv);
+                    assert_eq!(
+                        bgr_matches_arrow(b, g, r),
+                        (88..=99).contains(&hv) && sv >= 215 && vv >= 230
+                    );
+                    assert_eq!(
+                        bgr_matches_yellow_ptr(b, g, r),
+                        (18..=34).contains(&hv) && sv >= 140 && vv >= 200
+                    );
+                    assert_eq!(
+                        bgr_matches_wp_p1(b, g, r),
+                        (85..=126).contains(&hv) && sv >= 115 && vv >= 130
+                    );
+                    assert_eq!(
+                        bgr_matches_wp_p1_strict(b, g, r),
+                        (85..=126).contains(&hv)
+                            && sv >= PASS1_STRICT_MIN_S
+                            && vv >= PASS1_STRICT_MIN_V
+                    );
+                    assert_eq!(
+                        bgr_matches_wp_p2b(b, g, r),
+                        (82..=126).contains(&hv) && sv >= 78 && vv >= 105
+                    );
+                    assert_eq!(bgr_matches_wp_p2c(b, g, r), gv > 205 && sv < 50);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ui_allowed_row_spans_matches_zero_ui_exclusion_rects() {
+        for &(w, h) in &[
+            (2560usize, 1440usize),
+            (1920, 1080),
+            (1280, 720),
+            (3440, 1440),
+            (5120, 1440),
+            (320, 240),
+        ] {
+            let mut ref_buf = vec![255u8; h * w];
+            zero_ui_exclusion_rects(&mut ref_buf, h, w);
+
+            let ui_spans = compute_ui_allowed_row_spans(h, w);
+            let mut opt_buf = vec![0u8; h * w];
+            let mut row_nz = vec![0u8; h];
+            fill_wp_mask_spans(&mut opt_buf, &mut row_nz, &ui_spans, h, w, |_y, _x0, _x1, dst| {
+                dst.fill(255);
+                dst.len()
+            });
+            assert_eq!(opt_buf, ref_buf, "span mismatch for {w}x{h}");
+            for y in 0..h {
+                let any = ref_buf[y * w..(y + 1) * w].iter().any(|&v| v != 0);
+                assert_eq!(row_nz[y] != 0, any, "row_nz mismatch at y={y} for {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_fast_open_rect_binary_matches_dense() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        for &(h, w) in &[
+            (1usize, 1usize),
+            (1, 7),
+            (7, 1),
+            (2, 2),
+            (3, 4),
+            (5, 5),
+            (64, 96),
+        ] {
+            for &k in &[2usize, 3] {
+                for trial in 0..10 {
+                    let mut dense = vec![0u8; h * w];
+                    for y in 0..h {
+                        // Mix zero rows and populated rows
+                        if trial == 0 || (trial % 3 == 1 && (y % 4 != 1)) {
+                            continue;
+                        }
+                        for x in 0..w {
+                            let thresh = if trial % 2 == 0 { 45 } else { 15 };
+                            if (next_u64() % 100) < thresh {
+                                dense[y * w + x] = 255;
+                            }
+                        }
+                    }
+                    let mut sparse = dense.clone();
+                    let mut tmp_dense = vec![0u8; h * w];
+                    let mut tmp_sparse = vec![0xAAu8; h * w];
+                    let mut row_nz: Vec<u8> = (0..h)
+                        .map(|y| u8::from(sparse[y * w..(y + 1) * w].iter().any(|&v| v != 0)))
+                        .collect();
+                    let mut tmp_nz = vec![1u8; h];
+
+                    fast_open_rect_binary(&mut dense, &mut tmp_dense, h, w, k);
+                    fast_open_rect_binary_sparse(
+                        &mut sparse,
+                        &mut tmp_sparse,
+                        &mut row_nz,
+                        &mut tmp_nz,
+                        h,
+                        w,
+                        k,
+                    );
+                    assert_eq!(sparse, dense, "mismatch for {h}x{w} k={k} trial={trial}");
+                    for y in 0..h {
+                        let any = dense[y * w..(y + 1) * w].iter().any(|&v| v != 0);
+                        assert_eq!(row_nz[y] != 0, any, "row_nz mismatch {h}x{w} k={k} y={y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_length_contours_matches_label_reference() {
+        fn ref_extract_contours(
+            m: &[u8],
+            h: usize,
+            w: usize,
+            min_contour_area: f64,
+            max_contour_area: f64,
+            min_dim: i32,
+            max_dim: i32,
+        ) -> Vec<Vec<Point2i>> {
+            fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+                while parent[x] != x {
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
+                }
+                x
+            }
+            fn find_root_const(parent: &[usize], mut x: usize) -> usize {
+                while parent[x] != x {
+                    x = parent[x];
+                }
+                x
+            }
+            let n_px = h * w;
+            let mut labels = vec![0i32; n_px];
+            let mut parent = vec![0usize];
+            let mut stats = vec![CcStat::default()];
+            for y in 0..h {
+                let row_off = y * w;
+                let mut x = 0usize;
+                while x < w {
+                    while x < w && m[row_off + x] == 0 {
+                        x += 1;
+                    }
+                    if x >= w {
+                        break;
+                    }
+                    let x0 = x;
+                    while x < w && m[row_off + x] != 0 {
+                        x += 1;
+                    }
+                    let x1 = x;
+                    let r = stats.len();
+                    parent.push(r);
+                    stats.push(CcStat {
+                        min_x: x0 as i32,
+                        min_y: y as i32,
+                        max_x: (x1 - 1) as i32,
+                        max_y: y as i32,
+                        area: (x1 - x0) as i32,
+                        sx: x0,
+                        sy: y,
+                    });
+                    labels[row_off + x0..row_off + x1].fill(r as i32);
+                    if y > 0 {
+                        let prev_off = (y - 1) * w;
+                        let mut px = x0.saturating_sub(1);
+                        let px_end = (x1 + 1).min(w);
+                        while px < px_end {
+                            let p = labels[prev_off + px] as usize;
+                            if p != 0 {
+                                let mut r1 = find_root(&mut parent, r);
+                                let mut r2 = find_root(&mut parent, p);
+                                if r1 != r2 {
+                                    if r2 < r1 {
+                                        std::mem::swap(&mut r1, &mut r2);
+                                    }
+                                    parent[r2] = r1;
+                                    stats[r1].min_x = stats[r1].min_x.min(stats[r2].min_x);
+                                    stats[r1].max_x = stats[r1].max_x.max(stats[r2].max_x);
+                                    stats[r1].min_y = stats[r1].min_y.min(stats[r2].min_y);
+                                    stats[r1].max_y = stats[r1].max_y.max(stats[r2].max_y);
+                                    stats[r1].area += stats[r2].area;
+                                }
+                                while px + 1 < px_end && labels[prev_off + px + 1] as usize == p {
+                                    px += 1;
+                                }
+                            }
+                            px += 1;
+                        }
+                    }
+                }
+            }
+            let roots: Vec<usize> = (1..stats.len()).filter(|&r| parent[r] == r).collect();
+            if roots.is_empty() {
+                return Vec::new();
+            }
+            let mut survivors = Vec::new();
+            let mut min_cand_bw = i32::MAX;
+            let mut min_cand_bh = i32::MAX;
+            for &root_id in &roots {
+                let st = stats[root_id];
+                let bw = st.max_x - st.min_x + 1;
+                let bh = st.max_y - st.min_y + 1;
+                if bw < min_dim || bw > max_dim || bh < min_dim || bh > max_dim {
+                    continue;
+                }
+                if (bw as f64 * bh as f64) < min_contour_area {
+                    continue;
+                }
+                let max_px_upper = max_contour_area * 2.0 + 2.0 * (bw + bh) as f64 + 64.0;
+                if (st.area as f64) > max_px_upper {
+                    continue;
+                }
+                min_cand_bw = min_cand_bw.min(bw);
+                min_cand_bh = min_cand_bh.min(bh);
+                survivors.push(root_id);
+            }
+            if survivors.is_empty() {
+                return Vec::new();
+            }
+            let enclosers: Vec<usize> = if roots.len() > 1 {
+                roots
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let st = stats[id];
+                        (st.max_x - st.min_x + 1) >= min_cand_bw + 2
+                            && (st.max_y - st.min_y + 1) >= min_cand_bh + 2
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut ext_bg = vec![0u8; n_px];
+            let mut ext_bg_ready = false;
+            const CW8: [(isize, isize); 8] = [
+                (-1, 0),
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (1, 0),
+                (1, 1),
+                (0, 1),
+                (-1, 1),
+            ];
+            let mut contours = Vec::new();
+            for &root_id in &survivors {
+                let st = stats[root_id];
+                let bw = st.max_x - st.min_x + 1;
+                let bh = st.max_y - st.min_y + 1;
+                if !enclosers.is_empty()
+                    && enclosers.iter().any(|&other_id| {
+                        if other_id == root_id {
+                            return false;
+                        }
+                        let other = stats[other_id];
+                        other.min_x < st.min_x
+                            && other.min_y < st.min_y
+                            && other.max_x > st.max_x
+                            && other.max_y > st.max_y
+                    })
+                {
+                    if !ext_bg_ready {
+                        let mut stk = Vec::new();
+                        for x in 0..w {
+                            if labels[x] == 0 {
+                                stk.push((x, 0));
+                            }
+                            if labels[(h - 1) * w + x] == 0 {
+                                stk.push((x, h - 1));
+                            }
+                        }
+                        for y in 0..h {
+                            if labels[y * w] == 0 {
+                                stk.push((0, y));
+                            }
+                            if labels[y * w + (w - 1)] == 0 {
+                                stk.push((w - 1, y));
+                            }
+                        }
+                        while let Some((qx, qy)) = stk.pop() {
+                            if ext_bg[qy * w + qx] != 0 || labels[qy * w + qx] != 0 {
+                                continue;
+                            }
+                            let mut lx = qx;
+                            while lx > 0 && labels[qy * w + lx - 1] == 0 {
+                                lx -= 1;
+                            }
+                            let mut rx = qx;
+                            while rx + 1 < w && labels[qy * w + rx + 1] == 0 {
+                                rx += 1;
+                            }
+                            ext_bg[qy * w + lx..=qy * w + rx].fill(1);
+                            for ny in [qy.checked_sub(1), (qy + 1 < h).then_some(qy + 1)]
+                                .into_iter()
+                                .flatten()
+                            {
+                                for x in lx..=rx {
+                                    if labels[ny * w + x] == 0 && ext_bg[ny * w + x] == 0 {
+                                        stk.push((x, ny));
+                                    }
+                                }
+                            }
+                        }
+                        ext_bg_ready = true;
+                    }
+                    if st.sx > 0 && ext_bg[st.sy * w + (st.sx - 1)] == 0 {
+                        continue;
+                    }
+                }
+                let sx = st.sx as isize;
+                let sy = st.sy as isize;
+                let mut pts = Vec::new();
+                pts.push(Point2i {
+                    x: st.sx as i32,
+                    y: st.sy as i32,
+                });
+                let mut cx = sx;
+                let mut cy = sy;
+                let mut start_dir = 0usize;
+                let mut first_next = None;
+                let max_steps = ((bw as usize * bh as usize) * 4).max(64);
+                for _ in 0..max_steps {
+                    let mut found = None;
+                    for step in 0..8 {
+                        let d = (start_dir + step) % 8;
+                        let nx = cx + CW8[d].0;
+                        let ny = cy + CW8[d].1;
+                        if nx >= st.min_x as isize
+                            && nx <= st.max_x as isize
+                            && ny >= st.min_y as isize
+                            && ny <= st.max_y as isize
+                        {
+                            let nl = labels[ny as usize * w + nx as usize] as usize;
+                            if nl != 0 && find_root_const(&parent, nl) == root_id {
+                                found = Some((nx, ny, d));
+                                break;
+                            }
+                        }
+                    }
+                    let Some((nx, ny, hit_dir)) = found else {
+                        break;
+                    };
+                    if let Some((fnx, fny)) = first_next {
+                        if cx == sx && cy == sy && nx == fnx && ny == fny {
+                            break;
+                        }
+                    } else {
+                        first_next = Some((nx, ny));
+                    }
+                    if (!(nx == sx && ny == sy) || pts.len() == 1)
+                        && !(nx == sx && ny == sy && first_next.is_some())
+                    {
+                        pts.push(Point2i {
+                            x: nx as i32,
+                            y: ny as i32,
+                        });
+                    }
+                    cx = nx;
+                    cy = ny;
+                    start_dir = (hit_dir + 5) % 8;
+                }
+                if pts.len() > 1 && pts.last() == pts.first() {
+                    pts.pop();
+                }
+                let final_pts = compress_chain_simple_local(&pts);
+                if !final_pts.is_empty() {
+                    contours.push(final_pts);
+                }
+            }
+            contours
+        }
+
+        // Case 1: Concentric nested boxes + C-shape pocket + huge outer frame fallback (> n_px/4)
+        let (h, w) = (64usize, 80usize);
+        let mut mask = vec![0u8; h * w];
+        // Giant frame border [1..62, 1..78] (enclosed bbox > n_px/4)
+        for x in 1..78 {
+            mask[w + x] = 255;
+            mask[61 * w + x] = 255;
+        }
+        for y in 1..62 {
+            mask[y * w + 1] = 255;
+            mask[y * w + 77] = 255;
+        }
+        // Small outer C-shape with gap on right [6..20, 6..20] enclosing a tiny square inside [10..15, 10..15]
+        for x in 6..20 {
+            mask[6 * w + x] = 255;
+            mask[19 * w + x] = 255;
+        }
+        for y in 6..20 {
+            mask[y * w + 6] = 255;
+        }
+        for y in 10..15 {
+            for x in 10..15 {
+                mask[y * w + x] = 255;
+            }
+        }
+        // Closed medium ring [6..26, 30..50] enclosing a small square [12..17, 36..41]
+        for x in 30..50 {
+            mask[6 * w + x] = 255;
+            mask[25 * w + x] = 255;
+        }
+        for y in 6..26 {
+            mask[y * w + 30] = 255;
+            mask[y * w + 49] = 255;
+        }
+        for y in 12..17 {
+            for x in 36..41 {
+                mask[y * w + x] = 255;
+            }
+        }
+
+        assert_eq!(
+            extract_filtered_contours_external_slice(&mask, h, w, 4.0, 4000.0, 1, 80),
+            ref_extract_contours(&mask, h, w, 4.0, 4000.0, 1, 80)
+        );
+        // Same C-shape + closed ring without the giant frame (triggers local_vis hole check)
+        for x in 1..78 {
+            mask[w + x] = 0;
+            mask[61 * w + x] = 0;
+        }
+        for y in 1..62 {
+            mask[y * w + 1] = 0;
+            mask[y * w + 77] = 0;
+        }
+        assert_eq!(
+            extract_filtered_contours_external_slice(&mask, h, w, 4.0, 1000.0, 1, 80),
+            ref_extract_contours(&mask, h, w, 4.0, 1000.0, 1, 80)
+        );
+
+        // 50 randomized sparse & dense masks
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for trial in 0..50usize {
+            let rh = 30 + (trial % 25);
+            let rw = 35 + ((trial * 7) % 30);
+            let mut m = vec![0u8; rh * rw];
+            let mut row_nz = vec![0u8; rh];
+            for y in 0..rh {
+                if trial % 4 == 0 && y % 3 == 0 {
+                    continue;
+                }
+                let mut nz = 0u8;
+                for x in 0..rw {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    if (seed % 100) < (25 + (trial % 45) as u64) {
+                        m[y * rw + x] = 255;
+                        nz = 1;
+                    }
+                }
+                row_nz[y] = nz;
+            }
+            let r = ref_extract_contours(&m, rh, rw, 3.0, 400.0, 1, 30);
+            let a = extract_filtered_contours_external_slice(&m, rh, rw, 3.0, 400.0, 1, 30);
+            let b = extract_filtered_contours_external_slice_sparse(
+                &m,
+                Some(&row_nz),
+                rh,
+                rw,
+                3.0,
+                400.0,
+                1,
+                30,
+            );
+            assert_eq!(a, r, "dense mismatch trial={trial}");
+            assert_eq!(b, r, "sparse mismatch trial={trial}");
+        }
+    }
+
+    #[test]
+    fn fast_match_template_ccoeff_f32_matches_full_fft_bitwise() {
+        fn full_fft_ref(img: ArrayView2<'_, f32>, tpl: ArrayView2<'_, f32>) -> Array2<f32> {
+            let (ih, iw) = img.dim();
+            let (kh, kw) = tpl.dim();
+            let oh = ih - kh + 1;
+            let ow = iw - kw + 1;
+            let n_tpl = (kh * kw) as f64;
+            let sum_i_all: f64 = img.iter().map(|&v| v as f64).sum();
+            let mean_shift = sum_i_all / ((ih * iw) as f64);
+            let t_mean = tpl.iter().map(|&v| v as f64).sum::<f64>() / n_tpl;
+            let mut t_vec = Vec::with_capacity(kh * kw);
+            let mut t_sq_sum = 0.0f64;
+            for y in 0..kh {
+                for x in 0..kw {
+                    let tv = tpl[[y, x]] as f64 - t_mean;
+                    t_sq_sum += tv * tv;
+                    t_vec.push(tv);
+                }
+            }
+            let fh = next_smooth_len_235(ih);
+            let fw = next_smooth_len_235(iw);
+            let stride_int = iw + 1;
+            let mut int_i = vec![0.0f64; (ih + 1) * stride_int];
+            let mut int_i2 = vec![0.0f64; (ih + 1) * stride_int];
+            let mut z = vec![Complex::new(0.0f32, 0.0f32); fh * fw];
+            for y in 0..ih {
+                let mut rs1 = 0.0f64;
+                let mut rs2 = 0.0f64;
+                for x in 0..iw {
+                    let v = img[[y, x]] as f64 - mean_shift;
+                    z[y * fw + x].re = v as f32;
+                    rs1 += v;
+                    rs2 += v * v;
+                    int_i[(y + 1) * stride_int + (x + 1)] = int_i[y * stride_int + (x + 1)] + rs1;
+                    int_i2[(y + 1) * stride_int + (x + 1)] = int_i2[y * stride_int + (x + 1)] + rs2;
+                }
+            }
+            for y in 0..kh {
+                for x in 0..kw {
+                    z[y * fw + x].im = t_vec[y * kw + x] as f32;
+                }
+            }
+            let (rf, cf, ri, ci) = LOCATOR_FFT_PLANNER.with(|c| {
+                let mut p = c.borrow_mut();
+                (
+                    p.plan_fft_forward(fw),
+                    p.plan_fft_forward(fh),
+                    p.plan_fft_inverse(fw),
+                    p.plan_fft_inverse(fh),
+                )
+            });
+            let sl = rf
+                .get_inplace_scratch_len()
+                .max(cf.get_inplace_scratch_len())
+                .max(ri.get_inplace_scratch_len())
+                .max(ci.get_inplace_scratch_len());
+            let mut scratch = vec![Complex::new(0.0f32, 0.0f32); sl];
+            let mut tmp = vec![Complex::new(0.0f32, 0.0f32); fh * fw];
+            for r in 0..fh {
+                rf.process_with_scratch(&mut z[r * fw..(r + 1) * fw], &mut scratch);
+            }
+            transpose_c32_blocked(&z, &mut tmp, fh, fw);
+            for c in 0..fw {
+                cf.process_with_scratch(&mut tmp[c * fh..(c + 1) * fh], &mut scratch);
+            }
+            transpose_c32_blocked(&tmp, &mut z, fw, fh);
+            for r in 0..fh {
+                let rn = if r == 0 { 0 } else { fh - r };
+                for c in 0..fw {
+                    let cn = if c == 0 { 0 } else { fw - c };
+                    let f = z[r * fw + c];
+                    let fn_ = z[rn * fw + cn].conj();
+                    let fi = Complex::new(0.5 * (f.re + fn_.re), 0.5 * (f.im + fn_.im));
+                    let fkc = Complex::new(0.5 * (f.im - fn_.im), 0.5 * (f.re - fn_.re));
+                    tmp[r * fw + c] = fi * fkc;
+                }
+            }
+            for r in 0..fh {
+                ri.process_with_scratch(&mut tmp[r * fw..(r + 1) * fw], &mut scratch);
+            }
+            transpose_c32_blocked(&tmp, &mut z, fh, fw);
+            for c in 0..fw {
+                ci.process_with_scratch(&mut z[c * fh..(c + 1) * fh], &mut scratch);
+            }
+            let norm = 1.0 / ((fh * fw) as f64);
+            let mut out = Array2::<f32>::zeros((oh, ow));
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let s1 = int_i[(oy + kh) * stride_int + (ox + kw)]
+                        - int_i[oy * stride_int + (ox + kw)]
+                        - int_i[(oy + kh) * stride_int + ox]
+                        + int_i[oy * stride_int + ox];
+                    let s2 = int_i2[(oy + kh) * stride_int + (ox + kw)]
+                        - int_i2[oy * stride_int + (ox + kw)]
+                        - int_i2[(oy + kh) * stride_int + ox]
+                        + int_i2[oy * stride_int + ox];
+                    let dot = z[ox * fh + oy].re as f64 * norm;
+                    let var_i = (s2 - (s1 * s1) / n_tpl).max(0.0);
+                    let denom = (var_i * t_sq_sum).sqrt();
+                    let val = if denom <= 1e-12 || var_i <= 1e-12 * n_tpl {
+                        0.0
+                    } else {
+                        (dot / denom).clamp(-1.0, 1.0)
+                    };
+                    out[[oy, ox]] = if val.is_finite() { val as f32 } else { 0.0 };
+                }
+            }
+            out
+        }
+
+        let (ih, iw, kh, kw) = (160usize, 220usize, 136usize, 196usize);
+        let mut seed = 0x55AA_33CC_7711_99EEu64;
+        let img = Array2::from_shape_fn((ih, iw), |_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 32) % 256) as f32
+        });
+        let tpl = Array2::from_shape_fn((kh, kw), |_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 32) % 256) as f32
+        });
+        // Run twice to also verify scratch reuse has zero stale state
+        for _ in 0..2 {
+            let opt = fast_match_template_ccoeff_f32(img.view(), tpl.view()).unwrap();
+            let r = full_fft_ref(img.view(), tpl.view());
+            assert_eq!(opt.dim(), r.dim());
+            for (a, b) in opt.iter().zip(r.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn mask_bright_cave_sobel_matches_reference() {
+        fn ref_mask(q_gray: ArrayView2<'_, u8>, qg: &mut Array2<f32>) -> (f64, Vec<u8>) {
+            let (h, w) = q_gray.dim();
+            let n_total = h * w;
+            if n_total == 0 {
+                return (0.0, Vec::new());
+            }
+            let mut vals: Vec<u8> = q_gray.iter().copied().collect();
+            let p20_idx = vals.len() / 5;
+            let (_, p20, _) = vals.select_nth_unstable(p20_idx);
+            let thr = ((*p20 as f64) + 40.0).clamp(95.0, 130.0).round_ties_even() as u8;
+            let mut keep = vec![0u8; n_total];
+            for y in 0..h {
+                for x in 0..w {
+                    if q_gray[[y, x]] < thr {
+                        keep[y * w + x] = 1;
+                    }
+                }
+            }
+            let rad = if h.min(w) >= 100 { 2 } else { 1 };
+            let mut eroded = vec![0u8; n_total];
+            let mut kept = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let mut all_one = true;
+                    'n: for ny in y.saturating_sub(rad)..(y + rad + 1).min(h) {
+                        for nx in x.saturating_sub(rad)..(x + rad + 1).min(w) {
+                            if keep[ny * w + nx] == 0 {
+                                all_one = false;
+                                break 'n;
+                            }
+                        }
+                    }
+                    if all_one {
+                        eroded[y * w + x] = 1;
+                        kept += 1;
+                    }
+                }
+            }
+            let kept_frac = kept as f64 / n_total as f64;
+            if kept * 4 < n_total {
+                return (kept_frac, eroded);
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    if eroded[y * w + x] == 0 {
+                        qg[[y, x]] = 0.0;
+                    }
+                }
+            }
+            (kept_frac, eroded)
+        }
+
+        let mut seed = 0xCAFE_BABE_1122_3344u64;
+        for &(h, w) in &[(1, 1), (2, 3), (4, 4), (5, 5), (80, 90), (120, 140), (102, 3)] {
+            let g = Array2::from_shape_fn((h, w), |_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 40) % 210) as u8
+            });
+            let mut qg_opt = Array2::from_shape_fn((h, w), |(y, x)| (y * 13 + x * 7 + 1) as f32);
+            let mut qg_ref = qg_opt.clone();
+            let (f_opt, m_opt) = mask_bright_cave_sobel_with_mask(g.view(), &mut qg_opt);
+            let (f_ref, m_ref) = ref_mask(g.view(), &mut qg_ref);
+            assert_eq!(f_opt.to_bits(), f_ref.to_bits(), "frac mismatch {h}x{w}");
+            assert_eq!(m_opt, m_ref, "mask mismatch {h}x{w}");
+            for (a, b) in qg_opt.iter().zip(qg_ref.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "qg mismatch {h}x{w}");
+            }
+        }
     }
 }
