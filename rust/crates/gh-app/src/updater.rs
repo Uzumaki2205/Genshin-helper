@@ -25,9 +25,9 @@ use gh_net::hoyolab_sync::{
     HoyolabSyncClient, StartupUpdateOutcome, check_and_apply_startup_update,
 };
 use gh_net::update_check::{
-    DEFAULT_GITHUB_REPO, UpdateCheckClient, UpdateCheckConfig, UpdateCheckResult,
-    VerifiedInstaller, cleanup_stale_update_files, is_newer_version, is_safe_installer_filename,
-    verify_file_sha256,
+    ConditionalUpdateCheck, DEFAULT_GITHUB_REPO, UpdateCheckClient, UpdateCheckConfig,
+    UpdateCheckResult, VerifiedInstaller, cleanup_stale_update_files, is_newer_version,
+    is_safe_installer_filename, sha256_hex_ct_eq, verify_file_sha256,
 };
 use gh_win32::authenticode::verify_installer_against_current_exe;
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,13 @@ pub enum InstallTrigger {
     OnExit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedReleaseMeta {
+    repo_scope: String,
+    etag: String,
+    release: UpdateCheckResult,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedUpdaterState {
     #[serde(default)]
@@ -95,6 +102,8 @@ struct PersistedUpdaterState {
     pending_install_version: Option<String>,
     #[serde(default)]
     failed_attempts: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_release: Option<CachedReleaseMeta>,
 }
 
 impl PersistedUpdaterState {
@@ -148,10 +157,39 @@ impl MapDataUpdateState {
     }
 }
 
+type ShaCacheKey = (String, String, u64, String, Option<String>);
+
+fn sha_cache_key_parts(
+    latest_version: &str,
+    asset: &gh_net::update_check::ReleaseAsset,
+    sums_url: &str,
+) -> ShaCacheKey {
+    (
+        latest_version.to_owned(),
+        asset.name.clone(),
+        asset.size,
+        sums_url.to_owned(),
+        asset.digest_sha256.clone(),
+    )
+}
+
+fn sha_cache_key(res: &UpdateCheckResult) -> Option<ShaCacheKey> {
+    let asset = res.installer_asset.as_ref()?;
+    let sums_url = res.checksum_asset_url.as_deref()?;
+    Some(sha_cache_key_parts(&res.latest_version, asset, sums_url))
+}
+
 #[derive(Debug, Clone)]
 struct UpdaterInner {
     phase: UpdatePhase,
     latest_check: Option<UpdateCheckResult>,
+    /// True when `latest_check` was rehydrated from user-writable `updater_state.json` after HTTP 304.
+    /// EoP trust boundary: `%LOCALAPPDATA%\GenshinHelper\updates\updater_state.json` is user-writable
+    /// while `GenshinHelper.exe` may run elevated from `Program Files`, so disk-cached metadata MUST
+    /// NEVER be trusted for `expected_sha256`, download URLs, or local installer verification.
+    latest_check_from_disk_cache: bool,
+    /// Process-memory SHA-256 cache populated strictly from live HTTPS `SHA256SUMS.txt` fetches.
+    session_sha_cache: BTreeMap<ShaCacheKey, String>,
     downloaded_bytes: u64,
     total_bytes: u64,
     verified_installer: Option<VerifiedInstaller>,
@@ -168,6 +206,8 @@ impl Default for UpdaterInner {
         Self {
             phase: UpdatePhase::Idle,
             latest_check: None,
+            latest_check_from_disk_cache: false,
+            session_sha_cache: BTreeMap::new(),
             downloaded_bytes: 0,
             total_bytes: 0,
             verified_installer: None,
@@ -183,6 +223,7 @@ impl Default for UpdaterInner {
 
 pub struct AppUpdater {
     inner: Mutex<UpdaterInner>,
+    persist_lock: Mutex<()>,
     #[cfg(test)]
     phase_cv: std::sync::Condvar,
     download_cancel: Arc<AtomicBool>,
@@ -216,6 +257,7 @@ impl AppUpdater {
     pub fn with_config(client_config: UpdateCheckConfig, current_version: String) -> Self {
         Self {
             inner: Mutex::new(UpdaterInner::default()),
+            persist_lock: Mutex::new(()),
             #[cfg(test)]
             phase_cv: std::sync::Condvar::new(),
             download_cancel: Arc::new(AtomicBool::new(false)),
@@ -281,53 +323,58 @@ impl AppUpdater {
     /// - Detects failed/aborted previous install attempt (`pending_install_version > current_version`)
     ///   and increments its failure counter to guarantee zero crash-loops.
     pub fn reconcile_startup_state(&self, updates_dir: &Path) -> Option<String> {
-        let mut persisted = PersistedUpdaterState::load_from(updates_dir);
         let cur = self.current_version.trim_start_matches(['v', 'V']).to_owned();
         let mut upgraded_from: Option<String> = None;
+        let failed_attempts = {
+            let _pg = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut persisted = PersistedUpdaterState::load_from(updates_dir);
 
-        if !persisted.last_launched_version.is_empty()
-            && is_newer_version(&persisted.last_launched_version, &cur)
-        {
-            upgraded_from = Some(
-                persisted
-                    .last_launched_version
-                    .trim_start_matches(['v', 'V'])
-                    .to_owned(),
-            );
-            persisted.pending_install_version = None;
-            persisted.failed_attempts.remove(&cur);
-            persisted.last_launched_version = cur.clone();
-            persisted.save_to(updates_dir);
-            let _ = cleanup_stale_update_files(updates_dir, None);
-        } else {
-            let mut dirty = false;
-            if let Some(pending) = persisted.pending_install_version.take() {
-                let pend_clean = pending.trim_start_matches(['v', 'V']).to_owned();
-                if is_newer_version(&cur, &pend_clean) {
-                    let count = persisted.failed_attempts.entry(pend_clean).or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-                dirty = true;
-            }
-            if persisted.last_launched_version != cur {
+            if !persisted.last_launched_version.is_empty()
+                && is_newer_version(&persisted.last_launched_version, &cur)
+            {
+                upgraded_from = Some(
+                    persisted
+                        .last_launched_version
+                        .trim_start_matches(['v', 'V'])
+                        .to_owned(),
+                );
+                persisted.pending_install_version = None;
+                persisted.failed_attempts.remove(&cur);
                 persisted.last_launched_version = cur.clone();
-                dirty = true;
-            }
-            if dirty {
                 persisted.save_to(updates_dir);
+                let _ = cleanup_stale_update_files(updates_dir, None);
+            } else {
+                let mut dirty = false;
+                if let Some(pending) = persisted.pending_install_version.take() {
+                    let pend_clean = pending.trim_start_matches(['v', 'V']).to_owned();
+                    if is_newer_version(&cur, &pend_clean) {
+                        let count = persisted.failed_attempts.entry(pend_clean).or_insert(0);
+                        *count = count.saturating_add(1);
+                    }
+                    dirty = true;
+                }
+                if persisted.last_launched_version != cur {
+                    persisted.last_launched_version = cur.clone();
+                    dirty = true;
+                }
+                if dirty {
+                    persisted.save_to(updates_dir);
+                }
+                cleanup_non_newer_installers(updates_dir, &cur);
             }
-            cleanup_non_newer_installers(updates_dir, &cur);
-        }
+            persisted.failed_attempts
+        };
 
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.just_updated_from = upgraded_from.clone();
-            g.failed_attempts = persisted.failed_attempts;
+            g.failed_attempts = failed_attempts;
         }
         upgraded_from
     }
 
     fn record_install_attempt_on_disk(&self, updates_dir: &Path, target_version: &str) {
+        let _pg = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut persisted = PersistedUpdaterState::load_from(updates_dir);
         let cur = self.current_version.trim_start_matches(['v', 'V']).to_owned();
         if persisted.last_launched_version.is_empty() {
@@ -338,6 +385,66 @@ impl AppUpdater {
                 .trim_start_matches(['v', 'V'])
                 .to_owned(),
         );
+        persisted.save_to(updates_dir);
+    }
+
+    fn repo_scope_key(&self) -> String {
+        format!(
+            "{}|{}",
+            self.client_config.api_base_url.trim_end_matches('/'),
+            self.client_config.repo.trim()
+        )
+    }
+
+    /// Loads persisted ETag + release metadata only if it matches the active repo/API scope and
+    /// passes all structural/allowlist invariants. `expected_sha256` is always ignored/cleared.
+    fn load_valid_cached_release(
+        &self,
+        updates_dir: &Path,
+        client: &UpdateCheckClient,
+    ) -> Option<CachedReleaseMeta> {
+        let scope = self.repo_scope_key();
+        let persisted = {
+            let _pg = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            PersistedUpdaterState::load_from(updates_dir)
+        };
+        let cached = persisted.cached_release?;
+        let etag_trim = cached.etag.trim();
+        let etag_valid = !etag_trim.is_empty()
+            && etag_trim.len() <= 256
+            && etag_trim.bytes().all(|b| (0x20..=0x7e).contains(&b));
+        if cached.repo_scope != scope
+            || !etag_valid
+            || !client.is_valid_cached_result(&cached.release)
+        {
+            return None;
+        }
+        Some(cached)
+    }
+
+    /// Persists the GitHub release `ETag` and metadata (never persisting `expected_sha256`) so
+    /// subsequent startups can issue lightweight `If-None-Match` checks.
+    fn save_cached_release_on_disk(
+        &self,
+        updates_dir: &Path,
+        etag: &str,
+        result: &UpdateCheckResult,
+    ) {
+        let etag_clean = etag.trim();
+        if etag_clean.is_empty() {
+            return;
+        }
+        let mut sanitized = result.clone();
+        sanitized.expected_sha256 = None;
+        let scope = self.repo_scope_key();
+
+        let _pg = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut persisted = PersistedUpdaterState::load_from(updates_dir);
+        persisted.cached_release = Some(CachedReleaseMeta {
+            repo_scope: scope,
+            etag: etag_clean.to_owned(),
+            release: sanitized,
+        });
         persisted.save_to(updates_dir);
     }
 
@@ -845,11 +952,137 @@ impl AppState {
 
         let client = self.updater.client();
         let cur_ver = self.updater.current_version().to_owned();
-        match client.check_latest(&cur_ver) {
-            Ok(res) => {
+        let updates_dir = self.paths.updates_dir();
+        let valid_cached = self.updater.load_valid_cached_release(&updates_dir, &client);
+        let cached_etag = valid_cached.as_ref().map(|c| c.etag.as_str());
+
+        let outcome = client.check_latest_if_modified(&cur_ver, cached_etag);
+        match outcome {
+            Ok(cond) => {
+                let (mut res, mut from_disk_cache) = match cond {
+                    ConditionalUpdateCheck::NotModified => {
+                        let Some(cached) = valid_cached else {
+                            let err = "unexpected 304 Not Modified without cached metadata".to_owned();
+                            let mut g =
+                                self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            g.phase = if manual {
+                                UpdatePhase::Error
+                            } else {
+                                UpdatePhase::Idle
+                            };
+                            if manual {
+                                g.last_error = Some(err.clone());
+                            }
+                            g.checked_at = Some(unix_now_secs());
+                            drop(g);
+                            self.updater.notify_state_change();
+                            self.broadcast_app_update_state();
+                            return Err(err);
+                        };
+                        let mut rehydrated = cached.release;
+                        rehydrated.current_version = cur_ver.trim().to_owned();
+                        rehydrated.has_update =
+                            is_newer_version(&cur_ver, &rehydrated.latest_version);
+                        rehydrated.expected_sha256 = None;
+                        rehydrated.checksum_verified_present = rehydrated.installer_asset.is_some()
+                            && rehydrated.checksum_asset_url.is_some();
+                        (rehydrated, true)
+                    }
+                    ConditionalUpdateCheck::Modified { result, etag } => {
+                        if let Some(ref etag_val) = etag {
+                            self.updater.save_cached_release_on_disk(
+                                &updates_dir,
+                                etag_val,
+                                &result,
+                            );
+                        }
+                        (*result, false)
+                    }
+                };
+
+                // EoP guard: never verify a staged installer on disk against disk-cached metadata
+                // from user-writable `%LOCALAPPDATA%`; force an unconditional HTTPS refresh first.
+                if from_disk_cache
+                    && res.has_update
+                    && res.installer_asset.as_ref().is_some_and(|a| {
+                        is_safe_installer_filename(&a.name) && updates_dir.join(&a.name).is_file()
+                    })
+                {
+                    match client.check_latest_if_modified(&cur_ver, None) {
+                        Ok(ConditionalUpdateCheck::Modified { result, etag }) => {
+                            if let Some(ref etag_val) = etag {
+                                self.updater.save_cached_release_on_disk(
+                                    &updates_dir,
+                                    etag_val,
+                                    &result,
+                                );
+                            }
+                            res = *result;
+                            from_disk_cache = false;
+                        }
+                        Ok(ConditionalUpdateCheck::NotModified) => {}
+                        Err(err) => {
+                            tracing::debug!(
+                                "[AppUpdater] Unconditional HTTPS refresh for staged installer failed: {err}"
+                            );
+                        }
+                    }
+                }
+
+                // Lazily resolve SHA-256 only from process-memory cache or when a staged setup .exe
+                // already exists on disk (never during normal startup / notify-only checks).
+                if res.has_update
+                    && !from_disk_cache
+                    && let Some(cache_key) = sha_cache_key(&res)
+                {
+                    let cached_sha = self
+                        .updater
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .session_sha_cache
+                        .get(&cache_key)
+                        .cloned();
+                    if let Some(sha) = cached_sha {
+                        res.expected_sha256 = Some(sha);
+                    } else if let (Some(asset), Some(sums_url)) = (
+                        res.installer_asset.as_ref(),
+                        res.checksum_asset_url.as_deref(),
+                    ) && is_safe_installer_filename(&asset.name)
+                        && updates_dir.join(&asset.name).is_file()
+                    {
+                        match client.fetch_installer_sha256(
+                            sums_url,
+                            &asset.name,
+                            asset.digest_sha256.as_deref(),
+                        ) {
+                            Ok(Some(sha)) => {
+                                self.updater
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .session_sha_cache
+                                    .insert(cache_key, sha.clone());
+                                res.expected_sha256 = Some(sha);
+                            }
+                            Ok(None) => {
+                                res.checksum_verified_present = false;
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    "[AppUpdater] Deferred SHA256SUMS check for staged installer failed: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+
                 let latest = res.latest_version.trim_start_matches(['v', 'V']).to_owned();
-                let updates_dir = self.paths.updates_dir();
-                let cached_verified = find_cached_verified_installer(&res, &updates_dir);
+                let cached_verified = if !from_disk_cache {
+                    find_cached_verified_installer(&res, &updates_dir)
+                } else {
+                    None
+                };
                 let next_phase = if !res.has_update {
                     UpdatePhase::UpToDate
                 } else if cached_verified.is_some() {
@@ -865,6 +1098,7 @@ impl AppState {
                     g.downloaded_bytes = cached_verified.as_ref().map_or(0, |v| v.size_bytes);
                     g.verified_installer = cached_verified;
                     g.latest_check = Some(res.clone());
+                    g.latest_check_from_disk_cache = from_disk_cache;
                     g.last_error = None;
                     g.checked_at = Some(unix_now_secs());
                 }
@@ -995,7 +1229,15 @@ impl AppState {
         show_toasts: bool,
         notify_when_ready: bool,
     ) -> CoreResult<Value> {
-        let (installer, expected_sha256, latest_ver, already_ready) = {
+        let (
+            mut installer,
+            mut expected_sha256,
+            mut checksum_asset_url,
+            mut latest_tag,
+            mut latest_ver,
+            from_disk_cache,
+            already_ready,
+        ) = {
             let mut g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(
                 g.phase,
@@ -1019,18 +1261,24 @@ impl AppState {
                     "Release does not include a Windows Setup installer asset.".to_owned(),
                 ));
             };
-            let Some(sha) = check.expected_sha256.clone() else {
+            if check.expected_sha256.is_none() && check.checksum_asset_url.is_none() {
                 return Err(CoreError::InvalidArgument(
                     "Release is missing SHA256SUMS.txt digest; refusing unverified download (open GitHub Releases manually).".to_owned(),
                 ));
-            };
+            }
 
-            let ready = g.verified_installer.clone().filter(|v| {
-                v.sha256.eq_ignore_ascii_case(&sha)
-                    && v.path.is_file()
-                    && verify_file_sha256(&v.path, &sha).unwrap_or(false)
-                    && verify_installer_against_current_exe(&v.path).is_ok()
-            });
+            let ready = if !g.latest_check_from_disk_cache
+                && let Some(ref sha) = check.expected_sha256
+            {
+                g.verified_installer.clone().filter(|v| {
+                    v.sha256.eq_ignore_ascii_case(sha)
+                        && v.path.is_file()
+                        && verify_file_sha256(&v.path, sha).unwrap_or(false)
+                        && verify_installer_against_current_exe(&v.path).is_ok()
+                })
+            } else {
+                None
+            };
             if ready.is_none() {
                 g.phase = UpdatePhase::Downloading;
                 g.downloaded_bytes = 0;
@@ -1038,10 +1286,15 @@ impl AppState {
                 g.last_error = None;
                 g.verified_installer = None;
             }
+            let tag = check.latest_version.clone();
+            let ver = tag.trim_start_matches(['v', 'V']).to_owned();
             (
                 asset,
-                sha,
-                check.latest_version.trim_start_matches(['v', 'V']).to_owned(),
+                check.expected_sha256,
+                check.checksum_asset_url,
+                tag,
+                ver,
+                g.latest_check_from_disk_cache,
                 ready,
             )
         };
@@ -1081,14 +1334,188 @@ impl AppState {
         let _ = std::thread::Builder::new()
             .name("gh-app-update-dl".to_owned())
             .spawn(move || {
-                let st_prog = Arc::clone(&st);
-                let mut last_emit = Instant::now()
-                    .checked_sub(Duration::from_secs(1))
-                    .unwrap_or_else(Instant::now);
-                let dl_res = client
-                    .download_verified_installer(
+                enum DownloadStepOutcome {
+                    UpToDate,
+                    Verified(VerifiedInstaller),
+                }
+
+                let cur_ver = st.updater.current_version().to_owned();
+                let dl_res = (|| -> Result<DownloadStepOutcome, String> {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Err("download cancelled".to_owned());
+                    }
+
+                    // EoP guard: if metadata came from user-writable disk cache via HTTP 304,
+                    // refresh unconditionally over HTTPS before fetching SHA256SUMS.txt or .exe.
+                    if from_disk_cache {
+                        let fresh = match client.check_latest_if_modified(&cur_ver, None)? {
+                            ConditionalUpdateCheck::Modified { result, etag } => {
+                                if let Some(ref etag_val) = etag {
+                                    st.updater.save_cached_release_on_disk(
+                                        &updates_dir,
+                                        etag_val,
+                                        &result,
+                                    );
+                                }
+                                *result
+                            }
+                            ConditionalUpdateCheck::NotModified => {
+                                return Err(
+                                    "unexpected 304 Not Modified during unconditional refresh"
+                                        .to_owned(),
+                                );
+                            }
+                        };
+
+                        if !fresh.has_update {
+                            let total_b = fresh.installer_asset.as_ref().map_or(0, |a| a.size);
+                            {
+                                let mut g =
+                                    st.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                g.latest_check = Some(fresh);
+                                g.latest_check_from_disk_cache = false;
+                                g.phase = UpdatePhase::UpToDate;
+                                g.downloaded_bytes = 0;
+                                g.total_bytes = total_b;
+                                g.verified_installer = None;
+                                g.last_error = None;
+                                g.checked_at = Some(unix_now_secs());
+                            }
+                            st.updater.notify_state_change();
+                            st.sync_tray_update_indicator();
+                            st.broadcast_app_update_state();
+                            return Ok(DownloadStepOutcome::UpToDate);
+                        }
+
+                        let fresh_asset = fresh.installer_asset.clone();
+                        let fresh_sums_url = fresh.checksum_asset_url.clone();
+                        let fresh_tag = fresh.latest_version.clone();
+                        let fresh_total = fresh_asset.as_ref().map_or(0, |a| a.size);
+                        {
+                            let mut g =
+                                st.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            g.latest_check = Some(fresh);
+                            g.latest_check_from_disk_cache = false;
+                            g.total_bytes = fresh_total;
+                        }
+                        st.broadcast_app_update_state();
+
+                        let Some(fresh_asset) = fresh_asset else {
+                            return Err(
+                                "Release does not include a Windows Setup installer asset."
+                                    .to_owned(),
+                            );
+                        };
+                        let Some(fresh_sums_url) = fresh_sums_url else {
+                            return Err(
+                                "Release is missing SHA256SUMS.txt digest; refusing unverified download (open GitHub Releases manually).".to_owned(),
+                            );
+                        };
+                        installer = fresh_asset;
+                        checksum_asset_url = Some(fresh_sums_url);
+                        latest_tag = fresh_tag;
+                        latest_ver = latest_tag.trim_start_matches(['v', 'V']).to_owned();
+                        expected_sha256 = None;
+                    }
+
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Err("download cancelled".to_owned());
+                    }
+
+                    let resolved_sha = match expected_sha256 {
+                        Some(sha) => {
+                            if let Some(ref api_digest) = installer.digest_sha256
+                                && !sha256_hex_ct_eq(&sha, api_digest)
+                            {
+                                return Err(
+                                    "SHA-256 mismatch between SHA256SUMS.txt and GitHub release asset metadata"
+                                        .to_owned(),
+                                );
+                            }
+                            sha
+                        }
+                        None => {
+                            let Some(ref sums_url) = checksum_asset_url else {
+                                return Err(
+                                    "Release is missing SHA256SUMS.txt digest; refusing unverified download (open GitHub Releases manually).".to_owned(),
+                                );
+                            };
+                            let cache_key = sha_cache_key_parts(&latest_tag, &installer, sums_url);
+                            let cached_sha = st
+                                .updater
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .session_sha_cache
+                                .get(&cache_key)
+                                .cloned();
+                            if let Some(sha) = cached_sha {
+                                if let Some(ref api_digest) = installer.digest_sha256
+                                    && !sha256_hex_ct_eq(&sha, api_digest)
+                                {
+                                    return Err(
+                                        "SHA-256 mismatch between SHA256SUMS.txt and GitHub release asset metadata"
+                                            .to_owned(),
+                                    );
+                                }
+                                let mut g =
+                                    st.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(ref mut cur_check) = g.latest_check
+                                    && cur_check.latest_version == latest_tag
+                                {
+                                    cur_check.expected_sha256 = Some(sha.clone());
+                                    cur_check.checksum_verified_present = true;
+                                }
+                                sha
+                            } else {
+                                match client.fetch_installer_sha256(
+                                    sums_url,
+                                    &installer.name,
+                                    installer.digest_sha256.as_deref(),
+                                )? {
+                                    Some(sha) => {
+                                        let mut g = st
+                                            .updater
+                                            .inner
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        g.session_sha_cache.insert(cache_key, sha.clone());
+                                        if let Some(ref mut cur_check) = g.latest_check
+                                            && cur_check.latest_version == latest_tag
+                                        {
+                                            cur_check.expected_sha256 = Some(sha.clone());
+                                            cur_check.checksum_verified_present = true;
+                                        }
+                                        sha
+                                    }
+                                    None => {
+                                        let mut g = st
+                                            .updater
+                                            .inner
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if let Some(ref mut cur_check) = g.latest_check
+                                            && cur_check.latest_version == latest_tag
+                                        {
+                                            cur_check.checksum_verified_present = false;
+                                        }
+                                        return Err(format!(
+                                            "SHA256SUMS.txt does not contain a checksum entry for {}",
+                                            installer.name
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    let st_prog = Arc::clone(&st);
+                    let mut last_emit = Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now);
+                    let verified = client.download_verified_installer(
                         &installer,
-                        &expected_sha256,
+                        &resolved_sha,
                         &updates_dir,
                         Some(Arc::clone(&cancel_flag)),
                         move |dl, tot| {
@@ -1113,17 +1540,18 @@ impl AppState {
                                 st_prog.broadcast_app_update_state();
                             }
                         },
-                    )
-                    .and_then(|verified| {
-                        if let Err(sig_err) = verify_installer_against_current_exe(&verified.path) {
-                            let _ = std::fs::remove_file(&verified.path);
-                            return Err(format!("Authenticode verification failed: {sig_err}"));
-                        }
-                        Ok(verified)
-                    });
+                    )?;
+
+                    if let Err(sig_err) = verify_installer_against_current_exe(&verified.path) {
+                        let _ = std::fs::remove_file(&verified.path);
+                        return Err(format!("Authenticode verification failed: {sig_err}"));
+                    }
+                    Ok(DownloadStepOutcome::Verified(verified))
+                })();
 
                 match dl_res {
-                    Ok(verified) => {
+                    Ok(DownloadStepOutcome::UpToDate) => {}
+                    Ok(DownloadStepOutcome::Verified(verified)) => {
                         let _ = cleanup_stale_update_files(&updates_dir, Some(&verified.filename));
                         tracing::info!(
                             "[AppUpdater] Verified installer ready: {} (sha256={}, cached={})",
@@ -1679,6 +2107,7 @@ mod tests {
             last_launched_version: "5.7.0".to_owned(),
             pending_install_version: Some("5.8.0".to_owned()),
             failed_attempts: BTreeMap::from([("5.8.0".to_owned(), 1)]),
+            cached_release: None,
         }
         .save_to(&updates_dir);
         std::fs::write(updates_dir.join("GenshinHelper-Setup-v5.8.0.exe"), b"old").unwrap();
@@ -1747,6 +2176,9 @@ mod tests {
         base: String,
         addr: std::net::SocketAddr,
         stop: Arc<AtomicBool>,
+        release_hits: Arc<AtomicUsize>,
+        not_modified_hits: Arc<AtomicUsize>,
+        sha_hits: Arc<AtomicUsize>,
         dl_hits: Arc<AtomicUsize>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
@@ -1767,6 +2199,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock github");
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
+        let etag_val = r#"W/"rel-580""#;
         let release_json = json!({
             "tag_name": "v5.8.0",
             "name": "Genshin-Helper v5.8.0",
@@ -1777,7 +2210,8 @@ mod tests {
                 {
                     "name": setup_name,
                     "browser_download_url": format!("{base}/dl/{setup_name}"),
-                    "size": payload.len() as u64
+                    "size": payload.len() as u64,
+                    "digest": format!("sha256:{good_sha}")
                 },
                 {
                     "name": "SHA256SUMS.txt",
@@ -1789,8 +2223,14 @@ mod tests {
         .to_string();
         let sums_body = format!("{good_sha}  {setup_name}\n");
         let stop = Arc::new(AtomicBool::new(false));
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let not_modified_hits = Arc::new(AtomicUsize::new(0));
+        let sha_hits = Arc::new(AtomicUsize::new(0));
         let dl_hits = Arc::new(AtomicUsize::new(0));
         let stop_bg = Arc::clone(&stop);
+        let release_hits_bg = Arc::clone(&release_hits);
+        let not_modified_hits_bg = Arc::clone(&not_modified_hits);
+        let sha_hits_bg = Arc::clone(&sha_hits);
         let dl_hits_bg = Arc::clone(&dl_hits);
 
         let srv = std::thread::spawn(move || {
@@ -1820,13 +2260,31 @@ mod tests {
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
+                let if_none_match = req_str.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("if-none-match") {
+                        Some(v.trim().to_owned())
+                    } else {
+                        None
+                    }
+                });
                 if path == "/repos/tuanminh26596/Genshin-helper/releases/latest" {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{release_json}",
-                        release_json.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
+                    release_hits_bg.fetch_add(1, Ordering::Release);
+                    if if_none_match.as_deref() == Some(etag_val) {
+                        not_modified_hits_bg.fetch_add(1, Ordering::Release);
+                        let resp = format!(
+                            "HTTP/1.1 304 Not Modified\r\nETag: {etag_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: {etag_val}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{release_json}",
+                            release_json.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
                 } else if path == "/dl/SHA256SUMS.txt" {
+                    sha_hits_bg.fetch_add(1, Ordering::Release);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sums_body}",
                         sums_body.len()
@@ -1849,6 +2307,9 @@ mod tests {
             base,
             addr,
             stop,
+            release_hits,
+            not_modified_hits,
+            sha_hits,
             dl_hits,
             handle: Some(srv),
         }
@@ -1893,6 +2354,7 @@ mod tests {
             state_arc.updater.inner.lock().unwrap().last_error
         );
         assert_eq!(state_arc.updater.phase(), UpdatePhase::ReadyToInstall);
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 1);
         assert_eq!(srv.dl_hits.load(Ordering::Acquire), 1);
 
         let snap = state_arc
@@ -2016,6 +2478,247 @@ mod tests {
         assert_eq!(snap["will_install_on_exit"], false);
         assert!(!state_arc.apply_pending_update_on_exit(true));
         assert!(!state_arc.paths.updates_dir().join(setup_name).exists());
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 0);
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 0);
+
+        srv.stop_and_join().expect("mock server done");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn up_to_date_restarts_use_etag_304_and_never_download_sha256sums() {
+        let payload = build_minimal_pe_exe();
+        let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
+        let srv = spawn_mock_release_server(setup_name, payload);
+        let root = temp_root("etag_304_uptodate");
+
+        {
+            let mut st1 = make_test_state_with_db(&root, None, None, None);
+            let st_mut = Arc::get_mut(&mut st1).expect("unique Arc in test");
+            st_mut.updater = Arc::new(AppUpdater::with_config(
+                UpdateCheckConfig {
+                    api_base_url: srv.base.clone(),
+                    timeout_secs: 15,
+                    ..Default::default()
+                },
+                "5.8.0".to_owned(),
+            ));
+            let res1 = st1.run_app_update_check(false, false).expect("check #1 ok");
+            assert!(!res1.has_update);
+            assert_eq!(res1.expected_sha256, None);
+        }
+
+        assert_eq!(srv.release_hits.load(Ordering::Acquire), 1);
+        assert_eq!(srv.not_modified_hits.load(Ordering::Acquire), 0);
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 0);
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 0);
+
+        {
+            let mut st2 = make_test_state_with_db(&root, None, None, None);
+            let st_mut = Arc::get_mut(&mut st2).expect("unique Arc in test");
+            st_mut.updater = Arc::new(AppUpdater::with_config(
+                UpdateCheckConfig {
+                    api_base_url: srv.base.clone(),
+                    timeout_secs: 15,
+                    ..Default::default()
+                },
+                "5.8.0".to_owned(),
+            ));
+            let res2 = st2.run_app_update_check(false, false).expect("check #2 ok");
+            assert!(!res2.has_update);
+            assert_eq!(res2.expected_sha256, None);
+        }
+
+        assert_eq!(srv.release_hits.load(Ordering::Acquire), 2);
+        assert_eq!(srv.not_modified_hits.load(Ordering::Acquire), 1);
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 0);
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 0);
+
+        srv.stop_and_join().expect("mock server done");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn notify_mode_304_then_manual_download_refreshes_https_and_fetches_sha_once() {
+        let payload = build_minimal_pe_exe();
+        let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
+        let srv = spawn_mock_release_server(setup_name, payload);
+        let root = temp_root("notify_304_manual_dl");
+
+        {
+            let mut st1 = make_test_state_with_db(&root, None, None, None);
+            let st_mut = Arc::get_mut(&mut st1).expect("unique Arc in test");
+            st_mut.updater = Arc::new(AppUpdater::with_config(
+                UpdateCheckConfig {
+                    api_base_url: srv.base.clone(),
+                    timeout_secs: 15,
+                    ..Default::default()
+                },
+                "5.7.0".to_owned(),
+            ));
+            let res1 = st1.run_app_update_check(false, false).expect("check #1 ok");
+            assert!(res1.has_update);
+            assert_eq!(res1.expected_sha256, None);
+        }
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 0);
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 0);
+
+        let mut st2 = make_test_state_with_db(&root, None, None, None);
+        {
+            let st_mut = Arc::get_mut(&mut st2).expect("unique Arc in test");
+            st_mut.updater = Arc::new(AppUpdater::with_config(
+                UpdateCheckConfig {
+                    api_base_url: srv.base.clone(),
+                    timeout_secs: 15,
+                    ..Default::default()
+                },
+                "5.7.0".to_owned(),
+            ));
+        }
+
+        let res2 = st2.run_app_update_check(false, false).expect("check #2 ok");
+        assert!(res2.has_update);
+        assert_eq!(res2.expected_sha256, None);
+        assert_eq!(srv.release_hits.load(Ordering::Acquire), 2);
+        assert_eq!(srv.not_modified_hits.load(Ordering::Acquire), 1);
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 0);
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 0);
+        assert!(st2.updater.inner.lock().unwrap().latest_check_from_disk_cache);
+
+        let _ = st2
+            .start_verified_download(false, false, false)
+            .expect("manual download starts");
+        assert!(
+            st2.updater.wait_for_inner(Duration::from_secs(15), |g| {
+                g.phase == UpdatePhase::ReadyToInstall
+            }),
+            "timed out waiting for ReadyToInstall, phase={:?}, err={:?}",
+            st2.updater.phase(),
+            st2.updater.inner.lock().unwrap().last_error
+        );
+        assert_eq!(srv.release_hits.load(Ordering::Acquire), 3);
+        assert_eq!(srv.not_modified_hits.load(Ordering::Acquire), 1);
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 1);
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 1);
+        assert!(!st2.updater.inner.lock().unwrap().latest_check_from_disk_cache);
+
+        srv.stop_and_join().expect("mock server done");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tampered_disk_cache_cannot_bypass_https_verification() {
+        let payload = build_minimal_pe_exe();
+        let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
+        let srv = spawn_mock_release_server(setup_name, payload);
+        let root = temp_root("tampered_disk_cache");
+
+        let mut state = make_test_state_with_db(&root, None, None, None);
+        {
+            let st_mut = Arc::get_mut(&mut state).expect("unique Arc in test");
+            st_mut.updater = Arc::new(AppUpdater::with_config(
+                UpdateCheckConfig {
+                    api_base_url: srv.base.clone(),
+                    timeout_secs: 15,
+                    ..Default::default()
+                },
+                "5.7.0".to_owned(),
+            ));
+        }
+
+        let updates_dir = state.paths.updates_dir();
+        PersistedUpdaterState {
+            last_launched_version: "5.7.0".to_owned(),
+            pending_install_version: None,
+            failed_attempts: BTreeMap::new(),
+            cached_release: Some(CachedReleaseMeta {
+                repo_scope: state.updater.repo_scope_key(),
+                etag: r#"W/"rel-580""#.to_owned(),
+                release: UpdateCheckResult {
+                    current_version: "5.7.0".to_owned(),
+                    latest_version: "v5.8.0".to_owned(),
+                    has_update: true,
+                    release_url: "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.8.0"
+                        .to_owned(),
+                    release_name: "v5.8.0".to_owned(),
+                    release_notes: String::new(),
+                    published_at: String::new(),
+                    installer_asset: Some(gh_net::update_check::ReleaseAsset {
+                        name: setup_name.to_owned(),
+                        download_url: "https://evil.example.com/GenshinHelper-Setup-v5.8.0.exe"
+                            .to_owned(),
+                        size: 1024,
+                        digest_sha256: None,
+                    }),
+                    checksum_asset_url: Some(
+                        "https://evil.example.com/SHA256SUMS.txt".to_owned(),
+                    ),
+                    expected_sha256: Some("0".repeat(64)),
+                    checksum_verified_present: true,
+                },
+            }),
+        }
+        .save_to(&updates_dir);
+
+        let res = state
+            .run_app_update_check(false, false)
+            .expect("check succeeds via fresh HTTPS 200");
+        assert_eq!(srv.not_modified_hits.load(Ordering::Acquire), 0);
+        assert_eq!(srv.release_hits.load(Ordering::Acquire), 1);
+        assert!(
+            res.installer_asset
+                .as_ref()
+                .unwrap()
+                .download_url
+                .starts_with(&srv.base)
+        );
+        assert_eq!(res.expected_sha256, None);
+
+        srv.stop_and_join().expect("mock server done");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_exe_on_disk_verifies_lazily_and_reuses_session_sha_cache() {
+        let payload = build_minimal_pe_exe();
+        let setup_name = "GenshinHelper-Setup-v5.8.0.exe";
+        let srv = spawn_mock_release_server(setup_name, payload.clone());
+        let root = temp_root("staged_exe_lazy_sha");
+
+        let mut state = make_test_state_with_db(&root, None, None, None);
+        {
+            let st_mut = Arc::get_mut(&mut state).expect("unique Arc in test");
+            st_mut.updater = Arc::new(AppUpdater::with_config(
+                UpdateCheckConfig {
+                    api_base_url: srv.base.clone(),
+                    timeout_secs: 15,
+                    ..Default::default()
+                },
+                "5.7.0".to_owned(),
+            ));
+        }
+
+        let updates_dir = state.paths.updates_dir();
+        std::fs::create_dir_all(&updates_dir).expect("create updates dir");
+        std::fs::write(updates_dir.join(setup_name), &payload).expect("stage setup exe");
+
+        let res1 = state.run_app_update_check(false, false).expect("check #1 ok");
+        assert!(res1.has_update);
+        assert!(res1.expected_sha256.is_some());
+        assert_eq!(state.updater.phase(), UpdatePhase::ReadyToInstall);
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 1);
+        assert_eq!(srv.dl_hits.load(Ordering::Acquire), 0);
+
+        {
+            let mut g = state.updater.inner.lock().unwrap();
+            g.phase = UpdatePhase::Idle;
+            g.verified_installer = None;
+        }
+        let res2 = state.run_app_update_check(false, false).expect("check #2 ok");
+        assert!(res2.has_update);
+        assert!(res2.expected_sha256.is_some());
+        assert_eq!(state.updater.phase(), UpdatePhase::ReadyToInstall);
+        assert_eq!(srv.sha_hits.load(Ordering::Acquire), 1);
         assert_eq!(srv.dl_hits.load(Ordering::Acquire), 0);
 
         srv.stop_and_join().expect("mock server done");
@@ -2058,6 +2761,7 @@ mod tests {
                 release_notes: String::new(),
                 published_at: String::new(),
                 installer_asset: None,
+                checksum_asset_url: None,
                 expected_sha256: Some(expected_sha.clone()),
                 checksum_verified_present: true,
             });

@@ -12,8 +12,10 @@
 //!   unsafe asset filenames, and refuses to commit or launch any installer without a matching
 //!   `SHA256SUMS.txt` digest.
 
-use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
-use reqwest::{Url, redirect};
+use reqwest::header::{
+    ACCEPT, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, USER_AGENT,
+};
+use reqwest::{StatusCode, Url, redirect};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -66,6 +68,45 @@ pub use gh_core::sha256::{Sha256, sha256_bytes, sha256_file, sha256_hex};
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Constant-time case-insensitive comparison of two 64-character hex SHA-256 digests.
+pub fn sha256_hex_ct_eq(a: &str, b: &str) -> bool {
+    let a_trim = a.trim();
+    let b_trim = b.trim();
+    if !is_valid_sha256_hex(a_trim) || !is_valid_sha256_hex(b_trim) {
+        return false;
+    }
+    let a_lower = a_trim.to_ascii_lowercase();
+    let b_lower = b_trim.to_ascii_lowercase();
+    bool::from(a_lower.as_bytes().ct_eq(b_lower.as_bytes()))
+}
+
+fn parse_github_asset_sha256_digest(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let hex_part = match trimmed.split_once(':') {
+        Some((algo, rest)) => {
+            if algo.eq_ignore_ascii_case("sha256") {
+                rest.trim()
+            } else {
+                return None;
+            }
+        }
+        None => trimmed,
+    };
+    if is_valid_sha256_hex(hex_part) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn is_valid_etag_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && HeaderValue::from_str(trimmed).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -253,9 +294,15 @@ pub struct ReleaseAsset {
     pub name: String,
     pub download_url: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_sha256: Option<String>,
 }
 
 /// Result of a check against GitHub Releases.
+///
+/// During metadata checks, `checksum_verified_present` reports whether a trusted `SHA256SUMS.txt`
+/// asset is advertised alongside the installer, while `expected_sha256` stays `None` until
+/// [`UpdateCheckClient::fetch_installer_sha256`] lazily downloads and verifies `SHA256SUMS.txt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub current_version: String,
@@ -269,8 +316,20 @@ pub struct UpdateCheckResult {
     #[serde(default)]
     pub published_at: String,
     pub installer_asset: Option<ReleaseAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_asset_url: Option<String>,
     pub expected_sha256: Option<String>,
     pub checksum_verified_present: bool,
+}
+
+/// Outcome of a conditional (`If-None-Match` / `ETag`) GitHub release metadata check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalUpdateCheck {
+    NotModified,
+    Modified {
+        result: Box<UpdateCheckResult>,
+        etag: Option<String>,
+    },
 }
 
 /// Verified installer binary committed on disk after constant-time SHA-256 verification.
@@ -321,9 +380,14 @@ impl UpdateCheckClient {
         &self.config
     }
 
-    /// Queries `{api_base_url}/repos/{repo}/releases/latest` once and checks whether a newer
-    /// release exists along with its installer asset, release notes, and published `SHA256SUMS.txt` digest.
-    pub fn check_latest(&self, current_version: &str) -> Result<UpdateCheckResult, String> {
+    /// Queries `{api_base_url}/repos/{repo}/releases/latest` conditionally using `if_none_match`
+    /// (`If-None-Match` / `ETag`) and parses release metadata without eagerly downloading
+    /// `SHA256SUMS.txt`.
+    pub fn check_latest_if_modified(
+        &self,
+        current_version: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalUpdateCheck, String> {
         let repo = validate_repo_slug(&self.config.repo)?;
         let (api_base, allow_loopback) = validate_api_base_url(&self.config.api_base_url)?;
         let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
@@ -336,7 +400,7 @@ impl UpdateCheckClient {
         let release_api_url = format!("{base_trimmed}/repos/{repo}/releases/latest");
         let api_host = api_base.host_str().unwrap_or_default().to_ascii_lowercase();
 
-        let release_bytes = http_get_bytes(HttpGetRequest {
+        let (release_bytes, etag) = match http_get_conditional(HttpGetRequest {
             url: &release_api_url,
             user_agent: &user_agent,
             accept: "application/vnd.github+json",
@@ -345,7 +409,11 @@ impl UpdateCheckClient {
             limit: MAX_RELEASE_JSON_BYTES,
             allow_loopback,
             redirect_scope: RedirectScope::ApiHost(api_host),
-        })?;
+            if_none_match,
+        })? {
+            HttpGetOutcome::NotModified => return Ok(ConditionalUpdateCheck::NotModified),
+            HttpGetOutcome::Ok { body, etag } => (body, etag),
+        };
 
         let release: GitHubReleaseDto = serde_json::from_slice(&release_bytes)
             .map_err(|e| format!("failed to parse GitHub release JSON: {e}"))?;
@@ -403,6 +471,7 @@ impl UpdateCheckClient {
                     name: name.to_owned(),
                     download_url: dl_url.to_owned(),
                     size: asset.size,
+                    digest_sha256: parse_github_asset_sha256_digest(asset.digest.as_deref()),
                 });
             } else if checksum_asset_url.is_none() && name == CHECKSUM_ASSET_NAME {
                 if !is_allowed_asset_url(dl_url, allow_loopback) {
@@ -412,42 +481,131 @@ impl UpdateCheckClient {
             }
         }
 
-        let expected_sha256 = if let (Some(installer), Some(sums_url)) =
-            (installer_asset.as_ref(), checksum_asset_url.as_deref())
-        {
-            let sums_bytes = http_get_bytes(HttpGetRequest {
-                url: sums_url,
-                user_agent: &user_agent,
-                accept: "text/plain, application/octet-stream",
-                include_github_api_version: false,
-                timeout,
-                limit: MAX_SHA256SUMS_BYTES,
-                allow_loopback,
-                redirect_scope: RedirectScope::ReleaseAsset,
-            })?;
-            let sums_text = String::from_utf8(sums_bytes)
-                .map_err(|e| format!("SHA256SUMS.txt is not valid UTF-8: {e}"))?;
-            let parsed = parse_sha256sums(&sums_text);
-            lookup_asset_checksum(&parsed, &installer.name)
-        } else {
-            None
-        };
-
-        let checksum_verified_present = expected_sha256.is_some();
+        let checksum_verified_present =
+            installer_asset.is_some() && checksum_asset_url.is_some();
         let has_update = is_newer_version(current_version, &latest_version);
 
-        Ok(UpdateCheckResult {
-            current_version: current_version.trim().to_owned(),
-            latest_version,
-            has_update,
-            release_url,
-            release_name,
-            release_notes,
-            published_at,
-            installer_asset,
-            expected_sha256,
-            checksum_verified_present,
+        Ok(ConditionalUpdateCheck::Modified {
+            result: Box::new(UpdateCheckResult {
+                current_version: current_version.trim().to_owned(),
+                latest_version,
+                has_update,
+                release_url,
+                release_name,
+                release_notes,
+                published_at,
+                installer_asset,
+                checksum_asset_url,
+                expected_sha256: None,
+                checksum_verified_present,
+            }),
+            etag,
         })
+    }
+
+    /// Queries `{api_base_url}/repos/{repo}/releases/latest` unconditionally and checks whether a
+    /// newer release exists along with its installer asset, release notes, and advertised
+    /// `SHA256SUMS.txt` URL (without eagerly downloading `SHA256SUMS.txt`).
+    pub fn check_latest(&self, current_version: &str) -> Result<UpdateCheckResult, String> {
+        match self.check_latest_if_modified(current_version, None)? {
+            ConditionalUpdateCheck::Modified { result, .. } => Ok(*result),
+            ConditionalUpdateCheck::NotModified => {
+                Err("unexpected 304 Not Modified without If-None-Match".to_owned())
+            }
+        }
+    }
+
+    /// Lazily downloads `SHA256SUMS.txt`, parses `installer_name`'s digest, and cross-checks it
+    /// against `expected_asset_digest` (from GitHub Releases `assets[].digest`) when present.
+    pub fn fetch_installer_sha256(
+        &self,
+        checksum_asset_url: &str,
+        installer_name: &str,
+        expected_asset_digest: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let (_, allow_loopback) = validate_api_base_url(&self.config.api_base_url)?;
+        let timeout = Duration::from_secs(self.config.timeout_secs.max(1));
+        let user_agent = self.config.user_agent.trim().to_owned();
+        if user_agent.is_empty() {
+            return Err("update checker user_agent must not be empty".to_owned());
+        }
+
+        let filename = installer_name.trim();
+        if !is_safe_installer_filename(filename) {
+            return Err(format!("unsafe installer filename rejected: {filename}"));
+        }
+
+        let sums_url = checksum_asset_url.trim();
+        if !is_allowed_asset_url(sums_url, allow_loopback) {
+            return Err(format!("untrusted checksum download URL: {sums_url}"));
+        }
+
+        if let Some(api_digest) = expected_asset_digest
+            && !is_valid_sha256_hex(api_digest.trim())
+        {
+            return Err("invalid expected asset SHA-256 digest".to_owned());
+        }
+
+        let sums_bytes = http_get_bytes(HttpGetRequest {
+            url: sums_url,
+            user_agent: &user_agent,
+            accept: "text/plain, application/octet-stream",
+            include_github_api_version: false,
+            timeout,
+            limit: MAX_SHA256SUMS_BYTES,
+            allow_loopback,
+            redirect_scope: RedirectScope::ReleaseAsset,
+            if_none_match: None,
+        })?;
+        let sums_text = String::from_utf8(sums_bytes)
+            .map_err(|e| format!("SHA256SUMS.txt is not valid UTF-8: {e}"))?;
+        let parsed = parse_sha256sums(&sums_text);
+        let Some(sums_sha) = lookup_asset_checksum(&parsed, filename) else {
+            return Ok(None);
+        };
+
+        if let Some(api_digest) = expected_asset_digest
+            && !sha256_hex_ct_eq(&sums_sha, api_digest)
+        {
+            return Err(
+                "SHA-256 mismatch between SHA256SUMS.txt and GitHub release asset metadata"
+                    .to_owned(),
+            );
+        }
+
+        Ok(Some(sums_sha))
+    }
+
+    /// Validates that a cached [`UpdateCheckResult`] obeys all filename, size, digest, and URL
+    /// allowlist invariants for the configured `api_base_url`.
+    pub fn is_valid_cached_result(&self, res: &UpdateCheckResult) -> bool {
+        let Ok((_, allow_loopback)) = validate_api_base_url(&self.config.api_base_url) else {
+            return false;
+        };
+        if res.latest_version.trim().is_empty() {
+            return false;
+        }
+        let release_url = res.release_url.trim();
+        if !release_url.is_empty() && !is_allowed_release_page_url(release_url, allow_loopback) {
+            return false;
+        }
+        if let Some(ref asset) = res.installer_asset
+            && (!is_safe_installer_filename(asset.name.trim())
+                || !is_allowed_asset_url(asset.download_url.trim(), allow_loopback)
+                || asset.size > MAX_INSTALLER_BYTES
+                || asset
+                    .digest_sha256
+                    .as_deref()
+                    .is_some_and(|d| !is_valid_sha256_hex(d.trim())))
+        {
+            return false;
+        }
+        if let Some(ref sums_url) = res.checksum_asset_url
+            && !is_allowed_asset_url(sums_url.trim(), allow_loopback)
+        {
+            return false;
+        }
+        true
     }
 
     /// Downloads `installer` into `dest_dir` with strict allowlist enforcement, streaming
@@ -745,6 +903,8 @@ struct GitHubAssetDto {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -895,9 +1055,26 @@ struct HttpGetRequest<'a> {
     limit: usize,
     allow_loopback: bool,
     redirect_scope: RedirectScope,
+    if_none_match: Option<&'a str>,
 }
 
-fn http_get_bytes(req: HttpGetRequest<'_>) -> Result<Vec<u8>, String> {
+enum HttpGetOutcome {
+    NotModified,
+    Ok {
+        body: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+fn http_get_bytes(mut req: HttpGetRequest<'_>) -> Result<Vec<u8>, String> {
+    req.if_none_match = None;
+    match http_get_conditional(req)? {
+        HttpGetOutcome::Ok { body, .. } => Ok(body),
+        HttpGetOutcome::NotModified => Err("unexpected HTTP 304 Not Modified".to_owned()),
+    }
+}
+
+fn http_get_conditional(req: HttpGetRequest<'_>) -> Result<HttpGetOutcome, String> {
     let url_owned = req.url.to_owned();
     let ua_owned = req.user_agent.to_owned();
     let accept = req.accept;
@@ -906,6 +1083,11 @@ fn http_get_bytes(req: HttpGetRequest<'_>) -> Result<Vec<u8>, String> {
     let limit = req.limit;
     let allow_loopback = req.allow_loopback;
     let redirect_scope = req.redirect_scope;
+    let if_none_match_owned = req
+        .if_none_match
+        .map(str::trim)
+        .filter(|s| is_valid_etag_header(s))
+        .map(str::to_owned);
 
     run_blocking_result(move || {
         let mut headers = HeaderMap::new();
@@ -918,6 +1100,13 @@ fn http_get_bytes(req: HttpGetRequest<'_>) -> Result<Vec<u8>, String> {
                 HEADER_GITHUB_API_VERSION,
                 HeaderValue::from_static("2022-11-28"),
             );
+        }
+        let mut if_none_match_sent = false;
+        if let Some(ref etag_val) = if_none_match_owned
+            && let Ok(hv) = HeaderValue::from_str(etag_val)
+        {
+            headers.insert(IF_NONE_MATCH, hv);
+            if_none_match_sent = true;
         }
 
         let policy = redirect::Policy::custom(move |attempt| {
@@ -965,9 +1154,20 @@ fn http_get_bytes(req: HttpGetRequest<'_>) -> Result<Vec<u8>, String> {
             .headers(headers)
             .send()
             .map_err(|e| format!("HTTP request failed: {e}"))?;
+        if if_none_match_sent && resp.status() == StatusCode::NOT_MODIFIED {
+            return Ok(HttpGetOutcome::NotModified);
+        }
         if !resp.status().is_success() {
             return Err(format!("HTTP status {}", resp.status()));
         }
+
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| is_valid_etag_header(s))
+            .map(str::to_owned);
 
         let mut buf = Vec::new();
         let mut limited = resp.take((limit + 1) as u64);
@@ -977,7 +1177,7 @@ fn http_get_bytes(req: HttpGetRequest<'_>) -> Result<Vec<u8>, String> {
         if buf.len() > limit {
             return Err(format!("HTTP response exceeded {limit}-byte safety limit"));
         }
-        Ok(buf)
+        Ok(HttpGetOutcome::Ok { body: buf, etag })
     })
 }
 
@@ -1223,6 +1423,8 @@ mod tests {
     fn check_latest_with_loopback_mock_server_extracts_installer_and_sha256() {
         let expected_hash = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
         let setup_name = "GenshinHelper-Setup-v5.7.0.exe";
+        let sha_hits = Arc::new(AtomicUsize::new(0));
+        let sha_hits_srv = Arc::clone(&sha_hits);
         let (base_url, handle) = {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
             let addr = listener.local_addr().expect("mock server local_addr");
@@ -1249,7 +1451,7 @@ mod tests {
             let sums_body = format!("{expected_hash}  {setup_name}\r\n");
 
             let h = std::thread::spawn(move || {
-                for _ in 0..4 {
+                for _ in 0..3 {
                     let (mut stream, _) = listener.accept().expect("accept mock connection");
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut req_buf = Vec::new();
@@ -1276,6 +1478,7 @@ mod tests {
                     {
                         ("application/json", release_json.as_str())
                     } else if path == "/download/SHA256SUMS.txt" {
+                        sha_hits_srv.fetch_add(1, Ordering::Release);
                         ("text/plain", sums_body.as_str())
                     } else {
                         ("text/plain", "")
@@ -1318,17 +1521,210 @@ mod tests {
                 name: setup_name.to_owned(),
                 download_url: format!("{base_url}/download/{setup_name}"),
                 size: 7_450_123,
+                digest_sha256: None,
             })
         );
-        assert_eq!(res.expected_sha256.as_deref(), Some(expected_hash));
+        let sums_url = format!("{base_url}/download/SHA256SUMS.txt");
+        assert_eq!(res.checksum_asset_url.as_deref(), Some(sums_url.as_str()));
+        assert_eq!(res.expected_sha256, None);
         assert!(res.checksum_verified_present);
+        assert_eq!(sha_hits.load(Ordering::Acquire), 0);
 
-        // Up-to-date check against the same mock server.
+        // Up-to-date check against the same mock server must not fetch SHA256SUMS.txt.
         let up_to_date = client
             .check_latest("v5.7.0")
             .expect("up-to-date check should succeed");
         assert!(!up_to_date.has_update);
         assert!(up_to_date.checksum_verified_present);
+        assert_eq!(up_to_date.expected_sha256, None);
+        assert_eq!(sha_hits.load(Ordering::Acquire), 0);
+
+        // Explicit lazy fetch retrieves and parses SHA256SUMS.txt once.
+        let fetched_sha = client
+            .fetch_installer_sha256(&sums_url, setup_name, None)
+            .expect("fetch_installer_sha256 should succeed");
+        assert_eq!(fetched_sha.as_deref(), Some(expected_hash));
+        assert_eq!(sha_hits.load(Ordering::Acquire), 1);
+
+        handle.join().expect("mock server thread finished cleanly");
+    }
+
+    #[test]
+    fn check_latest_if_modified_handles_etag_304_and_asset_digest() {
+        let expected_hash = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        let setup_name = "GenshinHelper-Setup-v5.7.0.exe";
+        let etag_val = r#"W/"rel-570""#;
+        let sha_hits = Arc::new(AtomicUsize::new(0));
+        let sha_hits_srv = Arc::clone(&sha_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+        let addr = listener.local_addr().expect("mock server local_addr");
+        let base_url = format!("http://{addr}");
+        let release_json = serde_json::json!({
+            "tag_name": "v5.7.0",
+            "html_url": "https://github.com/tuanminh26596/Genshin-helper/releases/tag/v5.7.0",
+            "assets": [
+                {
+                    "name": setup_name,
+                    "browser_download_url": format!("{base_url}/download/{setup_name}"),
+                    "size": 7_450_123u64,
+                    "digest": format!("SHA256:{expected_hash}")
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("{base_url}/download/SHA256SUMS.txt"),
+                    "size": 100u64
+                }
+            ]
+        })
+        .to_string();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept mock connection");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let if_none_match = req_str.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("if-none-match") {
+                        Some(v.trim().to_owned())
+                    } else {
+                        None
+                    }
+                });
+
+                if path == "/download/SHA256SUMS.txt" {
+                    sha_hits_srv.fetch_add(1, Ordering::Release);
+                }
+
+                let resp = if path == "/repos/tuanminh26596/Genshin-helper/releases/latest" {
+                    if if_none_match.as_deref() == Some(etag_val) {
+                        format!(
+                            "HTTP/1.1 304 Not Modified\r\nETag: {etag_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: {etag_val}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{release_json}",
+                            release_json.len()
+                        )
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let client = UpdateCheckClient::new(UpdateCheckConfig {
+            api_base_url: base_url,
+            timeout_secs: 5,
+            ..Default::default()
+        });
+
+        let first = client
+            .check_latest_if_modified("5.6.0", None)
+            .expect("first conditional check ok");
+        let ConditionalUpdateCheck::Modified { result, etag } = first else {
+            panic!("expected Modified on initial request");
+        };
+        assert_eq!(etag.as_deref(), Some(etag_val));
+        assert!(result.has_update);
+        assert_eq!(
+            result
+                .installer_asset
+                .as_ref()
+                .and_then(|a| a.digest_sha256.as_deref()),
+            Some(expected_hash)
+        );
+        assert_eq!(result.expected_sha256, None);
+        assert_eq!(sha_hits.load(Ordering::Acquire), 0);
+
+        let second = client
+            .check_latest_if_modified("5.6.0", etag.as_deref())
+            .expect("second conditional check ok");
+        assert_eq!(second, ConditionalUpdateCheck::NotModified);
+        assert_eq!(sha_hits.load(Ordering::Acquire), 0);
+
+        handle.join().expect("mock server thread finished cleanly");
+    }
+
+    #[test]
+    fn fetch_installer_sha256_cross_checks_asset_digest_and_rejects_mismatch_or_untrusted_url() {
+        let good_hash = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        let other_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let setup_name = "GenshinHelper-Setup-v5.7.0.exe";
+        let other_name = "GenshinHelper-Setup-v5.8.0.exe";
+        let sums_body = format!("{good_hash}  {setup_name}\n");
+
+        let (base_url, handle) = spawn_mock_http_server(
+            vec![(
+                "/download/SHA256SUMS.txt".to_owned(),
+                200,
+                "text/plain",
+                sums_body,
+            )],
+            3,
+        );
+
+        let client = UpdateCheckClient::new(UpdateCheckConfig {
+            api_base_url: base_url.clone(),
+            timeout_secs: 5,
+            ..Default::default()
+        });
+        let sums_url = format!("{base_url}/download/SHA256SUMS.txt");
+
+        // 1. Matching GitHub asset digest passes cross-check.
+        assert_eq!(
+            client
+                .fetch_installer_sha256(&sums_url, setup_name, Some(good_hash))
+                .expect("matching digest passes"),
+            Some(good_hash.to_owned())
+        );
+
+        // 2. Mismatched GitHub asset digest fails closed.
+        let mismatch_err = client
+            .fetch_installer_sha256(&sums_url, setup_name, Some(other_hash))
+            .expect_err("mismatched digest must fail closed");
+        assert!(mismatch_err.contains("mismatch"));
+
+        // 3. Missing entry in SHA256SUMS.txt returns Ok(None).
+        assert_eq!(
+            client
+                .fetch_installer_sha256(&sums_url, other_name, None)
+                .expect("missing entry returns Ok(None)"),
+            None
+        );
+
+        // 4. Untrusted checksum URL rejected before network.
+        let untrusted_err = client
+            .fetch_installer_sha256(
+                "https://evil.example.com/SHA256SUMS.txt",
+                setup_name,
+                None,
+            )
+            .expect_err("untrusted checksum URL must fail before network");
+        assert!(untrusted_err.contains("untrusted checksum download URL"));
 
         handle.join().expect("mock server thread finished cleanly");
     }
@@ -1534,6 +1930,7 @@ mod tests {
             name: setup_name.to_owned(),
             download_url: format!("{base}/redirect"),
             size: payload.len() as u64,
+            digest_sha256: None,
         };
 
         // 1. Happy path across 302 redirect with progress ticks
@@ -1566,6 +1963,7 @@ mod tests {
             name: setup_name.to_owned(),
             download_url: format!("{base}/cdn/setup.exe"),
             size: payload.len() as u64,
+            digest_sha256: None,
         };
         let err = client
             .download_verified_installer(&direct_asset, &wrong_hash, &dest_dir, None, |_, _| {})
@@ -1579,6 +1977,7 @@ mod tests {
             name: setup_name.to_owned(),
             download_url: format!("{base}/evil-redirect"),
             size: payload.len() as u64,
+            digest_sha256: None,
         };
         let redir_err = client
             .download_verified_installer(&evil_redir_asset, &good_hash, &dest_dir, None, |_, _| {})
@@ -1596,6 +1995,7 @@ mod tests {
             name: "GenshinHelper-Setup-..\\evil.exe".to_owned(),
             download_url: format!("{base}/cdn/setup.exe"),
             size: 100,
+            digest_sha256: None,
         };
         assert!(
             client
