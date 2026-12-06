@@ -227,15 +227,15 @@
             "tracking_frames": 648
         },
         "sess_20261127_210905": {
-            "blessed_poses_sha256": "3bf4857a7f49eb17b787c405c47ff92583c2ad19543834a70533d09899a1a257",
+            "blessed_poses_sha256": "9defa8c1cda2b460ca252882fb54d5ad62128458a4db1fefa09eb66dec5f1fd2",
             "codec": "libx264rgb",
             "color_safe": true,
             "frames": 832,
             "map_m_synced_count": 8,
-            "meta_ref_max_pos_delta_w": 0.836,
-            "meta_ref_over_threshold": 0,
-            "meta_ref_p95_pos_delta_w": 0.611,
-            "mmap_view_acquired": 131,
+            "meta_ref_max_pos_delta_w": 99.141,
+            "meta_ref_over_threshold": 106,
+            "meta_ref_p95_pos_delta_w": 57.247,
+            "mmap_view_acquired": 151,
             "mmap_view_drawer_open": 0,
             "mmap_view_frames": 178,
             "tracking_frames": 632

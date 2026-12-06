@@ -4499,6 +4499,7 @@ impl HybridMinimapTracker {
         Some((wx, wy, ninl, span_w, theta_map_deg))
     }
 
+    /// Runs a single Sobel template-match stage and returns `(wx, wy, corr)`.
     #[allow(clippy::too_many_arguments)]
     fn run_sobel_stage(
         &mut self,
@@ -4512,6 +4513,35 @@ impl HybridMinimapTracker {
         eff_cone: Option<f64>,
         clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
     ) -> Option<(f64, f64, f64)> {
+        self.run_sobel_stage_detail(
+            mm_work,
+            cell_idx,
+            use_half,
+            anchor_x,
+            anchor_y,
+            span_world,
+            search_rad_w,
+            eff_cone,
+            clean_src,
+        )
+        .map(|(wx, wy, corr, _)| (wx, wy, corr))
+    }
+
+    /// Runs a single Sobel template-match stage and returns `(wx, wy, corr, peak_margin)`
+    /// where `peak_margin` is the primary peak minus the strongest secondary peak outside 12w.
+    #[allow(clippy::too_many_arguments)]
+    fn run_sobel_stage_detail(
+        &mut self,
+        mm_work: ArrayView2<'_, u8>,
+        cell_idx: usize,
+        use_half: bool,
+        anchor_x: f64,
+        anchor_y: f64,
+        span_world: f64,
+        search_rad_w: f64,
+        eff_cone: Option<f64>,
+        clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
+    ) -> Option<(f64, f64, f64, f64)> {
         let (cell_ox, cell_oy, eff_ppu, tpl_sz, x0, y0, roi_edge) = {
             let cell = &mut self.cell_cache[cell_idx].1;
             let ppu = cell.ppu;
@@ -4628,6 +4658,28 @@ impl HybridMinimapTracker {
         let scale_c = (acnt as f64 / (tpl_sz * tpl_sz) as f64).sqrt();
         let corr = (raw_mv / scale_c.max(0.25)).min(1.0);
         let (rh, rw) = res.dim();
+        let r_excl = (12.0 * eff_ppu).round().max(3.0);
+        let r_excl_sq = r_excl * r_excl;
+        let mut max_other = f64::NEG_INFINITY;
+        for y in 0..rh {
+            let dy = y as f64 - my as f64;
+            for x in 0..rw {
+                let dx = x as f64 - mx as f64;
+                if dx * dx + dy * dy >= r_excl_sq {
+                    let v = res[[y, x]] as f64;
+                    if v.is_finite() && v > max_other {
+                        max_other = v;
+                    }
+                }
+            }
+        }
+        let second_corr = if max_other.is_finite() {
+            (max_other / scale_c.max(0.25)).min(1.0)
+        } else {
+            corr
+        };
+        let peak_margin = (corr - second_corr).max(0.0);
+
         let sub_x = if mx > 0 && mx + 1 < rw {
             Self::parabolic_peak_offset(
                 res[[my, mx - 1]] as f64,
@@ -4649,7 +4701,26 @@ impl HybridMinimapTracker {
 
         let wx = cell_ox + (x0 as f64 + mx as f64 + sub_x + 0.5 * tpl_sz as f64) / eff_ppu;
         let wy = cell_oy + (y0 as f64 + my as f64 + sub_y + 0.5 * tpl_sz as f64) / eff_ppu;
-        Some((wx, wy, corr))
+        Some((wx, wy, corr, peak_margin))
+    }
+
+    fn pre_rotate_minimap_cw(mm_gray: ArrayView2<'_, u8>, pre_rotate_cw_deg: f64) -> Option<Array2<u8>> {
+        let (mh, mw) = mm_gray.dim();
+        let m_rot = get_rotation_matrix_2d(
+            ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
+            -pre_rotate_cw_deg,
+            1.0,
+        );
+        warp_affine_u8(
+            mm_gray,
+            &m_rot,
+            mw,
+            mh,
+            Interpolation::Linear,
+            false,
+            BorderMode::Replicate,
+        )
+        .ok()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4672,22 +4743,7 @@ impl HybridMinimapTracker {
 
         let mm_rot_owned;
         let mm_work = if pre_rotate_cw_deg.abs() > 0.25 {
-            let (mh, mw) = mm_gray.dim();
-            let m_rot = get_rotation_matrix_2d(
-                ((mw - 1) as f64 * 0.5, (mh - 1) as f64 * 0.5),
-                -pre_rotate_cw_deg,
-                1.0,
-            );
-            mm_rot_owned = warp_affine_u8(
-                mm_gray,
-                &m_rot,
-                mw,
-                mh,
-                Interpolation::Linear,
-                false,
-                BorderMode::Replicate,
-            )
-            .ok()?;
+            mm_rot_owned = Self::pre_rotate_minimap_cw(mm_gray, pre_rotate_cw_deg)?;
             mm_rot_owned.view()
         } else {
             mm_gray
@@ -4733,6 +4789,46 @@ impl HybridMinimapTracker {
         let (wx, wy) =
             self.apply_pivot_offset(best_wx, best_wy, span_world, -pre_rotate_cw_deg);
         Some((wx, wy, best_corr))
+    }
+
+    /// Evaluates full-resolution (`use_half = false`) surface Sobel correlation and peak sharpness
+    /// across the Step 5D search window so sparse contrast-inverted regions (e.g. Map 36 sky
+    /// islands) can verify a sharp single peak without lowering the global `0.58` bar.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_surface_sobel_resume_peak(
+        &mut self,
+        mm_gray: ArrayView2<'_, u8>,
+        mm_bgr: Option<ArrayView3<'_, u8>>,
+        cell_idx: usize,
+        anchor_x: f64,
+        anchor_y: f64,
+        span_world: f64,
+        search_rad_w: f64,
+        pre_rotate_cw_deg: f64,
+        exclude_cone_cw_deg: Option<f64>,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let mm_rot_owned;
+        let mm_work = if pre_rotate_cw_deg.abs() > 0.25 {
+            mm_rot_owned = Self::pre_rotate_minimap_cw(mm_gray, pre_rotate_cw_deg)?;
+            mm_rot_owned.view()
+        } else {
+            mm_gray
+        };
+        let eff_cone = exclude_cone_cw_deg.map(|c| wrap_angle_360(c + pre_rotate_cw_deg));
+        let clean_src = mm_bgr.map(|b| (b, pre_rotate_cw_deg, false));
+        let (raw_wx, raw_wy, corr, peak_margin) = self.run_sobel_stage_detail(
+            mm_work,
+            cell_idx,
+            false,
+            anchor_x,
+            anchor_y,
+            span_world,
+            search_rad_w,
+            eff_cone,
+            clean_src,
+        )?;
+        let (wx, wy) = self.apply_pivot_offset(raw_wx, raw_wy, span_world, -pre_rotate_cw_deg);
+        Some((wx, wy, corr, peak_margin))
     }
 
     fn apply_rotation_mode(&mut self, theta_map_deg: f64, ninl: usize) {
@@ -7627,23 +7723,65 @@ impl HybridMinimapTracker {
                     self.cone_mask_heading()
                 };
                 if !is_ug {
-                    if self.span_confirmed
-                        && let Some((wx, wy, sc)) = self.match_sobel_fast_clean(
+                    let (probe_spans, n_spans) = if self.span_confirmed {
+                        ([self.confirmed_span_world, 0.0], 1usize)
+                    } else {
+                        (
+                            [
+                                self.config.open_world_span_world,
+                                self.config.city_span_world,
+                            ],
+                            2usize,
+                        )
+                    };
+                    let mut cands: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(n_spans);
+                    for &p_span in &probe_spans[..n_spans] {
+                        if let Some((wx, wy, sc)) = self.match_sobel_fast_clean(
                             mm_gray,
                             mm_bgr_opt,
                             false,
                             c_idx,
                             anchor_x,
                             anchor_y,
-                            self.confirmed_span_world,
+                            p_span,
                             24.0,
                             pre_rot,
                             cone_h,
-                        )
-                        && sc >= 0.58
+                        ) {
+                            cands.push((wx, wy, sc, p_span));
+                        }
+                    }
+                    if let Some((best_idx, &(wx, wy, sc, p_span))) = cands
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.2.total_cmp(&b.2))
                     {
-                        strict_sobel_cand =
-                            Some((wx, wy, sc, self.confirmed_span_world, 10.0 + sc));
+                        let runner_up_sc = cands
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| i != best_idx)
+                            .map(|(_, c)| c.2)
+                            .max_by(f64::total_cmp);
+                        if sc >= 0.58
+                            && (self.span_confirmed
+                                || runner_up_sc.is_none_or(|alt| sc - alt >= 0.10))
+                        {
+                            strict_sobel_cand = Some((wx, wy, sc, p_span, 10.0 + sc));
+                        } else if p_span >= 240.0
+                            && sc >= 0.46
+                            && (self.span_confirmed
+                                || runner_up_sc.is_none_or(|alt| sc - alt >= 0.15))
+                            && let Some((fwx, fwy, fcorr, fmargin)) = self
+                                .verify_surface_sobel_resume_peak(
+                                    mm_gray, mm_bgr_opt, c_idx, anchor_x, anchor_y, p_span, 24.0,
+                                    pre_rot, cone_h,
+                                )
+                            && fcorr >= 0.46
+                            && fmargin >= 0.10
+                            && (fwx - wx).hypot(fwy - wy) <= 10.0
+                        {
+                            strict_sobel_cand = Some((fwx, fwy, fcorr, p_span, 10.0 + fcorr));
+                        }
                     }
                 } else if let Some(fid) = floor_id {
                     let probe_spans: &[f64] = if self.span_confirmed {
@@ -11341,6 +11479,112 @@ mod tests {
         assert!(tracker.span_confirmed);
         let err = (p_ok.world_x.unwrap() - 1024.0).hypot(p_ok.world_y.unwrap() - 1024.0);
         assert!(err < 4.0, "expected <4w error on Step 5D UG recovery, got {err:.2}w");
+    }
+
+    #[test]
+    fn surface_step5d_relocating_hold_recovers_contrast_inverted_sparse_terrain_without_span_confirmed() {
+        let tmp = TempDirGuard::new("gh_mt_5d_surface_sparse");
+        let mut surf_raster = Array2::from_elem((1024, 1024), 55u8);
+        // Build an asymmetric sparse floating-island complex around pixel (512, 512) = world (1024, 1024).
+        for y in 420..605usize {
+            for x in 420..605usize {
+                let dx = x as f64 - 512.0;
+                let dy = y as f64 - 512.0;
+                let r = dx.hypot(dy);
+                let in_center_ring = (10.0..=24.0).contains(&r)
+                    || ((dx - 26.0).abs() <= 4.0 && dy.abs() <= 14.0);
+                let in_north_bridge = dx.abs() <= 5.0 && (-68.0..=-22.0).contains(&dy);
+                let in_west_island =
+                    ((dx + 58.0) / 18.0).powi(2) + ((dy - 12.0) / 28.0).powi(2) <= 1.0;
+                let in_se_shard = (dx - 44.0).abs() <= 9.0 && (dy - 46.0).abs() <= 5.0;
+                if in_center_ring || in_north_bridge || in_west_island || in_se_shard {
+                    let tex = (((x * 7 + y * 13) % 24) as u8).saturating_add(145);
+                    surf_raster[[y, x]] = tex;
+                }
+            }
+        }
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            36,
+            Arc::new(TerrainRaster {
+                gray: surf_raster.clone(),
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.sift_min_inliers = 999; // Force SIFT miss cleanly.
+        cfg.enable_interframe_sobel = false;
+        cfg.enable_auto_layer = false;
+
+        let mut tracker = HybridMinimapTracker::new(cache, cfg).unwrap();
+        tracker
+            .set_map_m_anchor(36, 1024.0, 1024.0, false, None, "G", Some(10.0))
+            .unwrap();
+        assert!(!tracker.span_confirmed);
+        let _ = tracker.pause(Some(10.5), "map_m_open", 0.0).unwrap();
+        let _ = tracker.pause(Some(12.5), "map_m_open", 0.0).unwrap();
+        assert!(tracker.long_pause_pending);
+
+        // 1. Mismatched checkerboard domain frame must remain in `relocating_hold`.
+        let mm_wrong = Array2::from_shape_fn((218, 218), |(y, x)| {
+            if ((x / 18) + (y / 18)).is_multiple_of(2) {
+                195
+            } else {
+                15
+            }
+        });
+        let mm_wrong_bgr = make_circular_minimap_from_gray(mm_wrong.view());
+        let p_hold = tracker
+            .step_array3(Some(mm_wrong_bgr.view()), Some(13.0), None)
+            .unwrap();
+        assert_eq!(p_hold.match_method, "relocating_hold");
+        assert!(tracker.long_pause_pending);
+        assert!(!p_hold.should_broadcast_web);
+
+        // 2. Contrast-inverted sparse 360w sky-island frame near (1028, 1020) -> pixel (514, 510),
+        // with a bright center diamond marker mimicking Map 36 quest occlusion, must exit
+        // `relocating_hold`, confirm 360w span, and lock within 6w.
+        let cx_px = 514usize;
+        let cy_px = 510usize;
+        let patch_inv = Array2::from_shape_fn((180, 180), |(y, x)| {
+            let sx = cx_px - 90 + x;
+            let sy = cy_px - 90 + y;
+            let dx = x as isize - 90;
+            let dy = y as isize - 90;
+            if dx.abs() + dy.abs() <= 14 {
+                245 // Bright center marker
+            } else {
+                255u8.saturating_sub(surf_raster[[sy, sx]])
+            }
+        });
+        let mm_ok = resize_u8(patch_inv.view(), 218, 218, Interpolation::Linear).unwrap();
+        let mm_ok_bgr = make_circular_minimap_from_gray(mm_ok.view());
+        let p_ok = tracker
+            .step_array3(Some(mm_ok_bgr.view()), Some(13.1), None)
+            .unwrap();
+        assert_eq!(p_ok.match_method, "hd_sobel");
+        assert!(!tracker.long_pause_pending);
+        assert!(tracker.span_confirmed);
+        assert!(
+            (tracker.confirmed_span_world - 360.0).abs() < 10.0,
+            "expected 360w span confirmed, got {:.1}w",
+            tracker.confirmed_span_world
+        );
+        let err = (p_ok.world_x.unwrap() - 1028.0).hypot(p_ok.world_y.unwrap() - 1020.0);
+        assert!(err < 6.0, "expected <6w error on Step 5D surface recovery, got {err:.2}w");
     }
 
     #[test]
