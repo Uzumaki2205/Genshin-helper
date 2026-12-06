@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import socket
 import struct
 import unittest
 
 from ._helpers import (
+    DOCS_ORIGIN,
+    PINNED_EXTENSION_ORIGIN,
     assert_cors_pna_headers,
     assert_lan_security_headers,
     bearer_headers,
@@ -36,11 +39,17 @@ class TestTier2SyncBoundaries(unittest.TestCase):
 
     def test_01_options_preflight_returns_204_cors_and_pna(self) -> None:
         for route in ("/status", "/poll", "/cross_map_export", "/shutdown"):
-            resp = self.client.options(route)
-            self.assertEqual(resp.status, 204, f"OPTIONS {route} returned {resp.status}")
-            assert_cors_pna_headers(self, resp)
-            self.assertEqual(resp.header("content-length"), "0")
-            self.assertEqual(resp.body, b"")
+            resp_no_orig = self.client.options(route)
+            self.assertEqual(resp_no_orig.status, 204, f"OPTIONS {route} returned {resp_no_orig.status}")
+            assert_cors_pna_headers(self, resp_no_orig)
+            self.assertEqual(resp_no_orig.header("content-length"), "0")
+            self.assertEqual(resp_no_orig.body, b"")
+
+            resp_ext = self.client.options(route, headers={"Origin": PINNED_EXTENSION_ORIGIN})
+            self.assertEqual(resp_ext.status, 204, f"OPTIONS ext {route} returned {resp_ext.status}")
+            assert_cors_pna_headers(self, resp_ext, expected_origin=PINNED_EXTENSION_ORIGIN)
+            self.assertEqual(resp_ext.header("content-length"), "0")
+            self.assertEqual(resp_ext.body, b"")
 
     def test_02_unknown_route_returns_404(self) -> None:
         resp = self.client.get("/does_not_exist_contract_probe")
@@ -176,6 +185,113 @@ class TestTier2SyncBoundaries(unittest.TestCase):
         d_bad = r_bad.json()
         self.assertTrue(d_bad["ok"])
         self.assertIsNone(d_bad.get("custom_pos"))
+
+    def test_16_cors_origin_host_fetch_metadata_and_launch_security(self) -> None:
+        port = self.server.ws_port
+        ff_origin = "moz-extension://12345678-1234-4abc-8def-0123456789ab"
+
+        # 1. Pinned Chrome & valid Firefox extensions get echoed ACAO + ACAPN
+        for ext_origin in (PINNED_EXTENSION_ORIGIN, ff_origin):
+            r_ext = self.client.get("/status", headers={"Origin": ext_origin})
+            self.assertEqual(r_ext.status, 200)
+            assert_cors_pna_headers(self, r_ext, expected_origin=ext_origin)
+            self.assertIn("hotkey_sync", r_ext.json())
+
+        # 2. Docs origin allowed ONLY for GET/OPTIONS /status (minimal payload)
+        r_docs_opt = self.client.options(
+            "/status",
+            headers={"Origin": DOCS_ORIGIN, "Access-Control-Request-Method": "GET"},
+        )
+        self.assertEqual(r_docs_opt.status, 204)
+        assert_cors_pna_headers(
+            self, r_docs_opt, expected_origin=DOCS_ORIGIN, expected_methods="GET, OPTIONS"
+        )
+        r_docs_st = self.client.get("/status", headers={"Origin": DOCS_ORIGIN})
+        self.assertEqual(r_docs_st.status, 200)
+        assert_cors_pna_headers(
+            self, r_docs_st, expected_origin=DOCS_ORIGIN, expected_methods="GET, OPTIONS"
+        )
+        expected_ver, _ = expected_app_version()
+        self.assertEqual(r_docs_st.json(), {"status": "connected", "version": expected_ver})
+
+        self.assertEqual(self.client.get("/poll?since=-1", headers={"Origin": DOCS_ORIGIN}).status, 403)
+        self.assertEqual(
+            self.client.post_json("/launch_borderless", {"dry_run": True}, headers={"Origin": DOCS_ORIGIN}).status,
+            403,
+        )
+
+        # 3. Evil web origins & simple text/plain POST /launch_borderless are blocked with 403 & no CORS
+        for bad_origin in (
+            "https://evil.example",
+            "http://localhost:9000",
+            "null",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "moz-extension://not-a-uuid",
+        ):
+            r_opt = self.client.options("/status", headers={"Origin": bad_origin})
+            self.assertEqual(r_opt.status, 403, f"OPTIONS allowed {bad_origin}")
+            self.assertIsNone(r_opt.header("access-control-allow-origin"))
+
+            r_csrf = self.client.request(
+                "POST",
+                "/launch_borderless",
+                body=json.dumps({"exe_path": r"C:\Windows\System32\notepad.exe", "force": True}),
+                headers={"Origin": bad_origin, "Content-Type": "text/plain"},
+            )
+            self.assertEqual(r_csrf.status, 403, f"Simple POST allowed {bad_origin}")
+            self.assertIsNone(r_csrf.header("access-control-allow-origin"))
+
+        # 4. DNS rebinding & wrong-port Host rejected over raw TCP
+        for bad_raw in (
+            f"GET /status HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n",
+            f"GET /status HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n",
+            f"OPTIONS /status HTTP/1.1\r\nHost: evil.example:{port}\r\nOrigin: {PINNED_EXTENSION_ORIGIN}\r\n\r\n",
+        ):
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                sock.sendall(bad_raw.encode("ascii"))
+                chunks = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            head = b"".join(chunks).split(b"\r\n\r\n", 1)[0].decode("utf-8", errors="replace")
+            status_code = int(head.splitlines()[0].split()[1])
+            self.assertEqual(status_code, 403, f"DNS rebinding not blocked: {head!r}")
+
+        # 5. Fetch Metadata blocks cross-site no-cors/navigate without Origin
+        self.assertEqual(
+            self.client.request(
+                "POST",
+                "/launch_borderless",
+                body="{}",
+                headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors"},
+            ).status,
+            403,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/status",
+                headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"},
+            ).status,
+            403,
+        )
+
+        # 6. State-changing routes forbid GET with 403
+        for route in ("/launch_borderless", "/quick_switch", "/set_hotkey", "/set_engine_state", "/lan_companion"):
+            r_get = self.client.get(route)
+            self.assertEqual(r_get.status, 403, f"GET {route} returned {r_get.status}")
+
+        # 7. /launch_borderless ignores attacker-supplied exe_path & never leaks path
+        r_launch_dry = self.client.post_json(
+            "/launch_borderless",
+            {"exe_path": r"C:\Windows\System32\notepad.exe", "dry_run": True, "force": True},
+        )
+        self.assertEqual(r_launch_dry.status, 200)
+        d_dry = r_launch_dry.json()
+        self.assertFalse(d_dry["launched"])
+        self.assertNotIn("exe_path", d_dry)
+        self.assertNotIn("cmd", d_dry)
 
 
 class TestTier2LanBoundaries(unittest.TestCase):

@@ -17,11 +17,11 @@ def expected_app_version() -> tuple[str, str]:
         raise AssertionError(f"Missing version in {manifest_path}")
     return ver, f"v{ver}"
 
+PINNED_EXTENSION_ORIGIN = "chrome-extension://nfkijdoblmphmdljfogooajhbldkeojh"
+DOCS_ORIGIN = "https://tuanminh26596.github.io"
+
 EXPECTED_CORS_HEADERS = {
-    "access-control-allow-origin": "*",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "*",
-    "access-control-allow-private-network": "true",
+    "vary": "Origin",
     "connection": "close",
 }
 
@@ -89,15 +89,37 @@ def bearer_headers(token: str) -> Dict[str, str]:
     return {header_name: f"Bearer {token}"}
 
 
-def assert_cors_pna_headers(tc: unittest.TestCase, resp: HttpResponse) -> None:
-    for key, expected in EXPECTED_CORS_HEADERS.items():
-        actual = resp.header(key)
-        tc.assertIsNotNone(actual, f"Missing CORS/PNA header {key!r}")
-        assert actual is not None
+def assert_cors_pna_headers(
+    tc: unittest.TestCase,
+    resp: HttpResponse,
+    *,
+    expected_origin: str | None = None,
+    expected_methods: str = "GET, POST, OPTIONS",
+) -> None:
+    tc.assertEqual((resp.header("connection") or "").lower(), "close")
+    tc.assertEqual((resp.header("vary") or "").lower(), "origin")
+    if expected_origin is None:
+        tc.assertIsNone(
+            resp.header("access-control-allow-origin"),
+            "No-Origin response must not emit Access-Control-Allow-Origin",
+        )
+        tc.assertIsNone(
+            resp.header("access-control-allow-private-network"),
+            "No-Origin response must not emit Access-Control-Allow-Private-Network",
+        )
+    else:
+        tc.assertEqual(resp.header("access-control-allow-origin"), expected_origin)
         tc.assertEqual(
-            actual.lower(),
-            expected.lower(),
-            f"Mismatched header {key!r}: got {actual!r}",
+            (resp.header("access-control-allow-methods") or "").lower(),
+            expected_methods.lower(),
+        )
+        tc.assertEqual(
+            (resp.header("access-control-allow-headers") or "").lower(),
+            "content-type, accept",
+        )
+        tc.assertEqual(
+            (resp.header("access-control-allow-private-network") or "").lower(),
+            "true",
         )
 
 

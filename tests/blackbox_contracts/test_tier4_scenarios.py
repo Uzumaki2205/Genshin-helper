@@ -336,7 +336,9 @@ class TestTier4Scenarios(unittest.TestCase):
             bundle = diag["bundle"]
             self.assertTrue(bundle["success"])
             folder_name = bundle["folder_name"]
-            bundle_dir = Path(bundle["bundle_dir"]).resolve()
+            self.assertNotIn("bundle_dir", bundle)
+            self.assertNotIn("zip_path", bundle)
+            bundle_dir = (sb.diagnostics_dir / folder_name).resolve()
             self.assertTrue(str(bundle_dir).startswith(str(sb.diagnostics_dir.resolve())))
 
             vi_note = "Lỗi ghim bản đồ dưới lòng đất — kiểm tra tầng B2 (tiếng Việt UTF-8)"
@@ -345,6 +347,7 @@ class TestTier4Scenarios(unittest.TestCase):
                 {"folder_name": folder_name, "note": vi_note},
             ).json()
             self.assertTrue(saved["ok"])
+            self.assertNotIn("note_path", saved)
             self.assertEqual(saved["user_note"], vi_note)
 
             note_file = bundle_dir / "05_user_note.txt"

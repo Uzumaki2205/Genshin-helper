@@ -9,10 +9,10 @@
 
 use crate::lan_companion::{LanCompanionConfig, LanCompanionServer};
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, RawQuery, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN,
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, VARY,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -81,6 +81,11 @@ pub const HOTKEY_ACTIONS: [&str; 14] = [
 
 const HEADER_ALLOW_PRIVATE_NETWORK: HeaderName =
     HeaderName::from_static("access-control-allow-private-network");
+const HEADER_SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+const HEADER_SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
+const HEADER_ACRM: HeaderName = HeaderName::from_static("access-control-request-method");
+const DOCS_ALLOWED_ORIGIN: &str = "https://tuanminh26596.github.io";
+const FORBIDDEN_JSON_BODY: &str = r#"{"ok":false,"error":"Forbidden"}"#;
 
 // ---------------------------------------------------------------------------
 // Config & Shared State
@@ -895,6 +900,7 @@ impl OptionsPreListener {
         let (tx, rx) = mpsc::channel::<(PrefixedStream, SocketAddr)>(64);
 
         tokio::spawn(async move {
+            let expected_port = local_addr.port();
             loop {
                 tokio::select! {
                     biased;
@@ -946,7 +952,7 @@ impl OptionsPreListener {
                             }
 
                             if is_options {
-                                handle_raw_options(stream, &prefix[..len]).await;
+                                handle_raw_options(stream, addr, &prefix[..len], expected_port).await;
                             } else {
                                 let prefixed = PrefixedStream {
                                     prefix,
@@ -966,7 +972,29 @@ impl OptionsPreListener {
     }
 }
 
-async fn handle_raw_options(mut stream: TcpStream, prefix: &[u8]) {
+fn extract_raw_request_path(target: &str) -> &str {
+    let clean = target.split('?').next().unwrap_or("");
+    if clean.starts_with('/') {
+        return clean;
+    }
+    if let Some(after_scheme) = clean
+        .strip_prefix("http://")
+        .or_else(|| clean.strip_prefix("https://"))
+    {
+        if let Some(slash_idx) = after_scheme.find('/') {
+            return &after_scheme[slash_idx..];
+        }
+        return "/";
+    }
+    ""
+}
+
+async fn handle_raw_options(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    prefix: &[u8],
+    expected_port: u16,
+) {
     let mut buf = Vec::with_capacity(1024);
     buf.extend_from_slice(prefix);
     let mut chunk = [0u8; 512];
@@ -987,16 +1015,142 @@ async fn handle_raw_options(mut stream: TcpStream, prefix: &[u8]) {
         .await;
     }
 
-    const OPTIONS_RESP: &[u8] = b"HTTP/1.1 204 No Content\r\n\
-Access-Control-Allow-Origin: *\r\n\
+    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        const BAD_REQ: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let _ = stream.write_all(BAD_REQ).await;
+        let _ = stream.shutdown().await;
+        return;
+    };
+
+    let Ok(head_str) = std::str::from_utf8(&buf[..header_end]) else {
+        const BAD_REQ: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let _ = stream.write_all(BAD_REQ).await;
+        let _ = stream.shutdown().await;
+        return;
+    };
+
+    if !peer_addr.ip().is_loopback() {
+        let forbidden = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\nVary: Origin\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{FORBIDDEN_JSON_BODY}",
+            FORBIDDEN_JSON_BODY.len()
+        );
+        let _ = stream.write_all(forbidden.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
+    let mut lines = head_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        const BAD_REQ: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let _ = stream.write_all(BAD_REQ).await;
+        let _ = stream.shutdown().await;
+        return;
+    };
+    let mut parts = req_line.split_ascii_whitespace();
+    let (Some(method_raw), Some(target_raw), Some(ver_raw), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        const BAD_REQ: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let _ = stream.write_all(BAD_REQ).await;
+        let _ = stream.shutdown().await;
+        return;
+    };
+    if !method_raw.eq_ignore_ascii_case("OPTIONS") || !ver_raw.starts_with("HTTP/1.") {
+        const BAD_REQ: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let _ = stream.write_all(BAD_REQ).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+    let path = extract_raw_request_path(target_raw);
+
+    let mut host_val: Option<&str> = None;
+    let mut host_count = 0usize;
+    let mut origin_val: Option<&str> = None;
+    let mut origin_count = 0usize;
+    let mut sec_fetch_site: Option<&str> = None;
+    let mut sec_fetch_mode: Option<&str> = None;
+    let mut acrm: Option<&str> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let name_trimmed = name.trim();
+        let val_trimmed = val.trim();
+        if name_trimmed.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            host_val = Some(val_trimmed);
+        } else if name_trimmed.eq_ignore_ascii_case("origin") {
+            origin_count += 1;
+            origin_val = Some(val_trimmed);
+        } else if name_trimmed.eq_ignore_ascii_case("sec-fetch-site") {
+            sec_fetch_site = Some(val_trimmed);
+        } else if name_trimmed.eq_ignore_ascii_case("sec-fetch-mode") {
+            sec_fetch_mode = Some(val_trimmed);
+        } else if name_trimmed.eq_ignore_ascii_case("access-control-request-method") {
+            acrm = Some(val_trimmed);
+        }
+    }
+
+    let decision = evaluate_request_access(RequestAccessInput {
+        host: host_val,
+        host_count,
+        origin: origin_val,
+        origin_count,
+        sec_fetch_site,
+        sec_fetch_mode,
+        acrm,
+        method: &Method::OPTIONS,
+        path,
+        is_options: true,
+        expected_port,
+    });
+
+    let resp = match decision {
+        Ok(CorsGrant::Extension(orig)) => format!(
+            "HTTP/1.1 204 No Content\r\n\
+Access-Control-Allow-Origin: {orig}\r\n\
 Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
+Access-Control-Allow-Headers: Content-Type, Accept\r\n\
 Access-Control-Allow-Private-Network: true\r\n\
+Vary: Origin\r\n\
 Connection: close\r\n\
 Content-Length: 0\r\n\
-\r\n";
+\r\n"
+        ),
+        Ok(CorsGrant::DocsStatusOnly(orig)) => format!(
+            "HTTP/1.1 204 No Content\r\n\
+Access-Control-Allow-Origin: {orig}\r\n\
+Access-Control-Allow-Methods: GET, OPTIONS\r\n\
+Access-Control-Allow-Headers: Content-Type, Accept\r\n\
+Access-Control-Allow-Private-Network: true\r\n\
+Vary: Origin\r\n\
+Connection: close\r\n\
+Content-Length: 0\r\n\
+\r\n"
+        ),
+        Ok(CorsGrant::None) => "HTTP/1.1 204 No Content\r\n\
+Vary: Origin\r\n\
+Connection: close\r\n\
+Content-Length: 0\r\n\
+\r\n"
+            .to_owned(),
+        Err(()) => format!(
+            "HTTP/1.1 403 Forbidden\r\n\
+Content-Type: application/json; charset=utf-8\r\n\
+Vary: Origin\r\n\
+Connection: close\r\n\
+Content-Length: {}\r\n\
+\r\n\
+{FORBIDDEN_JSON_BODY}",
+            FORBIDDEN_JSON_BODY.len()
+        ),
+    };
 
-    let _ = stream.write_all(OPTIONS_RESP).await;
+    let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.shutdown().await;
 }
 
@@ -1304,33 +1458,380 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
         .route("/poll", any(handle_poll))
         .fallback(handle_not_found)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-        .layer(middleware::from_fn(cors_pna_middleware))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&inner),
+            cors_pna_middleware,
+        ))
         .with_state(inner)
 }
 
-fn attach_cors_pna_headers(resp: &mut Response) {
-    let headers = resp.headers_mut();
-    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    headers.insert(
-        ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
-    headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
-    headers.insert(HEADER_ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
-    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OriginPolicy {
+    NoOrigin,
+    Extension(String),
+    DocsStatusOnly(String),
+    Rejected,
 }
 
-async fn cors_pna_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
-    if req.method() == Method::OPTIONS {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CorsGrant {
+    None,
+    Extension(String),
+    DocsStatusOnly(String),
+}
+
+struct RequestAccessInput<'a> {
+    host: Option<&'a str>,
+    host_count: usize,
+    origin: Option<&'a str>,
+    origin_count: usize,
+    sec_fetch_site: Option<&'a str>,
+    sec_fetch_mode: Option<&'a str>,
+    acrm: Option<&'a str>,
+    method: &'a Method,
+    path: &'a str,
+    is_options: bool,
+    expected_port: u16,
+}
+
+fn is_valid_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn classify_origin(origin_raw: Option<&str>) -> OriginPolicy {
+    let Some(raw) = origin_raw else {
+        return OriginPolicy::NoOrigin;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+    {
+        return OriginPolicy::Rejected;
+    }
+
+    let expected_chrome = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
+    if trimmed.eq_ignore_ascii_case(&expected_chrome) {
+        return OriginPolicy::Extension(expected_chrome);
+    }
+
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && scheme.eq_ignore_ascii_case("moz-extension")
+        && is_valid_uuid(rest)
+    {
+        return OriginPolicy::Extension(format!("moz-extension://{}", rest.to_ascii_lowercase()));
+    }
+
+    if trimmed.eq_ignore_ascii_case(DOCS_ALLOWED_ORIGIN) {
+        return OriginPolicy::DocsStatusOnly(DOCS_ALLOWED_ORIGIN.to_owned());
+    }
+
+    OriginPolicy::Rejected
+}
+
+fn is_allowed_loopback_host(host_raw: Option<&str>, expected_port: u16) -> bool {
+    let Some(raw) = host_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if raw.bytes().any(|b| {
+        b.is_ascii_whitespace() || b < 0x20 || b == 0x7f || matches!(b, b'@' | b'/' | b'\\')
+    }) {
+        return false;
+    }
+
+    let (host_part, port_opt) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            return false;
+        };
+        let addr = &rest[..end_bracket];
+        let tail = &rest[end_bracket + 1..];
+        let port_str = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (addr, port_str)
+    } else if let Some((h, p)) = raw.split_once(':') {
+        if p.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (raw, None)
+    };
+
+    let host_ok = host_part == "127.0.0.1"
+        || host_part.eq_ignore_ascii_case("localhost")
+        || host_part == "::1";
+    if !host_ok {
+        return false;
+    }
+
+    if let Some(p_str) = port_opt {
+        if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(p) = p_str.parse::<u16>() else {
+            return false;
+        };
+        if p == 0 || (expected_port != 0 && p != expected_port) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_rejected_fetch_metadata(sec_fetch_site: Option<&str>, sec_fetch_mode: Option<&str>) -> bool {
+    let Some(site) = sec_fetch_site.map(|s| s.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    let Some(mode) = sec_fetch_mode.map(|s| s.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    matches!(site.as_str(), "cross-site" | "same-site")
+        && matches!(
+            mode.as_str(),
+            "no-cors" | "navigate" | "nested-navigate" | "websocket"
+        )
+}
+
+fn is_mutating_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/set_engine_state"
+            | "/set_auto_sync"
+            | "/set_single_monitor"
+            | "/action_feedback"
+            | "/tab_visibility"
+            | "/quick_switch"
+            | "/shutdown"
+            | "/set_hotkey"
+            | "/set_hotkeys"
+            | "/check_hotkey_conflicts"
+            | "/remap_external_hotkey"
+            | "/restore_external_hotkey"
+            | "/set_gamepad"
+            | "/gamepad/record/start"
+            | "/gamepad/record/cancel"
+            | "/check_gamepad_conflicts"
+            | "/report_state"
+            | "/trigger_diagnostic"
+            | "/save_diagnostic_note"
+            | "/attach_diagnostic_browser"
+            | "/open_diagnostics"
+            | "/trigger_sync"
+            | "/set_language"
+            | "/set_minimap_tracking"
+            | "/set_nav_hud"
+            | "/set_radar"
+            | "/set_audio"
+            | "/nearby_pins"
+            | "/nav_command"
+            | "/plan_tsp_route"
+            | "/lan_companion"
+            | "/lan_pins"
+            | "/launch_borderless"
+            | "/cross_map_export"
+            | "/calibrate_provider"
+            | "/cross_map_import_preview"
+    )
+}
+
+fn is_read_only_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/status" | "/poll" | "/browser_state" | "/gamepad/record/status"
+    )
+}
+
+fn is_dual_method_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/route" | "/app_update" | "/cross_map_import_history"
+    )
+}
+
+fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, ()> {
+    if input.host_count != 1 || input.origin_count > 1 {
+        return Err(());
+    }
+    if !is_allowed_loopback_host(input.host, input.expected_port) {
+        return Err(());
+    }
+    match classify_origin(input.origin) {
+        OriginPolicy::Rejected => Err(()),
+        OriginPolicy::Extension(orig) => Ok(CorsGrant::Extension(orig)),
+        OriginPolicy::DocsStatusOnly(orig) => {
+            let path_ok = input.path == "/status";
+            let method_ok = if input.is_options {
+                input
+                    .acrm
+                    .is_none_or(|m| m.trim().eq_ignore_ascii_case("GET"))
+            } else {
+                *input.method == Method::GET
+            };
+            if path_ok && method_ok {
+                Ok(CorsGrant::DocsStatusOnly(orig))
+            } else {
+                Err(())
+            }
+        }
+        OriginPolicy::NoOrigin => {
+            if is_rejected_fetch_metadata(input.sec_fetch_site, input.sec_fetch_mode) {
+                Err(())
+            } else {
+                Ok(CorsGrant::None)
+            }
+        }
+    }
+}
+
+fn attach_cors_pna_headers(resp: &mut Response, grant: &CorsGrant) {
+    let headers = resp.headers_mut();
+    headers.insert(VARY, HeaderValue::from_static("Origin"));
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+
+    match grant {
+        CorsGrant::Extension(origin) => {
+            if let Ok(origin_val) = HeaderValue::from_str(origin) {
+                headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+            }
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, OPTIONS"),
+            );
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Content-Type, Accept"),
+            );
+            headers.insert(HEADER_ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
+        }
+        CorsGrant::DocsStatusOnly(origin) => {
+            if let Ok(origin_val) = HeaderValue::from_str(origin) {
+                headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+            }
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, OPTIONS"),
+            );
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Content-Type, Accept"),
+            );
+            headers.insert(HEADER_ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
+        }
+        CorsGrant::None => {}
+    }
+}
+
+fn forbidden_no_cors_response() -> Response {
+    let mut resp = json_response(
+        StatusCode::FORBIDDEN,
+        &json!({"ok": false, "error": "Forbidden"}),
+    );
+    let headers = resp.headers_mut();
+    headers.insert(VARY, HeaderValue::from_static("Origin"));
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
+fn header_str_checked<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a str>, ()> {
+    match headers.get(name) {
+        Some(v) => v.to_str().map(Some).map_err(|_| ()),
+        None => Ok(None),
+    }
+}
+
+async fn cors_pna_middleware(
+    State(inner): State<Arc<SyncInner>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(ConnectInfo(PeerAddr(addr))) = req.extensions().get::<ConnectInfo<PeerAddr>>()
+        && !addr.ip().is_loopback()
+    {
+        return forbidden_no_cors_response();
+    }
+
+    let headers = req.headers();
+    let host_count = headers.get_all(HOST).iter().count();
+    let origin_count = headers.get_all(ORIGIN).iter().count();
+    let Ok(host) = header_str_checked(headers, &HOST) else {
+        return forbidden_no_cors_response();
+    };
+    let Ok(origin) = header_str_checked(headers, &ORIGIN) else {
+        return forbidden_no_cors_response();
+    };
+    let Ok(sec_fetch_site) = header_str_checked(headers, &HEADER_SEC_FETCH_SITE) else {
+        return forbidden_no_cors_response();
+    };
+    let Ok(sec_fetch_mode) = header_str_checked(headers, &HEADER_SEC_FETCH_MODE) else {
+        return forbidden_no_cors_response();
+    };
+    let Ok(acrm) = header_str_checked(headers, &HEADER_ACRM) else {
+        return forbidden_no_cors_response();
+    };
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let expected_port = inner.port.load(Ordering::Acquire);
+    let is_options = method == Method::OPTIONS;
+
+    let Ok(grant) = evaluate_request_access(RequestAccessInput {
+        host,
+        host_count,
+        origin,
+        origin_count,
+        sec_fetch_site,
+        sec_fetch_mode,
+        acrm,
+        method: &method,
+        path: &path,
+        is_options,
+        expected_port,
+    }) else {
+        return forbidden_no_cors_response();
+    };
+
+    if is_options {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         resp.headers_mut()
             .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-        attach_cors_pna_headers(&mut resp);
+        attach_cors_pna_headers(&mut resp, &grant);
+        return resp;
+    }
+
+    let method_forbidden = (is_mutating_route(&path) && method != Method::POST)
+        || (is_read_only_route(&path) && method != Method::GET)
+        || (is_dual_method_route(&path) && !matches!(method, Method::GET | Method::POST));
+    if method_forbidden {
+        let mut resp = json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"ok": false, "error": "Forbidden"}),
+        );
+        attach_cors_pna_headers(&mut resp, &grant);
         return resp;
     }
 
     let mut resp = next.run(req).await;
-    attach_cors_pna_headers(&mut resp);
+    attach_cors_pna_headers(&mut resp, &grant);
     resp
 }
 
@@ -1446,7 +1947,19 @@ async fn handle_not_found() -> Response {
 // Route Handlers (27 logical routes / 28 URL paths)
 // ---------------------------------------------------------------------------
 
-async fn handle_status(State(inner): State<Arc<SyncInner>>) -> Response {
+async fn handle_status(State(inner): State<Arc<SyncInner>>, headers: HeaderMap) -> Response {
+    if matches!(
+        classify_origin(headers.get(ORIGIN).and_then(|v| v.to_str().ok())),
+        OriginPolicy::DocsStatusOnly(_)
+    ) {
+        return json_response(
+            StatusCode::OK,
+            &json!({
+                "status": "connected",
+                "version": gh_core::APP_VERSION,
+            }),
+        );
+    }
     mark_client_poll(&inner);
 
     let (queue_len, latest_seq, last_sync) = {
@@ -1877,52 +2390,6 @@ async fn handle_shutdown(
     json_response(StatusCode::OK, &payload)
 }
 
-fn parse_query_params(raw_query: Option<&str>) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Some(qs) = raw_query else {
-        return out;
-    };
-    for pair in qs.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        let k_dec = percent_decode_form(k);
-        let v_dec = percent_decode_form(v);
-        out.insert(k_dec, v_dec);
-    }
-    out
-}
-
-fn percent_decode_form(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let h1 = (bytes[i + 1] as char).to_digit(16);
-            let h2 = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(d1), Some(d2)) = (h1, h2) {
-                out.push(((d1 << 4) | d2) as u8);
-                i += 3;
-                continue;
-            }
-            out.push(bytes[i]);
-            i += 1;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> (bool, String) {
     let norm = new_key.trim().to_ascii_lowercase();
     if norm.is_empty() {
@@ -1953,15 +2420,9 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
 
 async fn handle_set_hotkey(
     State(inner): State<Arc<SyncInner>>,
-    RawQuery(raw_query): RawQuery,
     body: Bytes,
 ) -> Response {
-    let mut req_map = parse_lenient_json_map(&body);
-    if req_map.is_empty() {
-        for (k, v) in parse_query_params(raw_query.as_deref()) {
-            req_map.insert(k, Value::String(v.trim().to_owned()));
-        }
-    }
+    let req_map = parse_lenient_json_map(&body);
 
     let cb_opt = inner
         .callbacks
@@ -2484,7 +2945,7 @@ async fn handle_trigger_diagnostic(
         .read()
         .expect("diagnostic lock poisoned")
         .clone();
-    let bundle_res = if let Some(svc) = svc_opt {
+    let mut bundle_res = if let Some(svc) = svc_opt {
         match tokio::task::spawn_blocking(move || svc.trigger_diagnostic_ex(&req_val)).await {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => json!({"success": false, "error": e.to_string()}),
@@ -2493,6 +2954,10 @@ async fn handle_trigger_diagnostic(
     } else {
         json!({"success": false, "error": "DiagnosticService not configured"})
     };
+    if let Value::Object(ref mut m) = bundle_res {
+        m.remove("bundle_dir");
+        m.remove("zip_path");
+    }
 
     json_response(StatusCode::OK, &json!({"ok": true, "bundle": bundle_res}))
 }
@@ -2786,7 +3251,6 @@ fn save_diagnostic_note_standalone(
     json!({
         "ok": true,
         "folder_name": folder_name,
-        "note_path": note_path.to_string_lossy().into_owned(),
         "user_note": note_clean,
     })
 }
@@ -2828,7 +3292,7 @@ async fn handle_save_diagnostic_note(
         .read()
         .expect("diagnostic lock poisoned")
         .clone();
-    let note_res = if let Some(svc) = svc_opt {
+    let mut note_res = if let Some(svc) = svc_opt {
         let fname = folder_name.clone();
         let n = note.clone();
         match tokio::task::spawn_blocking(move || svc.save_diagnostic_note_ex(&fname, &n, create_zip)).await {
@@ -2848,6 +3312,9 @@ async fn handle_save_diagnostic_note(
         .await
         .unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
     };
+    if let Value::Object(ref mut m) = note_res {
+        m.remove("note_path");
+    }
 
     let status = if note_res.get("ok").and_then(Value::as_bool) == Some(true) {
         StatusCode::OK
@@ -4805,23 +5272,37 @@ mod tests {
     }
 
     fn assert_cors_pna(headers: &reqwest::header::HeaderMap) {
+        assert_eq!(headers.get("vary").and_then(|v| v.to_str().ok()), Some("Origin"));
+        assert!(headers.get("access-control-allow-origin").is_none());
+        assert!(headers.get("access-control-allow-private-network").is_none());
+        assert_eq!(
+            headers.get("connection").and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
+    }
+
+    fn assert_cors_pna_for_origin(
+        headers: &reqwest::header::HeaderMap,
+        expected_origin: &str,
+        expected_methods: &str,
+    ) {
         assert_eq!(
             headers
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some(expected_origin)
         );
         assert_eq!(
             headers
                 .get("access-control-allow-methods")
                 .and_then(|v| v.to_str().ok()),
-            Some("GET, POST, OPTIONS")
+            Some(expected_methods)
         );
         assert_eq!(
             headers
                 .get("access-control-allow-headers")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("Content-Type, Accept")
         );
         assert_eq!(
             headers
@@ -4829,6 +5310,7 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("true")
         );
+        assert_eq!(headers.get("vary").and_then(|v| v.to_str().ok()), Some("Origin"));
         assert_eq!(
             headers.get("connection").and_then(|v| v.to_str().ok()),
             Some("close")
@@ -5069,15 +5551,23 @@ mod tests {
         assert_eq!(r_hks["results"]["sync"]["ok"], true);
         assert_eq!(r_hks["results"]["nav_toggle"]["ok"], true);
 
-        let r_hk_q = cli
+        let r_hk_get = cli
             .get(format!("{base}/set_hotkey?action=switch&hotkey=alt%2Bp"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_hk_get.status(), 403);
+
+        let r_hk_post = cli
+            .post(format!("{base}/set_hotkey"))
+            .json(&json!({"action": "switch", "hotkey": "alt+p"}))
             .send()
             .await
             .unwrap()
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(r_hk_q["results"]["switch"]["hotkey"], "alt+p");
+        assert_eq!(r_hk_post["results"]["switch"]["hotkey"], "alt+p");
 
         // 6. /set_language, /set_audio, /set_nav_hud custom_pos [0.0, 0.98] clamp
         assert_eq!(
@@ -5758,7 +6248,9 @@ mod tests {
         let ev1 = fw1.await.unwrap();
         assert_eq!(ev1["type"], "UNINSTALL_EXTENSION");
 
-        // 2. Browser-originated request with Origin header must NOT trigger UNINSTALL_EXTENSION or skip_exit_update.
+        // 2. Disallowed web Origin is rejected outright with 403; allowlisted extension Origin can
+        //    shut down the server via POST /shutdown, yet STILL cannot trigger UNINSTALL_EXTENSION
+        //    or skip_exit_update (native loopback without Origin only).
         let srv2 = SyncServer::new(SyncServerConfig {
             port: 0,
             ..Default::default()
@@ -5777,9 +6269,22 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        let resp2: Value = cli
+        let resp_evil = cli
             .post(format!("{base2}/shutdown"))
             .header("Origin", "https://evil.example")
+            .json(&json!({"uninstall_extension": true, "skip_exit_update": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_evil.status(), StatusCode::FORBIDDEN);
+        assert!(!srv2.should_skip_exit_update());
+
+        let resp2: Value = cli
+            .post(format!("{base2}/shutdown"))
+            .header(
+                "Origin",
+                format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID),
+            )
             .json(&json!({"uninstall_extension": true, "skip_exit_update": true}))
             .send()
             .await
@@ -6006,24 +6511,9 @@ mod tests {
     }
 
     fn assert_raw_cors_pna(headers: &HashMap<String, String>) {
-        assert_eq!(
-            headers.get("access-control-allow-origin").map(String::as_str),
-            Some("*")
-        );
-        assert_eq!(
-            headers.get("access-control-allow-methods").map(String::as_str),
-            Some("GET, POST, OPTIONS")
-        );
-        assert_eq!(
-            headers.get("access-control-allow-headers").map(String::as_str),
-            Some("*")
-        );
-        assert_eq!(
-            headers
-                .get("access-control-allow-private-network")
-                .map(String::as_str),
-            Some("true")
-        );
+        assert_eq!(headers.get("vary").map(String::as_str), Some("Origin"));
+        assert!(!headers.contains_key("access-control-allow-origin"));
+        assert!(!headers.contains_key("access-control-allow-private-network"));
         assert_eq!(headers.get("connection").map(String::as_str), Some("close"));
     }
 
@@ -7539,5 +8029,222 @@ mod tests {
             assert_eq!(eph_val["owner_tab_id"], "tab_hl");
         }
         srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn sync_server_enforces_origin_host_fetch_metadata_methods_and_path_redaction() {
+        let tmp = make_temp_dir("sec_hardening");
+        let diag_dir = tmp.join("diagnostics");
+        let valid_bundle = diag_dir.join("diag_20261206_010203");
+        std::fs::create_dir_all(&valid_bundle).unwrap();
+        std::fs::write(valid_bundle.join("03_report.json"), r#"{"ok":true}"#).unwrap();
+
+        let srv = SyncServer::new(SyncServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            poll_timeout: Duration::from_millis(120),
+            diagnostics_dir: Some(diag_dir),
+            diagnostic_service: Some(Arc::new(MockDiagnosticService)),
+            callbacks: Some(Arc::new(MockBorderlessCallbacks)),
+            ..Default::default()
+        });
+        let port = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        let pinned_ext_origin = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
+        let firefox_ext_origin = "moz-extension://12345678-1234-4abc-8def-0123456789ab";
+
+        // 1. Allowlisted Chrome & Firefox extensions get echoed ACAO + Vary: Origin + ACAPN
+        for origin in [pinned_ext_origin.as_str(), firefox_ext_origin] {
+            let opt = cli
+                .request(reqwest::Method::OPTIONS, format!("{base}/launch_borderless"))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "POST")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(opt.status(), 204, "OPTIONS for {origin}");
+            assert_cors_pna_for_origin(opt.headers(), origin, "GET, POST, OPTIONS");
+
+            let st = cli
+                .get(format!("{base}/status"))
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(st.status(), 200);
+            assert_cors_pna_for_origin(st.headers(), origin, "GET, POST, OPTIONS");
+            let body: Value = st.json().await.unwrap();
+            assert!(body.get("hotkey_sync").is_some());
+        }
+
+        // 2. Docs origin allowed ONLY for GET/OPTIONS /status with minimal payload
+        let docs_opt = cli
+            .request(reqwest::Method::OPTIONS, format!("{base}/status"))
+            .header("Origin", DOCS_ALLOWED_ORIGIN)
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(docs_opt.status(), 204);
+        assert_cors_pna_for_origin(docs_opt.headers(), DOCS_ALLOWED_ORIGIN, "GET, OPTIONS");
+
+        let docs_opt_post = cli
+            .request(reqwest::Method::OPTIONS, format!("{base}/status"))
+            .header("Origin", DOCS_ALLOWED_ORIGIN)
+            .header("Access-Control-Request-Method", "POST")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(docs_opt_post.status(), 403);
+        assert!(docs_opt_post.headers().get("access-control-allow-origin").is_none());
+
+        let docs_st = cli
+            .get(format!("{base}/status"))
+            .header("Origin", DOCS_ALLOWED_ORIGIN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(docs_st.status(), 200);
+        assert_cors_pna_for_origin(docs_st.headers(), DOCS_ALLOWED_ORIGIN, "GET, OPTIONS");
+        let docs_body: Value = docs_st.json().await.unwrap();
+        assert_eq!(
+            docs_body,
+            json!({"status": "connected", "version": gh_core::APP_VERSION})
+        );
+
+        let docs_other = cli
+            .get(format!("{base}/poll?since=-1"))
+            .header("Origin", DOCS_ALLOWED_ORIGIN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(docs_other.status(), 403);
+        assert!(docs_other.headers().get("access-control-allow-origin").is_none());
+
+        // 3. Disallowed origins (arbitrary websites, null, unpinned extension, invalid moz-extension)
+        for bad_origin in [
+            "https://evil.example",
+            "http://localhost:9000",
+            "http://127.0.0.1:3000",
+            "null",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "moz-extension://not-a-uuid",
+            "https://tuanminh26596.github.io.evil.com",
+        ] {
+            let opt = cli
+                .request(reqwest::Method::OPTIONS, format!("{base}/status"))
+                .header("Origin", bad_origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(opt.status(), 403, "OPTIONS must reject {bad_origin}");
+            assert!(opt.headers().get("access-control-allow-origin").is_none());
+
+            let simple_post = cli
+                .post(format!("{base}/launch_borderless"))
+                .header("Origin", bad_origin)
+                .header("Content-Type", "text/plain")
+                .body(r#"{"exe_path":"C:\\Windows\\System32\\notepad.exe","force":true}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(simple_post.status(), 403, "simple POST must reject {bad_origin}");
+            assert!(simple_post.headers().get("access-control-allow-origin").is_none());
+        }
+
+        // 4. DNS rebinding & wrong-port & duplicate Host/Origin checks via raw TCP
+        let wrong_port = if port == 9999 { 9998 } else { 9999 };
+        for bad_raw_req in [
+            format!("GET /status HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+            format!("OPTIONS /status HTTP/1.1\r\nHost: evil.example:{port}\r\nOrigin: {pinned_ext_origin}\r\n\r\n"),
+            format!("OPTIONS /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {pinned_ext_origin}\r\nOrigin: https://evil.example\r\n\r\n"),
+        ] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream.write_all(bad_raw_req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let (code, hdrs, _) = parse_raw_http_response(&raw);
+            assert_eq!(code, 403, "bad raw request not rejected: {bad_raw_req:?}");
+            assert!(!hdrs.contains_key("access-control-allow-origin"));
+        }
+
+        // 5. Fetch Metadata blocks cross-site no-cors/navigate without Origin, allows cors mode
+        let fm_blocked = cli
+            .post(format!("{base}/launch_borderless"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Sec-Fetch-Mode", "no-cors")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fm_blocked.status(), 403);
+
+        let fm_nav_blocked = cli
+            .get(format!("{base}/status"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Sec-Fetch-Mode", "navigate")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fm_nav_blocked.status(), 403);
+
+        let fm_ext_cors_ok = cli
+            .get(format!("{base}/status"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Sec-Fetch-Mode", "cors")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fm_ext_cors_ok.status(), 200);
+
+        // 6. State-changing routes forbid GET with 403
+        for route in [
+            "/launch_borderless",
+            "/quick_switch",
+            "/set_hotkey",
+            "/set_hotkeys",
+            "/set_engine_state",
+            "/lan_companion",
+            "/trigger_sync",
+            "/shutdown",
+            "/nav_command",
+            "/set_language",
+        ] {
+            let r = cli.get(format!("{base}{route}")).send().await.unwrap();
+            assert_eq!(r.status(), 403, "GET {route} should return 403");
+        }
+
+        // 7. Diagnostic endpoints strip absolute filesystem paths over HTTP
+        let diag_resp: Value = cli
+            .post(format!("{base}/trigger_diagnostic"))
+            .json(&json!({"note": "sec check"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(diag_resp["bundle"].get("bundle_dir").is_none());
+        assert!(diag_resp["bundle"].get("zip_path").is_none());
+
+        let note_resp: Value = cli
+            .post(format!("{base}/save_diagnostic_note"))
+            .json(&json!({"folder_name": "diag_20261206_010203", "note": "sec note"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(note_resp["ok"], true);
+        assert!(note_resp.get("note_path").is_none());
+
+        srv.stop().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

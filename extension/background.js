@@ -18,6 +18,45 @@ const ALARM_NAME = 'gh-keepalive-poll';
 const MAP_DEFAULT_URL = GHMapProviders.getProvider('hoyolab').defaultUrl;
 const NATIVE_HOST_NAME = 'com.genshinhelper.host';
 
+const MAP_TAB_ALLOWED_ROUTES = Object.freeze({
+  '/status': Object.freeze(['GET']),
+  '/route': Object.freeze(['GET', 'POST']),
+  '/action_feedback': Object.freeze(['POST']),
+  '/tab_visibility': Object.freeze(['POST']),
+  '/report_state': Object.freeze(['POST']),
+  '/nearby_pins': Object.freeze(['POST']),
+  '/lan_pins': Object.freeze(['POST']),
+  '/nav_command': Object.freeze(['POST']),
+  '/plan_tsp_route': Object.freeze(['POST']),
+  '/cross_map_export': Object.freeze(['POST']),
+  '/calibrate_provider': Object.freeze(['POST']),
+  '/save_diagnostic_note': Object.freeze(['POST']),
+  '/open_diagnostics': Object.freeze(['POST'])
+});
+
+function isAllowedMapTabApiRequest(path, method) {
+  if (typeof path !== 'string' || !path.startsWith('/')) return false;
+  if (/[?#\\\s]/.test(path) || path.includes('..')) return false;
+  if (!Object.prototype.hasOwnProperty.call(MAP_TAB_ALLOWED_ROUTES, path)) return false;
+  const normMethod = String(method || 'GET').toUpperCase();
+  return MAP_TAB_ALLOWED_ROUTES[path].includes(normMethod);
+}
+
+function isTrustedExtensionPageSender(sender) {
+  if (!sender || typeof sender !== 'object') return false;
+  if (sender.id && typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id && sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  const extBase = (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function')
+    ? chrome.runtime.getURL('')
+    : '';
+  if (!extBase) return false;
+  const url = typeof sender.url === 'string' ? sender.url : '';
+  if (url.startsWith(extBase)) return true;
+  const tabUrl = sender.tab && typeof sender.tab.url === 'string' ? sender.tab.url : '';
+  return !url && tabUrl.startsWith(extBase);
+}
+
 function getConnectedProvidersSummary() {
   const providerCounts = {};
   let activeProvider = null;
@@ -1379,11 +1418,24 @@ async function attachHoYoLABViewportToBundle(folderName) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
+  const trustedExt = isTrustedExtensionPageSender(sender);
+
+  if (msg.kind === 'GET_I18N_BUNDLES') {
+    loadI18nBundlesInSw().then((bundles) => {
+      sendResponse({ ok: true, bundles });
+    });
+    return true;
+  }
 
   if (msg.kind === 'API_REQUEST') {
     const path = typeof msg.path === 'string' ? msg.path : '';
     if (!path.startsWith('/')) {
       sendResponse({ ok: false, status: 0, data: null, error: 'Invalid API path' });
+      return false;
+    }
+    const method = String(msg.method || 'GET').toUpperCase();
+    if (!trustedExt && !isAllowedMapTabApiRequest(path, method)) {
+      sendResponse({ ok: false, status: 403, data: null, error: 'Forbidden API route from web tab' });
       return false;
     }
     const senderTabId = (sender && sender.tab && typeof sender.tab.id === 'number') ? sender.tab.id : null;
@@ -1401,7 +1453,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
     }
-    const method = (msg.method || 'GET').toUpperCase();
     const timeoutMs = path.startsWith('/cross_map_import_preview')
       ? 120000
       : (path.startsWith('/cross_map_export')
@@ -1411,6 +1462,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               : (path.startsWith('/app_update') || path.startsWith('/cross_map_import_history') ? 20000 : 12000)));
     fetchApi(path, method, msg.body, timeoutMs).then(sendResponse);
     return true;
+  }
+
+  if (!trustedExt) {
+    sendResponse({ ok: false, error: 'Forbidden message from web tab' });
+    return false;
   }
 
   if (msg.kind === 'TRIGGER_DIAGNOSTIC_FLOW') {
@@ -2243,13 +2299,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } catch (err) {
       sendResponse({ ok: false, error: (err && err.message) ? err.message : 'Failed to open route URL' });
     }
-    return true;
-  }
-
-  if (msg.kind === 'GET_I18N_BUNDLES') {
-    loadI18nBundlesInSw().then((bundles) => {
-      sendResponse({ ok: true, bundles });
-    });
     return true;
   }
 

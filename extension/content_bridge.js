@@ -135,8 +135,38 @@
   }
   window.__gh_bridge_reconnect_now = reconnectNow;
 
+  const MAP_TAB_ALLOWED_ROUTES = Object.freeze({
+    '/status': Object.freeze(['GET']),
+    '/route': Object.freeze(['GET', 'POST']),
+    '/action_feedback': Object.freeze(['POST']),
+    '/tab_visibility': Object.freeze(['POST']),
+    '/report_state': Object.freeze(['POST']),
+    '/nearby_pins': Object.freeze(['POST']),
+    '/lan_pins': Object.freeze(['POST']),
+    '/nav_command': Object.freeze(['POST']),
+    '/plan_tsp_route': Object.freeze(['POST']),
+    '/cross_map_export': Object.freeze(['POST']),
+    '/calibrate_provider': Object.freeze(['POST']),
+    '/save_diagnostic_note': Object.freeze(['POST']),
+    '/open_diagnostics': Object.freeze(['POST'])
+  });
+
+  function isAllowedMapTabApiRequest(path, method) {
+    if (typeof path !== 'string' || !path.startsWith('/')) return false;
+    if (/[?#\\\s]/.test(path) || path.includes('..')) return false;
+    if (!Object.prototype.hasOwnProperty.call(MAP_TAB_ALLOWED_ROUTES, path)) return false;
+    const normMethod = String(method || 'GET').toUpperCase();
+    return MAP_TAB_ALLOWED_ROUTES[path].includes(normMethod);
+  }
+
   window.addEventListener('message', (e) => {
-    if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-bg') {
+    if (
+      e.source !== window ||
+      e.origin !== window.location.origin ||
+      !e.data ||
+      e.data.__gh_ext !== true ||
+      e.data.dir !== 'to-bg'
+    ) {
       return;
     }
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {
@@ -145,7 +175,21 @@
     }
 
     const { reqId, kind, path, method, body } = e.data;
-    if (kind !== 'API_REQUEST' && !path) {
+    if (kind !== 'API_REQUEST') {
+      return;
+    }
+    const normMethod = String(method || 'GET').toUpperCase();
+    if (!isAllowedMapTabApiRequest(path, normMethod)) {
+      window.postMessage(
+        {
+          __gh_ext: true,
+          dir: 'to-page',
+          kind: 'API_RESPONSE',
+          reqId,
+          response: { ok: false, status: 403, data: null, error: 'Forbidden API route from web tab' }
+        },
+        window.location.origin
+      );
       return;
     }
 
@@ -154,7 +198,7 @@
         {
           kind: 'API_REQUEST',
           path,
-          method: method || 'GET',
+          method: normMethod,
           body
         },
         (response) => {

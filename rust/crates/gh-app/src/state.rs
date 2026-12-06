@@ -2875,7 +2875,6 @@ impl AppState {
                     "zip_name": bundle.get("zip_name").and_then(Value::as_str).unwrap_or(""),
                     "zip_created": bundle.get("zip_created").and_then(Value::as_bool).unwrap_or(false),
                     "zip_size_bytes": bundle.get("zip_size_bytes").and_then(Value::as_u64).unwrap_or(0),
-                    "bundle_dir": bundle.get("bundle_dir").and_then(Value::as_str).unwrap_or(""),
                     "has_world_coords": bundle.get("has_world_coords").and_then(Value::as_bool).unwrap_or(false),
                     "reason": bundle.get("reason").and_then(Value::as_str).unwrap_or(""),
                     "summary": bundle.get("summary").cloned().unwrap_or(Value::Null),

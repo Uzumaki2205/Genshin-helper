@@ -1,10 +1,12 @@
 //! UIPI elevation checks, HoYoPlay registry lookup, borderless launch, and
 //! `SetWindowDisplayAffinity` helpers (`src/game_settings.py`).
 
+use crate::authenticode::{AuthenticodeStatus, verify_authenticode_signature};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::io::Read;
 use std::mem::size_of;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,6 +39,7 @@ pub use gh_core::ui_layout::{
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FILE_SHARE_READ_ONLY: u32 = 0x0000_0001;
 const SCHTASKS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Ordered HoYoPlay HKCU registry subkeys and candidate executable names (`src/game_settings.py`).
@@ -558,6 +561,214 @@ pub fn find_genshin_executable() -> Option<PathBuf> {
     find_genshin_executable_with(|subkey| read_hkcu_string_value(subkey, "GameInstallPath"))
 }
 
+fn parse_x500_rdn_fields(subject: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = subject.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            '\\' if in_quotes => {
+                if let Some(next_ch) = chars.next() {
+                    cur.push(next_ch);
+                }
+            }
+            ',' if !in_quotes => {
+                let seg = cur.trim();
+                if let Some((k, v)) = seg.split_once('=') {
+                    out.push((k.trim().to_ascii_uppercase(), v.trim().to_owned()));
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let seg = cur.trim();
+    if let Some((k, v)) = seg.split_once('=') {
+        out.push((k.trim().to_ascii_uppercase(), v.trim().to_owned()));
+    }
+    out
+}
+
+fn normalize_publisher_name(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn is_trusted_publisher_value(norm: &str) -> bool {
+    norm == "cognosphere"
+        || norm == "cognosphere pte. ltd."
+        || norm.starts_with("cognosphere ")
+        || norm.starts_with("cognosphere,")
+        || norm == "mihoyo"
+        || norm.starts_with("mihoyo ")
+        || norm.starts_with("mihoyo,")
+        || norm.starts_with("mihoyo.")
+        || norm.starts_with("shanghai mihoyo")
+        || norm == "hoyoverse"
+        || norm.starts_with("hoyoverse ")
+        || norm.starts_with("hoyoverse,")
+}
+
+/// Returns `true` if the X.500 Authenticode subject belongs to Cognosphere / miHoYo / HoYoverse.
+pub fn is_trusted_genshin_publisher(signer_subject: &str) -> bool {
+    let fields = parse_x500_rdn_fields(signer_subject);
+    let cn_vals: Vec<String> = fields
+        .iter()
+        .filter(|(k, _)| k == "CN")
+        .map(|(_, v)| normalize_publisher_name(v))
+        .filter(|v| !v.is_empty())
+        .collect();
+    if !cn_vals.is_empty() {
+        return cn_vals.iter().any(|v| is_trusted_publisher_value(v));
+    }
+    fields
+        .iter()
+        .filter(|(k, _)| k == "O")
+        .map(|(_, v)| normalize_publisher_name(v))
+        .any(|v| is_trusted_publisher_value(&v))
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Verifies and locks the target Genshin Impact executable (and root-directory DLLs) against
+/// tampering, HKCU hijack, UNC/WebDAV paths, and TOCTOU replacement prior to spawning.
+pub fn verify_and_lock_trusted_genshin_exe(
+    exe: &Path,
+) -> Result<(PathBuf, Vec<std::fs::File>), String> {
+    let pre_meta = std::fs::symlink_metadata(exe)
+        .map_err(|e| format!("Failed to inspect Genshin executable: {e}"))?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err("Refusing symlink or non-regular Genshin executable.".to_owned());
+    }
+
+    let canon_exe = std::fs::canonicalize(exe)
+        .map_err(|e| format!("Failed to canonicalize Genshin executable: {e}"))?;
+    let canon_str = canon_exe.to_string_lossy();
+    if canon_str.to_ascii_uppercase().starts_with(r"\\?\UNC\")
+        || canon_str.starts_with(r"\\") && !canon_str.starts_with(r"\\?\")
+    {
+        return Err("Refusing UNC/network path for Genshin executable.".to_owned());
+    }
+
+    let file_name = canon_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !file_name.eq_ignore_ascii_case("GenshinImpact.exe")
+        && !file_name.eq_ignore_ascii_case("YuanShen.exe")
+    {
+        return Err(format!(
+            "Refusing unexpected executable filename: {file_name:?}"
+        ));
+    }
+
+    let Some(parent) = canon_exe.parent() else {
+        return Err("Genshin executable missing parent directory.".to_owned());
+    };
+    let has_data_dir = ["GenshinImpact_Data", "YuanShen_Data"].iter().any(|dir| {
+        let candidate = parent.join(dir);
+        std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    });
+    if !has_data_dir {
+        return Err("Genshin game data directory (*_Data) not found next to executable.".to_owned());
+    }
+
+    // Lock executable read-share-only before signature verification to prevent TOCTOU swaps.
+    let exe_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_ONLY)
+        .open(&canon_exe)
+        .map_err(|e| format!("Failed to lock Genshin executable: {e}"))?;
+    let post_meta = std::fs::symlink_metadata(&canon_exe)
+        .map_err(|e| format!("Failed to re-inspect Genshin executable: {e}"))?;
+    if post_meta.file_type().is_symlink() || !post_meta.is_file() {
+        return Err("Refusing executable replaced with symlink.".to_owned());
+    }
+
+    match verify_authenticode_signature(&canon_exe) {
+        AuthenticodeStatus::Valid { signer_subject } => {
+            if !is_trusted_genshin_publisher(&signer_subject) {
+                return Err(format!(
+                    "Refusing untrusted Genshin executable signer: {signer_subject}"
+                ));
+            }
+        }
+        AuthenticodeStatus::Unsigned => {
+            return Err("Refusing unsigned Genshin executable.".to_owned());
+        }
+        AuthenticodeStatus::UnknownFormat => {
+            return Err("Refusing unrecognized Genshin executable format.".to_owned());
+        }
+        AuthenticodeStatus::Invalid { reason, .. } => {
+            return Err(format!(
+                "Genshin executable Authenticode verification failed ({reason})."
+            ));
+        }
+    }
+
+    let mut locks = Vec::new();
+    locks.push(exe_lock);
+
+    let entries = std::fs::read_dir(parent)
+        .map_err(|e| format!("Failed to inspect Genshin directory for DLLs: {e}"))?;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let is_dll = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+        if !is_dll {
+            continue;
+        }
+        let dll_meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed to inspect root DLL: {e}"))?;
+        if dll_meta.file_type().is_symlink() || !dll_meta.is_file() {
+            return Err(format!(
+                "Refusing symlink or non-regular DLL in game directory: {}",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+            ));
+        }
+        let dll_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_ONLY)
+            .open(&path)
+            .map_err(|e| format!("Failed to lock root DLL: {e}"))?;
+        match verify_authenticode_signature(&path) {
+            AuthenticodeStatus::Valid { .. } => locks.push(dll_lock),
+            other => {
+                return Err(format!(
+                    "Refusing untrusted/unsigned DLL in game directory ({}): {other:?}",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                ));
+            }
+        }
+    }
+
+    Ok((canon_exe, locks))
+}
+
 /// Launches (or dry-runs) Genshin Impact in Unity borderless windowed mode.
 pub fn launch_genshin_borderless(
     width: Option<u32>,
@@ -565,42 +776,42 @@ pub fn launch_genshin_borderless(
     exe_path: Option<&str>,
     dry_run: bool,
 ) -> BorderlessLaunchResult {
-    let resolved_exe = exe_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| find_genshin_executable().map(|p| p.to_string_lossy().into_owned()));
-
-    let Some(exe) = resolved_exe else {
-        return BorderlessLaunchResult {
-            ok: false,
-            dry_run,
-            exe_path: None,
-            cmd: Vec::new(),
-            pid: None,
-            error: Some("Genshin Impact executable not found in HoYoPlay registry.".to_owned()),
-        };
-    };
-
     // SAFETY: `GetSystemMetrics` with `SM_CXSCREEN` / `SM_CYSCREEN` is safe on any thread.
     let w = width.unwrap_or_else(|| unsafe { GetSystemMetrics(SM_CXSCREEN).max(1) as u32 });
     let h = height.unwrap_or_else(|| unsafe { GetSystemMetrics(SM_CYSCREEN).max(1) as u32 });
 
-    let cmd = match build_borderless_launch_args(w, h, Some(&exe)) {
-        Ok(args) => args,
-        Err(err) => {
+    if dry_run {
+        let resolved_exe = exe_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| find_genshin_executable().map(|p| p.to_string_lossy().into_owned()));
+
+        let Some(exe) = resolved_exe else {
             return BorderlessLaunchResult {
                 ok: false,
-                dry_run,
-                exe_path: Some(exe),
+                dry_run: true,
+                exe_path: None,
                 cmd: Vec::new(),
                 pid: None,
-                error: Some(err.to_string()),
+                error: Some("Genshin Impact executable not found in HoYoPlay registry.".to_owned()),
             };
-        }
-    };
+        };
 
-    if dry_run {
+        let cmd = match build_borderless_launch_args(w, h, Some(&exe)) {
+            Ok(args) => args,
+            Err(err) => {
+                return BorderlessLaunchResult {
+                    ok: false,
+                    dry_run: true,
+                    exe_path: Some(exe),
+                    cmd: Vec::new(),
+                    pid: None,
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+
         return BorderlessLaunchResult {
             ok: true,
             dry_run: true,
@@ -610,6 +821,103 @@ pub fn launch_genshin_borderless(
             error: None,
         };
     }
+
+    let registry_exe = find_genshin_executable();
+    let target_exe = match exe_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => {
+            let Some(ref reg_exe) = registry_exe else {
+                return BorderlessLaunchResult {
+                    ok: false,
+                    dry_run: false,
+                    exe_path: None,
+                    cmd: Vec::new(),
+                    pid: None,
+                    error: Some(
+                        "Refusing explicit exe_path: HoYoPlay executable not found.".to_owned(),
+                    ),
+                };
+            };
+            let Ok(canon_exp) = std::fs::canonicalize(explicit) else {
+                return BorderlessLaunchResult {
+                    ok: false,
+                    dry_run: false,
+                    exe_path: None,
+                    cmd: Vec::new(),
+                    pid: None,
+                    error: Some("Refusing invalid explicit exe_path.".to_owned()),
+                };
+            };
+            let Ok(canon_reg) = std::fs::canonicalize(reg_exe) else {
+                return BorderlessLaunchResult {
+                    ok: false,
+                    dry_run: false,
+                    exe_path: None,
+                    cmd: Vec::new(),
+                    pid: None,
+                    error: Some("HoYoPlay executable could not be canonicalized.".to_owned()),
+                };
+            };
+            if canon_exp != canon_reg {
+                return BorderlessLaunchResult {
+                    ok: false,
+                    dry_run: false,
+                    exe_path: None,
+                    cmd: Vec::new(),
+                    pid: None,
+                    error: Some(
+                        "Refusing exe_path that does not match HoYoPlay registry executable."
+                            .to_owned(),
+                    ),
+                };
+            }
+            canon_reg
+        }
+        None => match registry_exe {
+            Some(p) => p,
+            None => {
+                return BorderlessLaunchResult {
+                    ok: false,
+                    dry_run: false,
+                    exe_path: None,
+                    cmd: Vec::new(),
+                    pid: None,
+                    error: Some(
+                        "Genshin Impact executable not found in HoYoPlay registry.".to_owned(),
+                    ),
+                };
+            }
+        },
+    };
+
+    let (verified_exe, _locks) = match verify_and_lock_trusted_genshin_exe(&target_exe) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return BorderlessLaunchResult {
+                ok: false,
+                dry_run: false,
+                exe_path: None,
+                cmd: Vec::new(),
+                pid: None,
+                error: Some(err),
+            };
+        }
+    };
+
+    let launch_path = strip_verbatim_prefix(&verified_exe);
+    let exe = launch_path.to_string_lossy().into_owned();
+    let cmd = match build_borderless_launch_args(w, h, Some(&exe)) {
+        Ok(args) => args,
+        Err(err) => {
+            return BorderlessLaunchResult {
+                ok: false,
+                dry_run: false,
+                exe_path: Some(exe),
+                cmd: Vec::new(),
+                pid: None,
+                error: Some(err.to_string()),
+            };
+        }
+    };
 
     let mut command = Command::new(&exe);
     if cmd.len() > 1 {
@@ -903,5 +1211,93 @@ mod tests {
   <Actions><Exec><Command>"C:\Program Files\Genshin Helper\GenshinHelper.exe"</Command></Exec></Actions>
 </Task>"#;
         assert!(!scheduled_task_xml_matches_elevated_exe(xml_least, installed));
+    }
+
+    #[test]
+    fn trusted_genshin_publisher_and_exe_verification_reject_hijacks() {
+        assert!(is_trusted_genshin_publisher(
+            "CN=COGNOSPHERE PTE. LTD., O=COGNOSPHERE PTE. LTD., L=Singapore, C=SG"
+        ));
+        assert!(is_trusted_genshin_publisher(
+            r#"CN="miHoYo Co.,Ltd.", O="miHoYo Co.,Ltd.", L=Shanghai, C=CN"#
+        ));
+        assert!(is_trusted_genshin_publisher(
+            r#"CN="Shanghai miHoYo YingTie Technology Co., Ltd.""#
+        ));
+        assert!(!is_trusted_genshin_publisher("OU=Cognosphere, CN=Evil Signer"));
+        assert!(!is_trusted_genshin_publisher("CN=Evil Cognosphere"));
+        assert!(!is_trusted_genshin_publisher("CN=CognosphereEvil"));
+        assert!(!is_trusted_genshin_publisher("CN=Microsoft Corporation"));
+        assert!(!is_trusted_genshin_publisher(""));
+
+        let base = make_temp_dir("trust_exe");
+        let data_dir = base.join("GenshinImpact_Data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        // 1. Non-Genshin executable name rejected
+        let notepad_fake = base.join("notepad.exe");
+        std::fs::write(&notepad_fake, b"stub").expect("write notepad");
+        let err_name = verify_and_lock_trusted_genshin_exe(&notepad_fake).unwrap_err();
+        assert!(err_name.contains("filename"), "got {err_name}");
+
+        // 2. Unsigned GenshinImpact.exe rejected
+        let unsigned_exe = base.join("GenshinImpact.exe");
+        std::fs::write(&unsigned_exe, b"MZ-not-signed").expect("write fake exe");
+        let err_sig = verify_and_lock_trusted_genshin_exe(&unsigned_exe).unwrap_err();
+        assert!(
+            err_sig.contains("unsigned")
+                || err_sig.contains("unrecognized")
+                || err_sig.contains("Authenticode"),
+            "got {err_sig}"
+        );
+
+        // 3. Missing *_Data directory rejected
+        let isolated = make_temp_dir("no_data");
+        let isolated_exe = isolated.join("GenshinImpact.exe");
+        std::fs::write(&isolated_exe, b"MZ-stub").expect("write isolated");
+        let err_data = verify_and_lock_trusted_genshin_exe(&isolated_exe).unwrap_err();
+        assert!(err_data.contains("_Data"), "got {err_data}");
+
+        // 4. Explicit notepad.exe via live launch_genshin_borderless is rejected without spawning
+        let res_notepad = launch_genshin_borderless(
+            Some(1920),
+            Some(1080),
+            Some(r"C:\Windows\System32\notepad.exe"),
+            false,
+        );
+        assert!(!res_notepad.ok);
+        assert!(res_notepad.pid.is_none());
+        assert!(res_notepad.exe_path.is_none());
+        assert!(res_notepad.error.is_some());
+
+        // 5. Embedded-signed non-Cognosphere binary disguised as GenshinImpact.exe fails publisher check
+        let signed_non_genshin = [
+            Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            Path::new(r"C:\Windows\explorer.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file() && matches!(verify_authenticode_signature(p), AuthenticodeStatus::Valid { .. }));
+        if let Some(src_exe) = signed_non_genshin {
+            let copy_dir = make_temp_dir("signed_disguise");
+            std::fs::create_dir_all(copy_dir.join("GenshinImpact_Data")).unwrap();
+            let disguised = copy_dir.join("GenshinImpact.exe");
+            std::fs::copy(src_exe, &disguised).unwrap();
+            let err_pub = verify_and_lock_trusted_genshin_exe(&disguised).unwrap_err();
+            assert!(
+                err_pub.contains("untrusted Genshin executable signer"),
+                "expected untrusted signer error, got {err_pub}"
+            );
+            let _ = std::fs::remove_dir_all(&copy_dir);
+        }
+
+        // 6. If a real Genshin Impact installation is present on this machine, verify it passes read-only
+        if let Some(real_exe) = find_genshin_executable() {
+            let (_canon, locks) = verify_and_lock_trusted_genshin_exe(&real_exe)
+                .expect("installed real Genshin executable should pass verification");
+            drop(locks);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&isolated);
     }
 }

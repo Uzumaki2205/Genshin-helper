@@ -166,6 +166,7 @@ async function main() {
     let swStoppedEvents = 0;
     let swTargetId = null;
     const actionFeedbacks = [];
+    const swRequests = [];
     const waitUntil = async (pred, timeoutMs = 15000, intervalMs = 100) => {
       const deadline = Date.now() + timeoutMs;
       let lastVal = null;
@@ -212,6 +213,11 @@ async function main() {
         if (swSessions.delete(m.params.sessionId)) swDetachedCount++;
       } else if (m.method === 'Fetch.requestPaused' && swSessions.has(m.sessionId)) {
         const path = new URL(m.params.request.url).pathname;
+        swRequests.push({
+          path,
+          method: m.params.request.method || 'GET',
+          headers: m.params.request.headers || {},
+        });
         if (path === '/action_feedback' && m.params.request.postData) {
           try { actionFeedbacks.push(JSON.parse(m.params.request.postData)); } catch (e) {}
         }
@@ -936,8 +942,76 @@ async function main() {
       hlRouteStopRes
     );
 
+    // 9. Confused-deputy defense: web map page cannot proxy admin routes or privileged SW commands
+    const swBeforePageProbe = swRequests.length;
+    const pageDeniedRes = await page.eval(`(async () => {
+      const sendViaBridge = (msg) => new Promise((resolve) => {
+        const reqId = 'sec_probe_' + Math.random().toString(36).slice(2);
+        const timer = setTimeout(() => {
+          window.removeEventListener('message', onMsg);
+          resolve({ ok: false, error: 'timeout' });
+        }, 2500);
+        const onMsg = (e) => {
+          if (e.source === window && e.data && e.data.__gh_ext === true && e.data.dir === 'to-page' && e.data.kind === 'API_RESPONSE' && e.data.reqId === reqId) {
+            clearTimeout(timer);
+            window.removeEventListener('message', onMsg);
+            resolve(e.data.response);
+          }
+        };
+        window.addEventListener('message', onMsg);
+        window.postMessage({ __gh_ext: true, dir: 'to-bg', reqId, ...msg }, window.location.origin);
+      });
+      const r1 = await sendViaBridge({ kind: 'API_REQUEST', path: '/launch_borderless', method: 'POST', body: { exe_path: 'C:\\\\Windows\\\\System32\\\\notepad.exe', force: true } });
+      const r2 = await sendViaBridge({ kind: 'API_REQUEST', path: '/shutdown', method: 'POST', body: {} });
+      const r3 = await sendViaBridge({ kind: 'API_REQUEST', path: '/set_hotkeys', method: 'POST', body: { action: 'sync', hotkey: 'alt+p' } });
+      const r4 = await sendViaBridge({ kind: 'API_REQUEST', path: '/status?admin=1', method: 'GET' });
+      return { r1, r2, r3, r4 };
+    })()`);
+    const leakedAdminCalls = swRequests
+      .slice(swBeforePageProbe)
+      .filter((r) => ['/launch_borderless', '/shutdown', '/set_hotkeys'].includes(r.path));
+    check(
+      'Map page cannot use content_bridge/background to proxy admin API routes (/launch_borderless, /shutdown, /set_hotkeys)',
+      Boolean(
+        pageDeniedRes &&
+        pageDeniedRes.r1?.status === 403 && pageDeniedRes.r1?.ok === false &&
+        pageDeniedRes.r2?.status === 403 && pageDeniedRes.r2?.ok === false &&
+        pageDeniedRes.r3?.status === 403 && pageDeniedRes.r3?.ok === false &&
+        pageDeniedRes.r4?.status === 403 && pageDeniedRes.r4?.ok === false &&
+        leakedAdminCalls.length === 0
+      ),
+      { pageDeniedRes, leakedAdminCalls }
+    );
+
+    const extAdminRes = await ext.eval(
+      `new Promise((r) => chrome.runtime.sendMessage({ kind: 'API_REQUEST', path: '/launch_borderless', method: 'POST', body: { dry_run: true } }, r))`
+    );
+    const extLaunchReq = swRequests.find((r) => r.path === '/launch_borderless' && r.method === 'POST');
+    check(
+      'Trusted extension page (popup/importer) can still invoke /launch_borderless via API_REQUEST',
+      Boolean(extAdminRes && extAdminRes.ok === true && extLaunchReq),
+      { extAdminRes, extLaunchReq }
+    );
+
+    const statusHdrs = swRequests.find((r) => r.path === '/status')?.headers || {};
+    const postHdrs = swRequests.find((r) => r.path === '/action_feedback' || r.path === '/launch_borderless')?.headers || {};
+    const normHdrs = (h) => Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), String(v).toLowerCase()]));
+    const sh = normHdrs(statusHdrs);
+    const ph = normHdrs(postHdrs);
+    const swOrigin = ph.origin || sh.origin || '';
+    const swFetchCompatible = !(
+      ['cross-site', 'same-site'].includes(sh['sec-fetch-site'] || '') &&
+      ['no-cors', 'navigate', 'nested-navigate', 'websocket'].includes(sh['sec-fetch-mode'] || '')
+    );
+    check(
+      'Chromium MV3 service worker sends compatible Origin / Sec-Fetch-* headers',
+      (!swOrigin || swOrigin === `chrome-extension://${EXT_ID}`) && swFetchCompatible,
+      { statusHeaders: sh, postHeaders: ph }
+    );
+
     // Informational: >1 means Chromium stopped and restarted the worker during the run.
     console.log(`[info] extension service worker started ${swStarts} time(s); app mock attached each time`);
+    console.log(`[info] SW GET /status headers=${JSON.stringify(sh)} | POST headers=${JSON.stringify(ph)}`);
   } finally {
     for (const c of sessions) c.close();
     killBrowserTree();

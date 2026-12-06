@@ -328,7 +328,9 @@ class TestTier1SyncRoutes(unittest.TestCase):
         self.assertTrue(folder_name.startswith("diag_"))
         type(self)._diag_folder = folder_name
 
-        bundle_path = os.path.abspath(bundle["bundle_dir"])
+        self.assertNotIn("bundle_dir", bundle)
+        self.assertNotIn("zip_path", bundle)
+        bundle_path = os.path.abspath(str(self.sandbox.diagnostics_dir / folder_name))
         sandbox_diag_root = os.path.abspath(str(self.sandbox.diagnostics_dir))
         self.assertTrue(bundle_path.startswith(sandbox_diag_root))
         self.assertTrue(os.path.isdir(bundle_path))
@@ -346,6 +348,7 @@ class TestTier1SyncRoutes(unittest.TestCase):
         assert_cors_pna_headers(self, r_note)
         note_json = r_note.json()
         self.assertTrue(note_json["ok"])
+        self.assertNotIn("note_path", note_json)
         self.assertEqual(note_json["folder_name"], folder_name)
         self.assertEqual(note_json["user_note"], "updated sandbox note")
 
@@ -505,6 +508,8 @@ class TestTier1SyncRoutes(unittest.TestCase):
         data = resp.json()
         self.assertIn("ok", data)
         self.assertFalse(data["launched"])
+        self.assertNotIn("exe_path", data)
+        self.assertNotIn("cmd", data)
         self.assertIsInstance(data["message"], str)
 
     def test_26_sandbox_isolation_ports_and_config_paths(self) -> None:

@@ -62,6 +62,83 @@ impl AppServerCallbacks {
             })
         });
     }
+
+    fn on_launch_borderless_with<F>(&self, payload: &Value, launcher: F) -> CoreResult<Value>
+    where
+        F: FnOnce(Option<u32>, Option<u32>, Option<&str>, bool) -> gh_win32::game_settings::BorderlessLaunchResult,
+    {
+        let req = payload.as_object().cloned().unwrap_or_default();
+        let dry_run = json_truthy(req.get("dry_run"), false);
+        let force = json_truthy(req.get("force"), false);
+        let width = json_i64(req.get("width")).and_then(|v| u32::try_from(v).ok());
+        let height = json_i64(req.get("height")).and_then(|v| u32::try_from(v).ok());
+
+        if !dry_run
+            && !force
+            && WindowFinder::get_game_window(&crate::state::WINDOW_TITLES, false).is_some()
+        {
+            let rect = self
+                .state
+                .game_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rect;
+            let msg = t("borderless.already_running", &[]);
+            self.state.hud_toast.show_toast(
+                &t("app.name", &[]),
+                &msg,
+                ToastKind::Info,
+                2800,
+                rect,
+            );
+            return Ok(json!({
+                "ok": false,
+                "launched": false,
+                "already_running": true,
+                "message": msg,
+            }));
+        }
+
+        // Security: never honor HTTP-supplied `exe_path`; always resolve from trusted HoYoPlay
+        // registry + Authenticode verification inside `launch_genshin_borderless`.
+        let res = launcher(width, height, None, dry_run);
+        let msg = if let Some(ref err) = res.error {
+            err.clone()
+        } else if dry_run {
+            "Dry run".to_owned()
+        } else {
+            t("borderless.launched", &[])
+        };
+
+        if !dry_run {
+            let rect = self
+                .state
+                .game_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rect;
+            self.state.hud_toast.show_toast(
+                &t("app.name", &[]),
+                &msg,
+                if res.ok {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Warning
+                },
+                3200,
+                rect,
+            );
+        }
+
+        Ok(json!({
+            "ok": res.ok,
+            "launched": res.ok && !dry_run,
+            "dry_run": res.dry_run,
+            "pid": res.pid,
+            "error": res.error,
+            "message": msg,
+        }))
+    }
 }
 
 fn sanitize_third_party_pin_desc(pin: &mut NavPin, lang_tag: &str) {
@@ -1101,82 +1178,9 @@ impl ServerCallbacks for AppServerCallbacks {
     }
 
     fn on_launch_borderless(&self, payload: &Value) -> CoreResult<Value> {
-        let req = payload.as_object().cloned().unwrap_or_default();
-        let dry_run = json_truthy(req.get("dry_run"), false);
-        let force = json_truthy(req.get("force"), false);
-        let width = json_i64(req.get("width")).and_then(|v| u32::try_from(v).ok());
-        let height = json_i64(req.get("height")).and_then(|v| u32::try_from(v).ok());
-        let exe_path = req
-            .get("exe_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        if !dry_run
-            && !force
-            && WindowFinder::get_game_window(&crate::state::WINDOW_TITLES, false).is_some()
-        {
-            let rect = self
-                .state
-                .game_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .rect;
-            let msg = t("borderless.already_running", &[]);
-            self.state.hud_toast.show_toast(
-                &t("app.name", &[]),
-                &msg,
-                ToastKind::Info,
-                2800,
-                rect,
-            );
-            return Ok(json!({
-                "ok": false,
-                "launched": false,
-                "already_running": true,
-                "message": msg,
-            }));
-        }
-
-        let res = launch_genshin_borderless(width, height, exe_path, dry_run);
-        let msg = if let Some(ref err) = res.error {
-            err.clone()
-        } else if dry_run {
-            "Dry run".to_owned()
-        } else {
-            t("borderless.launched", &[])
-        };
-
-        if !dry_run {
-            let rect = self
-                .state
-                .game_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .rect;
-            self.state.hud_toast.show_toast(
-                &t("app.name", &[]),
-                &msg,
-                if res.ok {
-                    ToastKind::Success
-                } else {
-                    ToastKind::Warning
-                },
-                3200,
-                rect,
-            );
-        }
-
-        Ok(json!({
-            "ok": res.ok,
-            "launched": res.ok && !dry_run,
-            "dry_run": res.dry_run,
-            "exe_path": res.exe_path,
-            "cmd": res.cmd,
-            "pid": res.pid,
-            "error": res.error,
-            "message": msg,
-        }))
+        self.on_launch_borderless_with(payload, |w, h, exe, dry| {
+            launch_genshin_borderless(w, h, exe, dry)
+        })
     }
 
     fn on_cross_map_export(&self, payload: &Value) -> CoreResult<Value> {
@@ -3053,6 +3057,71 @@ mod tests {
                 .contains("90001"),
             "manually unmarked pin returned in /nearby_pins must be restored"
         );
+
+        state.nav_hud.close();
+        state.hud_toast.close();
+        state.guide_fetcher.stop();
+        state.audio.close();
+        state.capturer.close();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn on_launch_borderless_ignores_request_exe_path_and_omits_paths() {
+        let seq_id = CB_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gh_app_cb_launch_{}_{seq_id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = make_test_state(&tmp_root);
+        let cb = AppServerCallbacks::new(Arc::clone(&state));
+
+        let mut seen_exe_arg: Option<Option<String>> = None;
+        let res = cb
+            .on_launch_borderless_with(
+                &json!({
+                    "exe_path": r"C:\Windows\System32\notepad.exe",
+                    "force": true,
+                    "dry_run": false,
+                    "width": 1920,
+                    "height": 1080,
+                }),
+                |w, h, exe, dry| {
+                    seen_exe_arg = Some(exe.map(ToOwned::to_owned));
+                    assert_eq!(w, Some(1920));
+                    assert_eq!(h, Some(1080));
+                    assert!(!dry);
+                    gh_win32::game_settings::BorderlessLaunchResult {
+                        ok: true,
+                        dry_run: false,
+                        exe_path: Some(r"D:\Secret\GenshinImpact.exe".to_owned()),
+                        cmd: vec![r"D:\Secret\GenshinImpact.exe".to_owned()],
+                        pid: Some(4242),
+                        error: None,
+                    }
+                },
+            )
+            .unwrap();
+
+        assert_eq!(seen_exe_arg, Some(None));
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["launched"], true);
+        assert!(res.get("exe_path").is_none());
+        assert!(res.get("cmd").is_none());
+
+        let dry = cb
+            .on_launch_borderless(&json!({
+                "exe_path": r"C:\Windows\System32\notepad.exe",
+                "dry_run": true,
+                "width": 1920,
+                "height": 1080,
+            }))
+            .unwrap();
+        assert!(dry.get("exe_path").is_none());
+        assert!(dry.get("cmd").is_none());
 
         state.nav_hud.close();
         state.hud_toast.close();
