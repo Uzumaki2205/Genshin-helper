@@ -55,7 +55,7 @@ pub const EX_STYLE_CLICK_THROUGH: u32 = WS_EX_LAYERED.0
 pub const EX_STYLE_INTERACTIVE: u32 = EX_STYLE_CLICK_THROUGH & !WS_EX_TRANSPARENT.0;
 
 pub const TIMER_ID_WDA_REFRESH: usize = 102;
-const WM_APP_HOST_CLOSE: u32 = WM_APP + 0x7F; // 0x807F, reserved away from 0x8001..=0x8015
+pub(crate) const WM_APP_HOST_CLOSE: u32 = WM_APP + 0x7F; // 0x807F, reserved away from 0x8001..=0x8015
 pub const OFFSCREEN_TEST_OFFSET: (i32, i32) = (-20_000, -20_000);
 
 static INSTANCE_SEQ: AtomicUsize = AtomicUsize::new(1);
@@ -1058,15 +1058,11 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
         }
     }
 
-    // SAFETY: `ptr` remains live until `WM_NCDESTROY`.
-    let state = unsafe { &mut *ptr };
-
-    match msg {
-        WM_APP_CAPTURE_AFFINITY => {
-            state.inner.apply_wda(hwnd);
-            LRESULT(0)
-        }
-        WM_APP_HOST_CLOSE => {
+    if msg == WM_APP_HOST_CLOSE {
+        {
+            // SAFETY: `ptr` remains live until `WM_NCDESTROY`; drop the `&mut` reference before
+            // `DestroyWindow` synchronously triggers `WM_NCDESTROY` and frees `WindowState<H>`.
+            let state = unsafe { &mut *ptr };
             if state.inner.wda_timer_active {
                 // SAFETY: Valid HWND on owning UI thread.
                 unsafe {
@@ -1074,10 +1070,20 @@ unsafe extern "system" fn layered_wnd_proc<H: LayeredHandler>(
                 }
                 state.inner.wda_timer_active = false;
             }
-            // SAFETY: Destroys our own window on the owning UI thread.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+        }
+        // SAFETY: Destroys our own window on the owning UI thread with no live `&mut WindowState`.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return LRESULT(0);
+    }
+
+    // SAFETY: `ptr` remains live until `WM_NCDESTROY`.
+    let state = unsafe { &mut *ptr };
+
+    match msg {
+        WM_APP_CAPTURE_AFFINITY => {
+            state.inner.apply_wda(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1499,7 +1505,7 @@ impl LayeredWindowHost {
         let wait_res = self
             .shared
             .ready_cv
-            .wait_timeout_while(guard, Duration::from_secs(2), |st| !st.ready_done)
+            .wait_timeout_while(guard, Duration::from_secs(8), |st| !st.ready_done)
             .expect("layered ready wait failed");
         guard = wait_res.0;
         if guard.hwnd != 0 {

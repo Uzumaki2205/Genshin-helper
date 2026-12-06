@@ -698,7 +698,13 @@
     if (!window.__gh_i18n_main_listener) {
       window.__gh_i18n_main_listener = true;
       window.addEventListener('message', (e) => {
-        if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-page') {
+        if (
+          e.source !== window ||
+          e.origin !== window.location.origin ||
+          !e.data ||
+          e.data.__gh_ext !== true ||
+          e.data.dir !== 'to-page'
+        ) {
           return;
         }
         if (e.data.kind === 'I18N_SYNC' && typeof window.__gh_i18n_main_sync_handler === 'function') {

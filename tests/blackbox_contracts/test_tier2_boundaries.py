@@ -189,13 +189,25 @@ class TestTier2SyncBoundaries(unittest.TestCase):
     def test_16_cors_origin_host_fetch_metadata_and_launch_security(self) -> None:
         port = self.server.ws_port
         ff_origin = "moz-extension://12345678-1234-4abc-8def-0123456789ab"
+        tok_resp = self.client.get("/internal/firefox_token")
+        self.assertEqual(tok_resp.status, 200)
+        ff_token = str(tok_resp.json()["token"])
 
-        # 1. Pinned Chrome & valid Firefox extensions get echoed ACAO + ACAPN
+        # 1. Pinned Chrome & authenticated Firefox extensions get echoed ACAO + ACAPN;
+        #    unauthenticated Firefox requests get 403 and browser origins cannot read /internal/firefox_token.
         for ext_origin in (PINNED_EXTENSION_ORIGIN, ff_origin):
-            r_ext = self.client.get("/status", headers={"Origin": ext_origin})
+            hdrs = {"Origin": ext_origin}
+            if ext_origin == ff_origin:
+                self.assertEqual(self.client.get("/status", headers=hdrs).status, 403)
+                hdrs["X-GH-Firefox-Token"] = ff_token
+            r_ext = self.client.get("/status", headers=hdrs)
             self.assertEqual(r_ext.status, 200)
             assert_cors_pna_headers(self, r_ext, expected_origin=ext_origin)
             self.assertIn("hotkey_sync", r_ext.json())
+        self.assertEqual(
+            self.client.get("/internal/firefox_token", headers={"Origin": PINNED_EXTENSION_ORIGIN}).status,
+            403,
+        )
 
         # 2. Docs origin allowed ONLY for GET/OPTIONS /status (minimal payload)
         r_docs_opt = self.client.options(

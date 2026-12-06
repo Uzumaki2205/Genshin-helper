@@ -706,7 +706,7 @@ impl GenericHidDescriptor {
                 )
             };
             if vst == HIDP_STATUS_SUCCESS {
-                let norm_hat = (val as i64 - i64::from(hat.logical_min)).max(0) as u8;
+                let norm_hat = i64::from(val) - i64::from(hat.logical_min);
                 hats[0] = match norm_hat {
                     0 => 1,
                     1 => 1 | 2,

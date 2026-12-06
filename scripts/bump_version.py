@@ -240,8 +240,9 @@ SKIP_SCAN_EXTS = {
     ".lock", ".bin", ".icns",
 }
 
-# Synthetic update-checker/tray mock test versions (`v5.8.0`, `5.9.0`, `v6.0.0`).
+# Synthetic update-checker/tray mock test versions (`v5.8.0`, `5.9.0`, `v6.0.0`) and pinned third-party tool versions.
 STRAY_LINE_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    ".github/workflows/release.yml": ("choco install innosetup --version 6.7.1",),
     "rust/crates/gh-app/src/updater.rs": ("5.8.0", "5.9.0"),
     "rust/crates/gh-net/src/update_check.rs": ("v5.8.0", "v6.0.0"),
     "rust/crates/gh-win32/src/tray.rs": ("v5.8.0",),

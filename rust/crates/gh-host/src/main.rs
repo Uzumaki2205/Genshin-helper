@@ -83,7 +83,6 @@ struct HostEnv {
     skip_schtasks: bool,
     server_exe_override: Option<PathBuf>,
     current_exe: Option<PathBuf>,
-    current_dir: Option<PathBuf>,
 }
 
 impl HostEnv {
@@ -100,7 +99,6 @@ impl HostEnv {
             skip_schtasks,
             server_exe_override,
             current_exe: std::env::current_exe().ok(),
-            current_dir: std::env::current_dir().ok(),
         }
     }
 }
@@ -172,8 +170,24 @@ fn make_error_response(error: String) -> NativeResponse {
         started: None,
         mode: None,
         acknowledged: None,
+        firefox_token: None,
         error: Some(error),
     }
+}
+
+fn fetch_firefox_token(port: u16) -> Option<String> {
+    let val = http_json(
+        port,
+        "GET",
+        "/internal/firefox_token",
+        None,
+        Duration::from_millis(300),
+    )?;
+    val.get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn http_json(
@@ -311,26 +325,43 @@ fn decode_chunked(buf: &[u8]) -> Option<Vec<u8>> {
         let size_line = std::str::from_utf8(&buf[pos..pos + rel_crlf]).ok()?;
         let size_hex = size_line.split(';').next()?.trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
-        pos += rel_crlf + 2;
+        pos = pos.checked_add(rel_crlf)?.checked_add(2)?;
         if chunk_len == 0 {
             return Some(out);
         }
-        if pos + chunk_len + 2 > buf.len() {
+        if out.len().checked_add(chunk_len)? > MAX_HTTP_BODY_BYTES {
+            return None;
+        }
+        let end = pos.checked_add(chunk_len)?.checked_add(2)?;
+        if end > buf.len() {
             return None;
         }
         out.extend_from_slice(&buf[pos..pos + chunk_len]);
-        if &buf[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+        if &buf[pos + chunk_len..end] != b"\r\n" {
             return None;
         }
-        pos += chunk_len + 2;
+        pos = end;
     }
+}
+
+#[cfg(windows)]
+fn resolve_system32_dir() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot")
+        && !root.is_empty()
+    {
+        return PathBuf::from(root).join("System32");
+    }
+    PathBuf::from(r"C:\Windows\System32")
 }
 
 fn launch_desktop_app(env: &HostEnv) -> bool {
     #[cfg(windows)]
     if !env.skip_schtasks {
-        let mut cmd = Command::new("schtasks");
+        let sys32 = resolve_system32_dir();
+        let schtasks_exe = sys32.join("schtasks.exe");
+        let mut cmd = Command::new(&schtasks_exe);
         cmd.args(["/run", "/tn", ELEVATED_TASK_NAME])
+            .current_dir(&sys32)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -367,9 +398,6 @@ fn launch_desktop_app(env: &HostEnv) -> bool {
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("GenshinHelper.exe"));
-    }
-    if let Some(ref cwd) = env.current_dir {
-        candidates.push(cwd.join("GenshinHelper.exe"));
     }
 
     for exe_path in candidates {
@@ -443,6 +471,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     started: None,
                     mode: None,
                     acknowledged: None,
+                    firefox_token: fetch_firefox_token(env.port),
                     error: None,
                 }
             } else {
@@ -455,6 +484,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     started: None,
                     mode: None,
                     acknowledged: None,
+                    firefox_token: None,
                     error: None,
                 }
             }
@@ -471,6 +501,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     .get("engine_active")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
+                let firefox_token = fetch_firefox_token(env.port);
                 if !engine_active {
                     let wake_body = json!({ "active": true });
                     let _ = http_json(
@@ -489,6 +520,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                         started: Some("woke_standby".to_owned()),
                         mode: None,
                         acknowledged: None,
+                        firefox_token,
                         error: None,
                     };
                 }
@@ -501,6 +533,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     started: Some("already_active".to_owned()),
                     mode: None,
                     acknowledged: None,
+                    firefox_token,
                     error: None,
                 };
             }
@@ -544,6 +577,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                         started: Some("launched".to_owned()),
                         mode: None,
                         acknowledged: None,
+                        firefox_token: fetch_firefox_token(env.port),
                         error: None,
                     };
                 }
@@ -579,6 +613,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     started: None,
                     mode: Some("shutdown".to_owned()),
                     acknowledged: Some(res.is_some()),
+                    firefox_token: None,
                     error: None,
                 };
             }
@@ -604,6 +639,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     started: None,
                     mode: Some("standby".to_owned()),
                     acknowledged: None,
+                    firefox_token: None,
                     error: None,
                 }
             } else {
@@ -616,6 +652,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
                     started: None,
                     mode: Some("standby".to_owned()),
                     acknowledged: None,
+                    firefox_token: None,
                     error: None,
                 }
             }
@@ -629,6 +666,7 @@ fn handle_command(msg: &serde_json::Map<String, Value>, env: &HostEnv) -> Native
             started: None,
             mode: None,
             acknowledged: None,
+            firefox_token: None,
             error: Some(format!("Unknown command: {cmd}")),
         },
     }
@@ -747,6 +785,7 @@ mod tests {
             started: None,
             mode: None,
             acknowledged: None,
+            firefox_token: None,
             error: None,
         };
         let mut out = Vec::new();
@@ -767,7 +806,6 @@ mod tests {
             skip_schtasks: true,
             server_exe_override: None,
             current_exe: None,
-            current_dir: None,
         };
 
         let r_bad = handle_message_bytes(b"{{{not_json", &env);
@@ -797,7 +835,6 @@ mod tests {
             skip_schtasks: true,
             server_exe_override: None,
             current_exe: None,
-            current_dir: None,
         };
 
         let r_ping = handle_message_bytes(br#"{"cmd":"ping"}"#, &env);
@@ -910,7 +947,6 @@ mod tests {
             skip_schtasks: true,
             server_exe_override: None,
             current_exe: None,
-            current_dir: None,
         };
 
         let r_ping = handle_message_bytes(br#"{"cmd":"ping"}"#, &env);
@@ -978,7 +1014,6 @@ mod tests {
             skip_schtasks: true,
             server_exe_override: None,
             current_exe: None,
-            current_dir: None,
         };
 
         let resp = handle_message_bytes(br#"{"cmd":"ping"}"#, &env);

@@ -13,7 +13,11 @@
 
 use crate::diagnostics::local_timestamp_compact_and_iso;
 use crate::{BUILD_APP_VERSION, BUILD_GIT_COMMIT};
-use gh_core::atomic_io::write_json_atomic;
+use gh_core::atomic_io::{
+    copy_file_no_follow, create_dir_all_no_reparse, create_file_no_follow_exclusive,
+    ensure_no_reparse_in_path, open_file_no_follow_locked_read, write_json_atomic,
+};
+use gh_core::sha256::sha256_reader;
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
 use gh_core::multimap::MultimapDb;
 use gh_core::nav_controller::{NavState, NavigationController};
@@ -150,7 +154,17 @@ impl SessionCodec {
     }
 }
 
-/// Validates `--ffmpeg` strictly as an existing absolute file path (never resolved from `PATH`).
+fn strip_unc_verbatim_prefix(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Validates `--ffmpeg` strictly as an existing absolute non-UNC, non-reparse executable path
+/// (never resolved from `PATH`).
 pub fn validate_ffmpeg_path(path: Option<&Path>) -> CoreResult<PathBuf> {
     let Some(p) = path else {
         return Err(CoreError::InvalidArgument(
@@ -164,13 +178,33 @@ pub fn validate_ffmpeg_path(path: Option<&Path>) -> CoreResult<PathBuf> {
             p.display()
         )));
     }
-    if !p.is_file() {
+    let raw_s = p.to_string_lossy();
+    if raw_s.starts_with(r"\\") && !raw_s.starts_with(r"\\?\")
+        || raw_s.to_ascii_uppercase().starts_with(r"\\?\UNC\")
+    {
         return Err(CoreError::InvalidArgument(format!(
-            "--ffmpeg file does not exist: {}",
+            "--ffmpeg UNC/network path is refused: {}",
             p.display()
         )));
     }
-    Ok(p.to_path_buf())
+    ensure_no_reparse_in_path(p)?;
+    let meta = std::fs::symlink_metadata(p).map_err(|_| {
+        CoreError::InvalidArgument(format!("--ffmpeg file does not exist: {}", p.display()))
+    })?;
+    if gh_core::atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Err(CoreError::InvalidArgument(format!(
+            "--ffmpeg must be a regular non-symlink executable: {}",
+            p.display()
+        )));
+    }
+    let canon = std::fs::canonicalize(p)?;
+    let canon_upper = canon.to_string_lossy().to_ascii_uppercase();
+    if canon_upper.starts_with(r"\\?\UNC\") {
+        return Err(CoreError::InvalidArgument(
+            "--ffmpeg UNC/network target is refused".to_owned(),
+        ));
+    }
+    Ok(strip_unc_verbatim_prefix(&canon))
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +276,8 @@ pub struct SessionRecorder {
     fps: f64,
     codec: SessionCodec,
     ffmpeg_path: PathBuf,
+    ffmpeg_sha256: String,
+    ffmpeg_lock: Mutex<Option<File>>,
     out_dir: PathBuf,
     tiles_dir: PathBuf,
     ug_overlays_dir: PathBuf,
@@ -262,6 +298,8 @@ impl SessionRecorder {
         on_done: Option<SessionDoneCallback>,
     ) -> CoreResult<Arc<Self>> {
         let ffmpeg_path = validate_ffmpeg_path(Some(&cfg.ffmpeg_path))?;
+        let mut locked = open_file_no_follow_locked_read(&ffmpeg_path)?;
+        let ffmpeg_sha256 = sha256_reader(&mut locked)?;
         let sec = if cfg.seconds.is_finite() && cfg.seconds > 0.0 {
             cfg.seconds
         } else {
@@ -289,6 +327,8 @@ impl SessionRecorder {
             fps,
             codec: cfg.codec,
             ffmpeg_path,
+            ffmpeg_sha256,
+            ffmpeg_lock: Mutex::new(Some(locked)),
             out_dir,
             tiles_dir: cfg.tiles_dir,
             ug_overlays_dir: cfg.ug_overlays_dir,
@@ -345,6 +385,8 @@ impl SessionRecorder {
             fps: fps.clamp(1.0, 60.0),
             codec: SessionCodec::Libx264Rgb,
             ffmpeg_path: std::env::current_exe().unwrap_or_else(|_| root.join("ffmpeg.exe")),
+            ffmpeg_sha256: String::new(),
+            ffmpeg_lock: Mutex::new(None),
             out_dir: root.join("sess_dry_run"),
             tiles_dir: root.join("tiles"),
             ug_overlays_dir: root.join("ug"),
@@ -706,8 +748,26 @@ impl SessionRecorder {
             st.worker_started = true;
             return Ok(());
         }
-        std::fs::create_dir_all(&self.out_dir)?;
+        create_dir_all_no_reparse(&self.out_dir)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         let video_path = self.out_dir.join("video.mkv");
+        if video_path.exists() || std::fs::symlink_metadata(&video_path).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "refusing existing or symlink video output path",
+            ));
+        }
+        // Re-verify pinned ffmpeg path and digest while holding FILE_SHARE_READ lock across spawn.
+        let mut fresh_lock = open_file_no_follow_locked_read(&self.ffmpeg_path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let digest = sha256_reader(&mut fresh_lock)?;
+        if digest != self.ffmpeg_sha256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ffmpeg binary hash changed since initialization",
+            ));
+        }
+        let held_init_lock = self.ffmpeg_lock.lock().unwrap_or_else(|e| e.into_inner()).take();
         let child = spawn_ffmpeg_encoder(
             &self.ffmpeg_path,
             &video_path,
@@ -716,7 +776,10 @@ impl SessionRecorder {
             self.fps,
             self.codec,
         )?;
-        let meta_file = File::create(self.out_dir.join("meta.jsonl"))?;
+        drop(held_init_lock);
+        drop(fresh_lock);
+        let meta_file = create_file_no_follow_exclusive(&self.out_dir.join("meta.jsonl"))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         let writer = BufWriter::new(meta_file);
         let rec = Arc::clone(self);
         let handle = std::thread::Builder::new()
@@ -756,7 +819,7 @@ impl SessionRecorder {
             let mut errs = 0usize;
             for rec in batch {
                 if web_writer.is_none() {
-                    match File::create(self.out_dir.join(WEB_INPUTS_FILENAME)) {
+                    match create_file_no_follow_exclusive(&self.out_dir.join(WEB_INPUTS_FILENAME)) {
                         Ok(f) => web_writer = Some(BufWriter::new(f)),
                         Err(_) => {
                             errs += 1;
@@ -1249,8 +1312,8 @@ fn snapshot_session_assets(
 ) -> AssetsSnapshotStats {
     let dst_tiles = assets_cache_dir.join("tiles");
     let dst_ug = assets_cache_dir.join("ug_overlays");
-    let _ = std::fs::create_dir_all(&dst_tiles);
-    let _ = std::fs::create_dir_all(&dst_ug);
+    let _ = create_dir_all_no_reparse(&dst_tiles);
+    let _ = create_dir_all_no_reparse(&dst_ug);
 
     let mut stats = AssetsSnapshotStats::default();
     let mut tile_keys: HashSet<(i32, i32, i32, i32)> = HashSet::new();
@@ -1286,9 +1349,9 @@ fn snapshot_session_assets(
             if src.is_file() {
                 let dst = dst_tiles.join(&rel);
                 if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    let _ = create_dir_all_no_reparse(parent);
                 }
-                if std::fs::copy(&src, &dst).is_ok() {
+                if copy_file_no_follow(&src, &dst).is_ok() {
                     stats.tiles_copied += 1;
                 }
             }
@@ -1333,22 +1396,22 @@ fn snapshot_session_assets(
     }
     for fname in ug_filenames {
         let src = src_ug_dir.join(&fname);
-        if src.is_file() && std::fs::copy(&src, dst_ug.join(&fname)).is_ok() {
+        if src.is_file() && copy_file_no_follow(&src, &dst_ug.join(&fname)).is_ok() {
             stats.ug_overlays_copied += 1;
         }
     }
 
     if src_paimon_path.is_file()
-        && std::fs::copy(src_paimon_path, assets_cache_dir.join("paimon_tpl.npz")).is_ok()
+        && copy_file_no_follow(src_paimon_path, &assets_cache_dir.join("paimon_tpl.npz")).is_ok()
     {
         stats.paimon_copied = true;
     }
 
     let dst_data = assets_cache_dir.join("data");
-    let _ = std::fs::create_dir_all(&dst_data);
+    let _ = create_dir_all_no_reparse(&dst_data);
     for fname in DATASET_FILENAMES {
         let src = src_data_dir.join(fname);
-        if src.is_file() && std::fs::copy(&src, dst_data.join(fname)).is_ok() {
+        if src.is_file() && copy_file_no_follow(&src, &dst_data.join(fname)).is_ok() {
             stats.datasets_copied += 1;
         }
     }

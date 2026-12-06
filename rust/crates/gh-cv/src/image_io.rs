@@ -10,10 +10,13 @@ use gh_core::atomic_io::{
 };
 pub use gh_core::atomic_io::write_json_atomic;
 use gh_core::frame::{FrameView, PixelFormat};
-use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage};
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3};
 use std::io::{Cursor, Write};
 use std::path::Path;
+
+const MAX_DECODE_DIM: u32 = 16_384;
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageReadMode {
@@ -73,7 +76,32 @@ pub fn decode_image_bytes(bytes: &[u8], mode: ImageReadMode) -> CvResult<Decoded
     if bytes.is_empty() {
         return Err(CvError::EmptyInput("empty image bytes".to_owned()));
     }
-    let dyn_img = image::load_from_memory(bytes)
+    let dim_reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| CvError::UnsupportedFormat(format!("image header failed: {e}")))?;
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| CvError::UnsupportedFormat(format!("image dimensions failed: {e}")))?;
+    if w == 0
+        || h == 0
+        || w > MAX_DECODE_DIM
+        || h > MAX_DECODE_DIM
+        || (w as u64).saturating_mul(h as u64).saturating_mul(4) > MAX_DECODE_ALLOC_BYTES
+    {
+        return Err(CvError::UnsupportedFormat(format!(
+            "image dimensions {w}x{h} exceed safe decode limits"
+        )));
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| CvError::UnsupportedFormat(format!("image header failed: {e}")))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let dyn_img = reader
+        .decode()
         .map_err(|e| CvError::UnsupportedFormat(format!("image decode failed: {e}")))?;
     match mode {
         ImageReadMode::Color => {
@@ -377,6 +405,14 @@ mod tests {
         std::fs::write(&corrupt_path, b"not a real png").expect("write corrupt");
         assert!(read_image_bgr_opt(&corrupt_path).is_none());
         assert!(read_image_gray_opt(&corrupt_path).is_none());
+
+        // 7. Image decompression bomb IHDR dimension guard
+        let mut bomb_png = Vec::from(*b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+        bomb_png.extend_from_slice(&50_000u32.to_be_bytes());
+        bomb_png.extend_from_slice(&50_000u32.to_be_bytes());
+        bomb_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let err = decode_image_bytes(&bomb_png, ImageReadMode::Color).unwrap_err();
+        assert!(matches!(err, CvError::UnsupportedFormat(_)));
 
         let _ = std::fs::remove_dir_all(&base);
     }

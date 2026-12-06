@@ -1427,34 +1427,36 @@ impl GamepadManager {
                                             && let Some(dev) = raw_devices.get(&handle_key)
                                             && dev.reader.is_none()
                                         {
-                                            let hid_header = unsafe { &(*raw_ptr).data.hid };
-                                            let report_len = hid_header.dwSizeHid as usize;
-                                            let report_count = hid_header.dwCount as usize;
                                             let base_offset = std::mem::offset_of!(RAWINPUT, data.hid.bRawData);
-                                            let total_needed = base_offset.saturating_add(report_len.saturating_mul(report_count));
-                                            let raw_bytes = unsafe {
-                                                std::slice::from_raw_parts(
-                                                    raw_buf_u64.as_ptr() as *const u8,
-                                                    copied as usize,
-                                                )
-                                            };
-                                            if report_len > 0 && total_needed <= raw_bytes.len() {
-                                                for idx in 0..report_count {
-                                                    let start = base_offset + idx * report_len;
-                                                    let report = &raw_bytes[start..start + report_len];
-                                                    self.process_raw_hid_report(
-                                                        handle_key,
-                                                        dev.vid,
-                                                        dev.pid,
-                                                        &dev.vid_pid,
-                                                        dev.glyph,
-                                                        dev.generic_desc.as_ref(),
-                                                        &db,
-                                                        report,
-                                                        now_ms,
-                                                        fg_active,
-                                                        &mut scratch_report,
-                                                    );
+                                            if (copied as usize) >= base_offset {
+                                                let hid_header = unsafe { &(*raw_ptr).data.hid };
+                                                let report_len = hid_header.dwSizeHid as usize;
+                                                let report_count = hid_header.dwCount as usize;
+                                                let total_needed = base_offset.saturating_add(report_len.saturating_mul(report_count));
+                                                let raw_bytes = unsafe {
+                                                    std::slice::from_raw_parts(
+                                                        raw_buf_u64.as_ptr() as *const u8,
+                                                        copied as usize,
+                                                    )
+                                                };
+                                                if report_len > 0 && total_needed <= raw_bytes.len() {
+                                                    for idx in 0..report_count {
+                                                        let start = base_offset + idx * report_len;
+                                                        let report = &raw_bytes[start..start + report_len];
+                                                        self.process_raw_hid_report(
+                                                            handle_key,
+                                                            dev.vid,
+                                                            dev.pid,
+                                                            &dev.vid_pid,
+                                                            dev.glyph,
+                                                            dev.generic_desc.as_ref(),
+                                                            &db,
+                                                            report,
+                                                            now_ms,
+                                                            fg_active,
+                                                            &mut scratch_report,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -1632,6 +1634,12 @@ impl GamepadManager {
                 let _ = DestroyWindow(h);
             }
         }
+    }
+}
+
+impl Drop for GamepadManager {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

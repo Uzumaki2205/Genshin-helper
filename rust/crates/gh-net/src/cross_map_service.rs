@@ -8,11 +8,14 @@
 //! 4. `GET/POST /cross_map_import_history` managing atomic 1-click Undo Rollback snapshots.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gh_core::atomic_io::write_bytes_atomic;
+use gh_core::atomic_io::{
+    create_dir_all_no_reparse, open_file_no_follow_read, write_bytes_atomic,
+};
 use gh_core::cross_map_import::{
     AppsampleMarkerLite, HoyolabPointLite, KongyingMarkerLite, MapImportPlan, PERMANENT_MAP_IDS,
     classify_kongying_item_name, kongying_area_code_to_hoyolab_map_id,
@@ -35,6 +38,19 @@ const KONGYING_API_BASE: &str = "https://cloud.yuanshen.site";
 const HOYOLAB_CACHE_TTL_SECS: u64 = 12 * 3600;
 const KONGYING_REF_CACHE_TTL_SECS: u64 = 24 * 3600;
 const MAX_UNDO_SNAPSHOTS: usize = 10;
+const MAX_CROSSMAP_CACHE_JSON_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_cached_json_bounded(path: &Path) -> Option<Value> {
+    let file = open_file_no_follow_read(path).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_CROSSMAP_CACHE_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_CROSSMAP_CACHE_JSON_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -85,8 +101,7 @@ async fn fetch_hoyolab_map_points_cached(
     let tree_cache = cache_dir.join(format!("crossmap_hoyo_tree_map{map_id}_v1.json"));
 
     let pt_val: Value = if file_is_fresh(&pt_cache, HOYOLAB_CACHE_TTL_SECS)
-        && let Ok(raw) = std::fs::read_to_string(&pt_cache)
-        && let Ok(v) = serde_json::from_str(&raw)
+        && let Some(v) = read_cached_json_bounded(&pt_cache)
     {
         v
     } else {
@@ -104,14 +119,13 @@ async fn fetch_hoyolab_map_points_cached(
             .await
             .map_err(|e| CoreError::Sync(format!("HoYoLAB point/list read map={map_id}: {e}")))?;
         let v: Value = serde_json::from_str(&text)?;
-        let _ = std::fs::create_dir_all(cache_dir);
+        let _ = create_dir_all_no_reparse(cache_dir);
         let _ = write_bytes_atomic(&pt_cache, text.as_bytes());
         v
     };
 
     let tree_val: Option<Value> = if file_is_fresh(&tree_cache, HOYOLAB_CACHE_TTL_SECS)
-        && let Ok(raw) = std::fs::read_to_string(&tree_cache)
-        && let Ok(v) = serde_json::from_str(&raw)
+        && let Some(v) = read_cached_json_bounded(&tree_cache)
     {
         Some(v)
     } else {
@@ -127,7 +141,7 @@ async fn fetch_hoyolab_map_points_cached(
             Ok(resp) => match resp.text().await {
                 Ok(text) => match serde_json::from_str::<Value>(&text) {
                     Ok(v) => {
-                        let _ = std::fs::create_dir_all(cache_dir);
+                        let _ = create_dir_all_no_reparse(cache_dir);
                         let _ = write_bytes_atomic(&tree_cache, text.as_bytes());
                         Some(v)
                     }
@@ -239,7 +253,11 @@ async fn post_kongying_json_retry(
                 Err(e) => last_err = format!("JSON decode failed: {e}"),
             },
             Ok(resp) => {
-                last_err = format!("HTTP {}", resp.status().as_u16());
+                let st = resp.status();
+                last_err = format!("HTTP {}", st.as_u16());
+                if st.is_client_error() && st != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    break;
+                }
             }
             Err(e) => {
                 last_err = e.to_string();

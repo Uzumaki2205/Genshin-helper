@@ -46,7 +46,14 @@ def _assert_pid_visible_windows_offscreen(
     enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
     user32.EnumWindows.restype = wintypes.BOOL
+    user32.OpenDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    user32.OpenDesktopW.restype = wintypes.HANDLE
+    user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    user32.CloseDesktop.restype = wintypes.BOOL
+    user32.EnumDesktopWindows.argtypes = [wintypes.HANDLE, enum_proc_type, wintypes.LPARAM]
+    user32.EnumDesktopWindows.restype = wintypes.BOOL
 
+    desktop_read_enum = 0x0001 | 0x0040  # DESKTOP_READOBJECTS | DESKTOP_ENUMERATE
     sm_xvirtualscreen = 76
     sm_yvirtualscreen = 77
     sm_cxvirtualscreen = 78
@@ -54,11 +61,16 @@ def _assert_pid_visible_windows_offscreen(
 
     def _collect_visible_rects() -> tuple[bool, int, list[tuple[int, tuple[int, int, int, int]]]]:
         found: list[tuple[int, tuple[int, int, int, int]]] = []
+        seen_hwnds: set[int] = set()
         total_desktop_windows = 0
 
         @enum_proc_type
         def _cb(hwnd: int, _lp: int) -> bool:
             nonlocal total_desktop_windows
+            hw = int(hwnd)
+            if hw in seen_hwnds:
+                return True
+            seen_hwnds.add(hw)
             total_desktop_windows += 1
             if not user32.IsWindowVisible(hwnd):
                 return True
@@ -68,10 +80,19 @@ def _assert_pid_visible_windows_offscreen(
                 return True
             rc = wintypes.RECT()
             if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
-                found.append((int(hwnd), (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))))
+                found.append((hw, (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))))
             return True
 
         enum_ok = bool(user32.EnumWindows(_cb, 0))
+        # gh-win32::capture::ensure_default_desktop() creates HUD windows on WinSta0\Default
+        # even when tests run on an isolated desktop (e.g., WinSta0\exebox-*).
+        h_default = user32.OpenDesktopW("Default", 0, False, desktop_read_enum)
+        if h_default:
+            try:
+                default_ok = bool(user32.EnumDesktopWindows(h_default, _cb, 0))
+                enum_ok = enum_ok or default_ok
+            finally:
+                user32.CloseDesktop(h_default)
         return enum_ok, total_desktop_windows, found
 
     deadline = time.monotonic() + timeout_s

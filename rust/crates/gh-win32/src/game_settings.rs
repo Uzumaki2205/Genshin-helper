@@ -1,12 +1,11 @@
 //! UIPI elevation checks, HoYoPlay registry lookup, borderless launch, and
 //! `SetWindowDisplayAffinity` helpers (`src/game_settings.py`).
 
-use crate::authenticode::{AuthenticodeStatus, verify_authenticode_signature};
+use crate::authenticode::{AuthenticodeStatus, verify_authenticode_file_handle};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::io::Read;
 use std::mem::size_of;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,7 +21,8 @@ use windows::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_MITIGATION_POLICY,
+    PROCESS_QUERY_LIMITED_INFORMATION, ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -39,7 +39,6 @@ pub use gh_core::ui_layout::{
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const FILE_SHARE_READ_ONLY: u32 = 0x0000_0001;
 const SCHTASKS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Ordered HoYoPlay HKCU registry subkeys and candidate executable names (`src/game_settings.py`).
@@ -349,8 +348,12 @@ pub fn scheduled_task_xml_matches_elevated_exe(xml_bytes: &[u8], current_exe: &P
 }
 
 fn run_schtasks_bounded(args: &[&str], capture_stdout: bool) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("schtasks.exe");
+    let sys_root = std::env::var_os("SystemRoot")
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let sys32_dir = PathBuf::from(sys_root).join("System32");
+    let mut cmd = Command::new(sys32_dir.join("schtasks.exe"));
     cmd.args(args)
+        .current_dir(&sys32_dir)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(if capture_stdout {
@@ -464,6 +467,30 @@ pub fn relaunch_current_exe_elevated(extra_args: &[&str]) -> bool {
         )
     };
     res.0 as isize > 32
+}
+
+/// Enables Windows `ProcessRedirectionTrustPolicy` (`EnforceRedirectionTrust = 1`) when elevated
+/// so Windows blocks non-admin NTFS junctions and reparse-point traversals across all Win32 I/O.
+pub fn enable_redirection_trust_policy() -> bool {
+    if !is_process_elevated() {
+        return false;
+    }
+    #[repr(C)]
+    struct RedirectionTrustPolicy {
+        flags: u32,
+    }
+    let policy = RedirectionTrustPolicy { flags: 1 };
+    let pid_policy: PROCESS_MITIGATION_POLICY = ProcessRedirectionTrustPolicy;
+    // SAFETY: `policy` matches the 4-byte `PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY` layout
+    // with bit 0 (`EnforceRedirectionTrust`) set to 1. Unsupported OS builds return Err cleanly.
+    unsafe {
+        SetProcessMitigationPolicy(
+            pid_policy,
+            (&raw const policy).cast::<c_void>(),
+            size_of::<RedirectionTrustPolicy>(),
+        )
+        .is_ok()
+    }
 }
 
 fn read_hkcu_string_value(subkey: &str, value_name: &str) -> Option<String> {
@@ -630,7 +657,7 @@ pub fn is_trusted_genshin_publisher(signer_subject: &str) -> bool {
         .filter(|v| !v.is_empty())
         .collect();
     if !cn_vals.is_empty() {
-        return cn_vals.iter().any(|v| is_trusted_publisher_value(v));
+        return cn_vals.iter().all(|v| is_trusted_publisher_value(v));
     }
     fields
         .iter()
@@ -683,28 +710,46 @@ pub fn verify_and_lock_trusted_genshin_exe(
     let Some(parent) = canon_exe.parent() else {
         return Err("Genshin executable missing parent directory.".to_owned());
     };
-    let has_data_dir = ["GenshinImpact_Data", "YuanShen_Data"].iter().any(|dir| {
+    gh_core::atomic_io::ensure_no_reparse_in_path(&canon_exe)
+        .map_err(|e| format!("Refusing reparse/junction in Genshin executable path: {e}"))?;
+    gh_core::atomic_io::ensure_no_reparse_in_path(parent)
+        .map_err(|e| format!("Refusing reparse/junction in Genshin parent directory: {e}"))?;
+
+    let mut matched_data_dir: Option<PathBuf> = None;
+    for dir in ["GenshinImpact_Data", "YuanShen_Data"] {
         let candidate = parent.join(dir);
-        std::fs::symlink_metadata(&candidate)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-    });
-    if !has_data_dir {
+        if std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|m| !gh_core::atomic_io::is_reparse_or_symlink(&m) && m.is_dir())
+        {
+            gh_core::atomic_io::ensure_no_reparse_in_path(&candidate)
+                .map_err(|e| format!("Refusing reparse/junction in {dir}: {e}"))?;
+            let plugins = candidate.join("Plugins");
+            if std::fs::symlink_metadata(&plugins).is_ok() {
+                gh_core::atomic_io::ensure_no_reparse_in_path(&plugins)
+                    .map_err(|e| format!("Refusing reparse/junction in {dir}/Plugins: {e}"))?;
+            }
+            matched_data_dir = Some(candidate);
+            break;
+        }
+    }
+    if matched_data_dir.is_none() {
         return Err("Genshin game data directory (*_Data) not found next to executable.".to_owned());
     }
 
-    // Lock executable read-share-only before signature verification to prevent TOCTOU swaps.
-    let exe_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ_ONLY)
-        .open(&canon_exe)
-        .map_err(|e| format!("Failed to lock Genshin executable: {e}"))?;
-    let post_meta = std::fs::symlink_metadata(&canon_exe)
-        .map_err(|e| format!("Failed to re-inspect Genshin executable: {e}"))?;
-    if post_meta.file_type().is_symlink() || !post_meta.is_file() {
-        return Err("Refusing executable replaced with symlink.".to_owned());
+    if let Some(exe_name) = canon_exe.file_name().and_then(|s| s.to_str()) {
+        let dot_local = parent.join(format!("{exe_name}.local"));
+        if std::fs::symlink_metadata(&dot_local).is_ok() {
+            return Err(format!(
+                "Refusing executable with DLL redirection sidecar ({exe_name}.local)."
+            ));
+        }
     }
 
-    match verify_authenticode_signature(&canon_exe) {
+    // Lock executable read-share-only before signature verification to prevent TOCTOU swaps.
+    let exe_lock = gh_core::atomic_io::open_file_no_follow_locked_read(&canon_exe)
+        .map_err(|e| format!("Failed to lock Genshin executable: {e}"))?;
+
+    match verify_authenticode_file_handle(&canon_exe, &exe_lock) {
         AuthenticodeStatus::Valid { signer_subject } => {
             if !is_trusted_genshin_publisher(&signer_subject) {
                 return Err(format!(
@@ -742,20 +787,9 @@ pub fn verify_and_lock_trusted_genshin_exe(
         if !is_dll {
             continue;
         }
-        let dll_meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("Failed to inspect root DLL: {e}"))?;
-        if dll_meta.file_type().is_symlink() || !dll_meta.is_file() {
-            return Err(format!(
-                "Refusing symlink or non-regular DLL in game directory: {}",
-                path.file_name().and_then(|s| s.to_str()).unwrap_or("")
-            ));
-        }
-        let dll_lock = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ_ONLY)
-            .open(&path)
+        let dll_lock = gh_core::atomic_io::open_file_no_follow_locked_read(&path)
             .map_err(|e| format!("Failed to lock root DLL: {e}"))?;
-        match verify_authenticode_signature(&path) {
+        match verify_authenticode_file_handle(&path, &dll_lock) {
             AuthenticodeStatus::Valid { .. } => locks.push(dll_lock),
             other => {
                 return Err(format!(
@@ -889,7 +923,7 @@ pub fn launch_genshin_borderless(
         },
     };
 
-    let (verified_exe, _locks) = match verify_and_lock_trusted_genshin_exe(&target_exe) {
+    let (verified_exe, locks) = match verify_and_lock_trusted_genshin_exe(&target_exe) {
         Ok(pair) => pair,
         Err(err) => {
             return BorderlessLaunchResult {
@@ -931,14 +965,23 @@ pub fn launch_genshin_borderless(
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
 
     match command.spawn() {
-        Ok(child) => BorderlessLaunchResult {
-            ok: true,
-            dry_run: false,
-            exe_path: Some(exe),
-            cmd,
-            pid: Some(child.id()),
-            error: None,
-        },
+        Ok(mut child) => {
+            let pid = child.id();
+            let _ = std::thread::Builder::new()
+                .name("gh-game-lock-hold".to_owned())
+                .spawn(move || {
+                    let _ = child.wait();
+                    drop(locks);
+                });
+            BorderlessLaunchResult {
+                ok: true,
+                dry_run: false,
+                exe_path: Some(exe),
+                cmd,
+                pid: Some(pid),
+                error: None,
+            }
+        }
         Err(err) => BorderlessLaunchResult {
             ok: false,
             dry_run: false,
@@ -1276,7 +1319,7 @@ mod tests {
             Path::new(r"C:\Windows\explorer.exe"),
         ]
         .into_iter()
-        .find(|p| p.is_file() && matches!(verify_authenticode_signature(p), AuthenticodeStatus::Valid { .. }));
+        .find(|p| p.is_file() && matches!(crate::authenticode::verify_authenticode_signature(p), AuthenticodeStatus::Valid { .. }));
         if let Some(src_exe) = signed_non_genshin {
             let copy_dir = make_temp_dir("signed_disguise");
             std::fs::create_dir_all(copy_dir.join("GenshinImpact_Data")).unwrap();

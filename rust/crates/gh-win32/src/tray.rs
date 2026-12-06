@@ -585,7 +585,7 @@ unsafe extern "system" fn tray_wnd_proc(
     let taskbar_msg = shared
         .inner
         .lock()
-        .expect("tray state lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .taskbar_created_msg;
 
     if taskbar_msg != 0 && msg == taskbar_msg {
@@ -598,7 +598,7 @@ unsafe extern "system" fn tray_wnd_proc(
             let nid_added = shared
                 .inner
                 .lock()
-                .expect("tray state lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .nid_added;
             let action = if nid_added { NIM_MODIFY } else { NIM_ADD };
             shared.apply_notify_icon(hwnd, action);
@@ -660,7 +660,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_APP_CLOSE => {
             let was_added = {
-                let mut guard = shared.inner.lock().expect("tray state lock poisoned");
+                let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let prev = guard.nid_added;
                 guard.nid_added = false;
                 prev

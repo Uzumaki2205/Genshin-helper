@@ -150,7 +150,7 @@ def run_addons_linter(target: Path, *, self_hosted: bool) -> dict:
     npx_bin = shutil.which("npx.cmd") or shutil.which("npx") or shutil.which("npx.ps1")
     if not npx_bin:
         raise RuntimeError("npx was not found on PATH; Node.js is required to run addons-linter")
-    cmd = [npx_bin, "--yes", "addons-linter", str(target), "--output", "json"]
+    cmd = [npx_bin, "--yes", "addons-linter@10.17.0", str(target), "--output", "json"]
     if self_hosted:
         cmd.append("--self-hosted")
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)

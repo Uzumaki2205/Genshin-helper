@@ -17,7 +17,7 @@
 
   const CT = window.GHCoordTransform;
   const GH_TAB_ID = `gh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const SCRIPT_VERSION = '5.8.5';
+  const SCRIPT_VERSION = '5.9.0';
   const SCRIPT_BUILD = 'multi-provider-v7';
 
   // =========================================================================
@@ -3028,7 +3028,10 @@
       tspSvgEl.setAttribute('viewBox', `${vbX} ${vbY} ${vbW} ${vbH}`);
       tspSvgEl.style.transform = `translate3d(${vbX}px, ${vbY}px, 0)`;
 
-      const walkColor = typeof routeSpec.color === 'string' && routeSpec.color ? routeSpec.color : '#38bdf8';
+      const walkColor =
+        typeof routeSpec.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(routeSpec.color)
+          ? routeSpec.color
+          : '#38bdf8';
       for (const { leg, a, b, p1, p2 } of legGeom) {
         const dx = p2.x - p1.x;
         const dy = p2.y - p1.y;
@@ -3379,7 +3382,9 @@
 
     const dot = document.createElement('span');
     dot.className = 'gh-route-dot';
-    dot.style.background = routeStatus.section_color || '#38bdf8';
+    dot.style.background = /^#[0-9a-fA-F]{3,8}$/.test(routeStatus.section_color || '')
+      ? routeStatus.section_color
+      : '#38bdf8';
 
     const titleEl = document.createElement('span');
     titleEl.className = 'gh-route-title';

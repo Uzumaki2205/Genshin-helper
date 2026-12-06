@@ -28,8 +28,8 @@ use tiny_skia::{
     FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
     PixmapMut, PixmapPaint, PremultipliedColorU8, Stroke, Transform,
 };
-use windows::Win32::Foundation::POINT;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetCursorPos, WM_APP};
+use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_APP};
 
 // ---------------------------------------------------------------------------
 // Public Constants
@@ -4521,9 +4521,15 @@ impl LayeredHandler for NavHandler {
                     self.render_timer_active = false;
                 }
                 self.stop_guide_anim(ctx);
-                // SAFETY: Valid HWND on owning UI thread.
+                // SAFETY: Valid HWND on owning UI thread; post asynchronously so `layered_wnd_proc`
+                // finishes releasing `&mut self` / `&mut WindowState` before `DestroyWindow` runs.
                 unsafe {
-                    let _ = DestroyWindow(ctx.hwnd());
+                    let _ = PostMessageW(
+                        Some(ctx.hwnd()),
+                        crate::layered::WM_APP_HOST_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
                 Some(0)
             }
@@ -5187,9 +5193,6 @@ impl NavMiniHud {
     }
 
     pub fn set_edit_mode(&self, enabled: bool) -> bool {
-        if enabled {
-            let _ = self.ensure_started();
-        }
         let state = {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             g.edit_mode = enabled;
@@ -5197,6 +5200,9 @@ impl NavMiniHud {
             g.state_version += 1;
             g.edit_mode
         };
+        if enabled {
+            let _ = self.ensure_started();
+        }
         let _ = self.host.post_message(WM_APP_EDIT, 0, 0);
         state
     }

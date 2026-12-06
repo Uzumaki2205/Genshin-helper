@@ -9,7 +9,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Stat
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN,
     REFERRER_POLICY, UPGRADE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
@@ -18,10 +18,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use gh_core::atomic_io;
+use gh_core::config::is_trusted_hoyolab_url;
 use gh_core::multimap::{DEFAULT_TILE_BASE, MultimapDb};
 use gh_core::traits::UndergroundOverlaySource;
 use gh_core::{CoreError, CoreResult, DEFAULT_LAN_PORT};
 use rand::Rng;
+use reqwest::{Url, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -968,6 +970,7 @@ struct LanInner {
 
     is_running: AtomicBool,
     creds: RwLock<AuthCreds>,
+    cred_epoch: AtomicU64,
     pin_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
     clients: Mutex<HashMap<u64, WsClientHandle>>,
     next_client_id: AtomicU64,
@@ -979,6 +982,7 @@ struct LanInner {
     #[cfg(test)]
     tile_base_override: RwLock<Option<String>>,
     http_client: reqwest::Client,
+    icon_fetch_sem: Arc<tokio::sync::Semaphore>,
     pins_snapshot: RwLock<Option<Arc<String>>>,
     pins_rev: AtomicU64,
     pins_rev_tx: watch::Sender<u64>,
@@ -1008,9 +1012,21 @@ impl LanCompanionServer {
             .checked_sub(Duration::from_secs(10))
             .unwrap_or_else(Instant::now);
         let (pins_rev_tx, _pins_rx) = watch::channel(0u64);
+        let allow_loopback = cfg!(test);
+        let tile_redirect = redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 3 {
+                return attempt.error("too many redirects");
+            }
+            if is_trusted_hoyolab_url(attempt.url().as_str(), allow_loopback) {
+                attempt.follow()
+            } else {
+                attempt.error("redirect target blocked by trusted HoYoLAB URL policy")
+            }
+        });
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .user_agent(DEFAULT_USER_AGENT)
+            .redirect(tile_redirect)
             .build()
             .unwrap_or_default();
 
@@ -1026,6 +1042,7 @@ impl LanCompanionServer {
                     pin: generate_pin(),
                     token: generate_token(),
                 }),
+                cred_epoch: AtomicU64::new(0),
                 pin_failures: Mutex::new(HashMap::new()),
                 clients: Mutex::new(HashMap::new()),
                 next_client_id: AtomicU64::new(1),
@@ -1047,6 +1064,7 @@ impl LanCompanionServer {
                 #[cfg(test)]
                 tile_base_override: RwLock::new(None),
                 http_client,
+                icon_fetch_sem: Arc::new(tokio::sync::Semaphore::new(8)),
                 pins_snapshot: RwLock::new(None),
                 pins_rev: AtomicU64::new(0),
                 pins_rev_tx,
@@ -1180,6 +1198,18 @@ impl LanCompanionServer {
             .expect("callback lock poisoned") = cb;
     }
 
+    fn disconnect_all_ws_clients(&self) {
+        self.inner.cred_epoch.fetch_add(1, Ordering::AcqRel);
+        let handles: Vec<WsClientHandle> = {
+            let mut clients = self.inner.clients.lock().expect("clients lock poisoned");
+            clients.drain().map(|(_, h)| h).collect()
+        };
+        for h in handles {
+            h.closed.store(true, Ordering::Release);
+            h.close_notify.notify_waiters();
+        }
+    }
+
     pub fn rotate_credentials(&self) -> (String, String) {
         let new_pin = generate_pin();
         let new_tok = generate_token();
@@ -1193,6 +1223,7 @@ impl LanCompanionServer {
             .lock()
             .expect("pin_failures lock poisoned")
             .clear();
+        self.disconnect_all_ws_clients();
         (new_pin, new_tok)
     }
 
@@ -1207,6 +1238,7 @@ impl LanCompanionServer {
             .lock()
             .expect("pin_failures lock poisoned")
             .clear();
+        self.disconnect_all_ws_clients();
         new_pin
     }
 
@@ -1313,14 +1345,7 @@ impl LanCompanionServer {
         }
 
         // Disconnect all WS clients immediately
-        let handles: Vec<WsClientHandle> = {
-            let mut clients = self.inner.clients.lock().expect("clients lock poisoned");
-            clients.drain().map(|(_, h)| h).collect()
-        };
-        for h in handles {
-            h.closed.store(true, Ordering::Release);
-            h.close_notify.notify_waiters();
-        }
+        self.disconnect_all_ws_clients();
 
         let (shutdown_tx, server_task) = {
             let mut lc = self.inner.lifecycle.lock().expect("lifecycle lock poisoned");
@@ -1775,11 +1800,83 @@ fn record_pin_failure(inner: &LanInner, peer_ip: &str) {
     bucket.push_back(now);
 }
 
+fn is_same_host_origin_or_absent(headers: &HeaderMap) -> bool {
+    let origins: Vec<_> = headers.get_all(ORIGIN).iter().collect();
+    if origins.is_empty() {
+        return true;
+    }
+    if origins.len() > 1 {
+        return false;
+    }
+    let Ok(origin_str) = origins[0].to_str() else {
+        return false;
+    };
+    let origin_trim = origin_str.trim();
+    if origin_trim.is_empty() || origin_trim.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(orig_url) = Url::parse(origin_trim) else {
+        return false;
+    };
+    if !matches!(orig_url.scheme(), "http" | "https")
+        || !orig_url.username().is_empty()
+        || orig_url.password().is_some()
+    {
+        return false;
+    }
+    let Some(orig_host) = orig_url.host_str() else {
+        return false;
+    };
+
+    let hosts: Vec<_> = headers.get_all(HOST).iter().collect();
+    if hosts.len() != 1 {
+        return false;
+    }
+    let Ok(host_str) = hosts[0].to_str() else {
+        return false;
+    };
+    let host_trim = host_str.trim();
+    if host_trim.is_empty() || host_trim.contains('/') || host_trim.contains('@') {
+        return false;
+    }
+    let Ok(host_url) = Url::parse(&format!("{}://{host_trim}", orig_url.scheme())) else {
+        return false;
+    };
+    let Some(req_host) = host_url.host_str() else {
+        return false;
+    };
+    orig_host.eq_ignore_ascii_case(req_host)
+        && orig_url.port_or_known_default() == host_url.port_or_known_default()
+}
+
 async fn handle_auth_pin(
     State(inner): State<Arc<LanInner>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !is_same_host_origin_or_absent(&headers) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"ok": false, "error": "Forbidden cross-origin request"}),
+        );
+    }
+    if let Some(ct_val) = headers.get(CONTENT_TYPE) {
+        let Ok(ct_str) = ct_val.to_str() else {
+            return json_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                &json!({"ok": false, "error": "Invalid Content-Type"}),
+            );
+        };
+        let media = ct_str.split(';').next().unwrap_or("").trim();
+        if !media.eq_ignore_ascii_case("application/json") {
+            return json_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                &json!({"ok": false, "error": "Content-Type must be application/json"}),
+            );
+        }
+    }
+
     let peer_ip = addr.ip().to_string();
 
     if !check_pin_rate_limit(&inner, &peer_ip) {
@@ -2035,17 +2132,37 @@ async fn handle_api_tile(
     if !status.is_success() {
         return text_response(StatusCode::BAD_GATEWAY, "Upstream tile HTTP error");
     }
-    let Ok(bytes) = resp.bytes().await else {
-        return text_response(StatusCode::BAD_GATEWAY, "Upstream tile read failed");
-    };
-    if bytes.len() < 12
-        || bytes.len() > MAX_REMOTE_TILE_BYTES
-        || !sniff_image_mime(&bytes).starts_with("image/")
+    if resp.content_length().is_some_and(|cl| cl > MAX_REMOTE_TILE_BYTES as u64) {
+        return text_response(StatusCode::BAD_GATEWAY, "Upstream tile too large");
+    }
+    let mut raw = Vec::with_capacity(
+        resp.content_length()
+            .and_then(|cl| usize::try_from(cl).ok())
+            .unwrap_or(16 * 1024)
+            .min(MAX_REMOTE_TILE_BYTES),
+    );
+    let mut resp = resp;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if raw.len().saturating_add(chunk.len()) > MAX_REMOTE_TILE_BYTES {
+                    return text_response(StatusCode::BAD_GATEWAY, "Upstream tile too large");
+                }
+                raw.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return text_response(StatusCode::BAD_GATEWAY, "Upstream tile read failed");
+            }
+        }
+    }
+    if raw.len() < 12
+        || raw.len() > MAX_REMOTE_TILE_BYTES
+        || !sniff_image_mime(&raw).starts_with("image/")
     {
         return text_response(StatusCode::BAD_GATEWAY, "Invalid tile image");
     }
 
-    let raw = bytes.to_vec();
     let raw_save = raw.clone();
     let img_save = img_path.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -2137,10 +2254,10 @@ async fn handle_api_icon_url(
         .get("u")
         .map(String::as_str)
         .map(str::trim)
-        .filter(|u| !u.is_empty())
+        .filter(|u| !u.is_empty() && u.len() <= 2048)
         .map(ToOwned::to_owned)
     else {
-        return text_response(StatusCode::BAD_REQUEST, "Missing icon url");
+        return text_response(StatusCode::BAD_REQUEST, "Missing or oversized icon url");
     };
     let assets = inner
         .map_assets
@@ -2149,6 +2266,18 @@ async fn handle_api_icon_url(
         .clone();
     let Some(assets) = assets else {
         return text_response(StatusCode::NOT_FOUND, "Icon assets unavailable");
+    };
+
+    let Ok(Ok(_permit)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        Arc::clone(&inner.icon_fetch_sem).acquire_owned(),
+    )
+    .await
+    else {
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent icon requests",
+        );
     };
 
     let bytes_opt = tokio::task::spawn_blocking(move || {
@@ -2339,6 +2468,9 @@ async fn handle_ws_common(
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    if !is_same_host_origin_or_absent(&headers) {
+        return text_response(StatusCode::FORBIDDEN, "Forbidden WebSocket origin");
+    }
     let q_tok = query.get("token").map(String::as_str).filter(|s| !s.is_empty());
     let bearer_tok = extract_bearer_token(&headers);
     let provided = path_tok.as_deref().filter(|s| !s.is_empty()).or(q_tok).or(bearer_tok.as_deref());
@@ -2367,11 +2499,12 @@ async fn handle_ws_common(
         );
     }
 
+    let start_epoch = inner.cred_epoch.load(Ordering::Acquire);
     let peer_str = addr.to_string();
     upgrade
         .max_message_size(MAX_WS_PAYLOAD_BYTES)
         .max_write_buffer_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| handle_ws_connection(inner, socket, peer_str))
+        .on_upgrade(move |socket| handle_ws_connection(inner, socket, peer_str, start_epoch))
 }
 
 async fn ws_send_with_timeout(
@@ -2388,7 +2521,16 @@ async fn ws_send_with_timeout(
     }
 }
 
-async fn handle_ws_connection(inner: Arc<LanInner>, mut socket: WebSocket, _peer: String) {
+async fn handle_ws_connection(
+    inner: Arc<LanInner>,
+    mut socket: WebSocket,
+    _peer: String,
+    start_epoch: u64,
+) {
+    if inner.cred_epoch.load(Ordering::Acquire) != start_epoch {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
     let client_id = inner.next_client_id.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<Arc<String>>(64);
     let tx_self = tx.clone();
@@ -2445,7 +2587,10 @@ async fn handle_ws_connection(inner: Arc<LanInner>, mut socket: WebSocket, _peer
     let _ = pins_rx.borrow_and_update();
 
     loop {
-        if !inner.is_running.load(Ordering::Acquire) || closed.load(Ordering::Acquire) {
+        if !inner.is_running.load(Ordering::Acquire)
+            || closed.load(Ordering::Acquire)
+            || inner.cred_epoch.load(Ordering::Acquire) != start_epoch
+        {
             break;
         }
         tokio::select! {
@@ -3431,5 +3576,112 @@ mod tests {
             t0.elapsed()
         );
         drop(tcp);
+    }
+
+    #[tokio::test]
+    async fn rotate_credentials_and_pin_disconnect_active_ws_clients() {
+        let srv = LanCompanionServer::new(LanCompanionConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            max_clients: 4,
+            advertised_host: Some("127.0.0.1".to_owned()),
+            ..Default::default()
+        });
+        let info = srv.start().await.expect("start");
+
+        // 1. Rotate full credentials disconnects active authenticated WS client immediately.
+        let mut ws1 = raw_ws_connect(info.port, &format!("/ws/{}", info.token), &[])
+            .await
+            .expect("ws1 connect");
+        let (new_pin, new_tok) = srv.rotate_credentials();
+        assert_ne!(new_tok, info.token);
+        assert_eq!(srv.client_count(), 0);
+        let closed1 = tokio::time::timeout(Duration::from_secs(3), raw_ws_recv_frame(&mut ws1))
+            .await
+            .expect("ws1 disconnect timeout");
+        assert!(
+            matches!(closed1, None | Some((0x8, _))),
+            "expected ws1 close after rotate_credentials, got {closed1:?}"
+        );
+
+        // Old token is rejected after rotation; new token connects cleanly.
+        let (status, body) = raw_ws_connect(info.port, &format!("/ws/{}", info.token), &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(status, 401 | 403), "old token err=({status}, {body})");
+
+        let mut ws2 = raw_ws_connect(info.port, &format!("/ws/{new_tok}"), &[])
+            .await
+            .expect("ws2 connect");
+        let pin2 = srv.rotate_pin();
+        assert_eq!(pin2.len(), 6);
+        assert_ne!(pin2, new_pin);
+        assert_eq!(srv.client_count(), 0);
+        let closed2 = tokio::time::timeout(Duration::from_secs(3), raw_ws_recv_frame(&mut ws2))
+            .await
+            .expect("ws2 disconnect timeout");
+        assert!(
+            matches!(closed2, None | Some((0x8, _))),
+            "expected ws2 close after rotate_pin, got {closed2:?}"
+        );
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cross_origin_ws_and_non_json_or_cross_origin_pin_auth_fail_without_rate_limit_burn() {
+        let srv = LanCompanionServer::new(LanCompanionConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            max_clients: 4,
+            advertised_host: Some("127.0.0.1".to_owned()),
+            ..Default::default()
+        });
+        let info = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{}", info.port);
+        let client = reqwest::Client::new();
+
+        // Cross-origin WS upgrade with valid token -> 403 before upgrade.
+        let (ws_status, _) = raw_ws_connect(
+            info.port,
+            &format!("/ws/{}", info.token),
+            &[("Origin", "https://evil.example")],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ws_status, 403);
+
+        // 6 cross-origin or text/plain POST /auth/pin attempts -> 403 / 415 without burning PIN rate-limit.
+        for _ in 0..3 {
+            let r_origin = client
+                .post(format!("{base}/auth/pin"))
+                .header("Origin", "https://evil.example")
+                .json(&json!({"pin": "000000"}))
+                .send()
+                .await
+                .expect("cross-origin pin");
+            assert_eq!(r_origin.status(), 403);
+
+            let r_ct = client
+                .post(format!("{base}/auth/pin"))
+                .header("Content-Type", "text/plain")
+                .body(r#"{"pin":"000000"}"#)
+                .send()
+                .await
+                .expect("text/plain pin");
+            assert_eq!(r_ct.status(), 415);
+        }
+
+        // Valid same-origin JSON PIN still succeeds immediately (bucket untouched).
+        let r_ok = client
+            .post(format!("{base}/auth/pin"))
+            .header("Origin", &base)
+            .json(&json!({"pin": info.pin}))
+            .send()
+            .await
+            .expect("valid pin");
+        assert_eq!(r_ok.status(), 200);
+
+        srv.stop().await;
     }
 }

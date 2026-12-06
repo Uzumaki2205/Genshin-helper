@@ -34,12 +34,100 @@ const MAP_TAB_ALLOWED_ROUTES = Object.freeze({
   '/open_diagnostics': Object.freeze(['POST'])
 });
 
-function isAllowedMapTabApiRequest(path, method) {
+const MAP_TAB_ALLOWED_ROUTE_ACTIONS = new Set([
+  'load',
+  'clear',
+  'reset',
+  'sync_marked',
+  'export',
+  'status',
+  'section_prev',
+  'section_next',
+  'step_prev',
+  'step_next',
+  'set_section',
+  'mark_stop',
+  'unmark_stop',
+  'parse_share_url'
+]);
+
+const MAP_TAB_FORWARDED_EVENTS = new Set([
+  'GH_CMD_EXPORT_PINS',
+  'GH_CMD_IMPORT_PINS',
+  'GH_CMD_FOCUS_PIN',
+  'GH_CMD_PLAN_TSP',
+  'GH_CMD_CLEAR_TSP',
+  'GH_CMD_REFRESH_PINS',
+  'GH_CMD_ROUTE_EXPORT',
+  'GH_CMD_ROUTE_IMPORT',
+  'GH_CMD_ROUTE_CLEAR',
+  'HOTKEY_UPDATED',
+  'LANGUAGE_UPDATED',
+  'AUTO_SYNC_UPDATED',
+  'SINGLE_MONITOR_UPDATED',
+  'ENGINE_STATE_UPDATED',
+  'DIAGNOSTIC_CAPTURED',
+  'ROUTE_UPDATED',
+  'TARGET_LOCK_UPDATED',
+  'NAV_TARGET_UPDATED',
+  'TSP_ROUTE_UPDATED',
+  'MINIMAP_POSITION',
+  'LIVE_POSITION',
+  'NAV_MARK_PIN',
+  'LAN_FOCUS_PIN',
+  'LAN_SET_FLOOR',
+  'MANUAL_FLOOR_LOCK_UPDATED',
+  'SYNC_POSITION_ONLY',
+  'SYNC_AND_MARK'
+]);
+
+const IS_FIREFOX_EXT = (() => {
+  try {
+    return (
+      typeof chrome !== 'undefined' &&
+      chrome.runtime &&
+      typeof chrome.runtime.getURL === 'function' &&
+      chrome.runtime.getURL('').startsWith('moz-extension:')
+    );
+  } catch (_) {
+    return false;
+  }
+})();
+
+const BROWSER_INSTANCE_ID = (() => {
+  try {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    return `bi_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+  } catch (_) {
+    return `bi_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+})();
+
+function getAuthoritativeTabId(tabId) {
+  return typeof tabId === 'number' ? `${BROWSER_INSTANCE_ID}:${tabId}` : null;
+}
+
+function inferRouteActionFromPayload(body, normMethod) {
+  if (normMethod === 'GET') return 'status';
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'status';
+  const raw = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+  if (raw) return raw;
+  if (body.sections || body.data || body.format || body.raw || body.document) return 'load';
+  return 'status';
+}
+
+function isAllowedMapTabApiRequest(path, method, body) {
   if (typeof path !== 'string' || !path.startsWith('/')) return false;
   if (/[?#\\\s]/.test(path) || path.includes('..')) return false;
   if (!Object.prototype.hasOwnProperty.call(MAP_TAB_ALLOWED_ROUTES, path)) return false;
   const normMethod = String(method || 'GET').toUpperCase();
-  return MAP_TAB_ALLOWED_ROUTES[path].includes(normMethod);
+  if (!MAP_TAB_ALLOWED_ROUTES[path].includes(normMethod)) return false;
+  if (path === '/route' && normMethod === 'POST') {
+    const action = inferRouteActionFromPayload(body, normMethod);
+    if (!MAP_TAB_ALLOWED_ROUTE_ACTIONS.has(action)) return false;
+  }
+  return true;
 }
 
 function isTrustedExtensionPageSender(sender) {
@@ -90,6 +178,8 @@ let pollTimer = null;
 let pollAbortController = null;
 let pollGeneration = 0;
 let cachedI18nBundles = null;
+let firefoxAuthToken = null;
+let firefoxTokenInflight = null;
 
 async function loadI18nBundlesInSw() {
   if (
@@ -141,9 +231,63 @@ function updateBadge(isConnected, isEngineActive = engineActive) {
 }
 
 function broadcastToTabs(payload) {
-  for (const port of Array.from(ports)) {
+  let outPayload = payload;
+  let targetPorts = Array.from(ports);
+
+  if (payload && payload.kind === 'SERVER_EVENT') {
+    const ev = payload.data;
+    const evType = ev && typeof ev.type === 'string' ? ev.type : '';
+    if (!evType || !MAP_TAB_FORWARDED_EVENTS.has(evType)) {
+      return;
+    }
+
+    const { owner_tab_id: ownerTabId, ...safeEv } = ev;
+    outPayload = { ...payload, data: safeEv };
+
+    const targetProv =
+      typeof ev.target_provider === 'string' && ev.target_provider.trim()
+        ? ev.target_provider.trim().toLowerCase()
+        : null;
+
+    if (typeof ownerTabId === 'string' && ownerTabId.trim()) {
+      const wantOwner = ownerTabId.trim();
+      targetPorts = targetPorts.filter((p) => {
+        const tid = p && p.sender && p.sender.tab ? p.sender.tab.id : null;
+        return getAuthoritativeTabId(tid) === wantOwner;
+      });
+    } else if (evType === 'DIAGNOSTIC_CAPTURED' || evType.startsWith('GH_CMD_')) {
+      const primaryId = resolvePrimaryMapTabId();
+      let chosen = null;
+      if (targetProv) {
+        chosen =
+          targetPorts.find((p) => {
+            const tab = p && p.sender && p.sender.tab;
+            return (
+              tab &&
+              tab.id === primaryId &&
+              GHMapProviders.detectProviderFromUrl(tab.url) === targetProv
+            );
+          }) ||
+          targetPorts.find((p) => {
+            const url = p && p.sender && p.sender.tab && p.sender.tab.url;
+            return GHMapProviders.detectProviderFromUrl(url) === targetProv;
+          }) ||
+          null;
+      } else {
+        chosen = getConnectedPortForTab(primaryId) || targetPorts[targetPorts.length - 1] || null;
+      }
+      targetPorts = chosen ? [chosen] : [];
+    } else if (targetProv) {
+      targetPorts = targetPorts.filter((p) => {
+        const url = p && p.sender && p.sender.tab && p.sender.tab.url;
+        return GHMapProviders.detectProviderFromUrl(url) === targetProv;
+      });
+    }
+  }
+
+  for (const port of targetPorts) {
     try {
-      port.postMessage(payload);
+      port.postMessage(outPayload);
     } catch (e) {
       ports.delete(port);
     }
@@ -531,21 +675,64 @@ function syncStatusCacheFromApi(path, ok, data) {
   }
 }
 
-async function fetchApi(path, method = 'GET', body = undefined, timeoutMs = 12000) {
+async function ensureFirefoxAuthToken(forceRefresh = false) {
+  if (!IS_FIREFOX_EXT) return null;
+  if (!forceRefresh && firefoxAuthToken) return firefoxAuthToken;
+  if (firefoxTokenInflight) return firefoxTokenInflight;
+  firefoxTokenInflight = (async () => {
+    const res = await sendNativeHostMessage({ cmd: 'ping' });
+    if (res && typeof res.firefox_token === 'string' && res.firefox_token.trim()) {
+      firefoxAuthToken = res.firefox_token.trim();
+    }
+    return firefoxAuthToken;
+  })();
+  try {
+    return await firefoxTokenInflight;
+  } finally {
+    firefoxTokenInflight = null;
+  }
+}
+
+async function fetchApi(
+  path,
+  method = 'GET',
+  body = undefined,
+  timeoutMs = 12000,
+  extraHeaders = null
+) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const fetchOpts = {
-      method: method || 'GET',
-      cache: 'no-store',
-      signal: controller.signal
-    };
-    if (body !== undefined && fetchOpts.method !== 'GET' && fetchOpts.method !== 'HEAD') {
-      fetchOpts.headers = { 'Content-Type': 'application/json' };
-      fetchOpts.body = typeof body === 'string' ? body : JSON.stringify(body);
+    if (IS_FIREFOX_EXT) {
+      await ensureFirefoxAuthToken(false);
     }
+    const buildOpts = () => {
+      const hdrs = extraHeaders && typeof extraHeaders === 'object' ? { ...extraHeaders } : {};
+      if (IS_FIREFOX_EXT && firefoxAuthToken) {
+        hdrs['X-GH-Firefox-Token'] = firefoxAuthToken;
+      }
+      const opts = {
+        method: method || 'GET',
+        cache: 'no-store',
+        signal: controller.signal
+      };
+      if (body !== undefined && opts.method !== 'GET' && opts.method !== 'HEAD') {
+        hdrs['Content-Type'] = 'application/json';
+        opts.body = typeof body === 'string' ? body : JSON.stringify(body);
+      }
+      if (Object.keys(hdrs).length > 0) {
+        opts.headers = hdrs;
+      }
+      return opts;
+    };
 
-    const res = await fetch(`${API_BASE}${path}`, fetchOpts);
+    let res = await fetch(`${API_BASE}${path}`, buildOpts());
+    if (IS_FIREFOX_EXT && res.status === 403) {
+      const refreshed = await ensureFirefoxAuthToken(true);
+      if (refreshed) {
+        res = await fetch(`${API_BASE}${path}`, buildOpts());
+      }
+    }
     const text = await res.text();
     let parsed = null;
     if (text) {
@@ -593,6 +780,9 @@ function sendNativeHostMessage(payload) {
         if (!response || typeof response !== 'object') {
           resolve({ ok: false, error: 'Empty native host response' });
           return;
+        }
+        if (typeof response.firefox_token === 'string' && response.firefox_token.trim()) {
+          firefoxAuthToken = response.firefox_token.trim();
         }
         resolve(response);
       });
@@ -807,10 +997,26 @@ async function pollLoop(gen) {
 
   let nextDelay = 20;
   try {
-    const res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}`, {
-      cache: 'no-store',
-      signal: controller.signal
-    });
+    if (IS_FIREFOX_EXT) {
+      await ensureFirefoxAuthToken(false);
+    }
+    const buildPollOpts = () => {
+      const opts = {
+        cache: 'no-store',
+        signal: controller.signal
+      };
+      if (IS_FIREFOX_EXT && firefoxAuthToken) {
+        opts.headers = { 'X-GH-Firefox-Token': firefoxAuthToken };
+      }
+      return opts;
+    };
+    let res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}`, buildPollOpts());
+    if (IS_FIREFOX_EXT && res.status === 403) {
+      const refreshed = await ensureFirefoxAuthToken(true);
+      if (refreshed) {
+        res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}`, buildPollOpts());
+      }
+    }
     if (gen !== pollGeneration) return;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
@@ -1229,7 +1435,7 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
 }
 
 function getSanitizedExtensionInfo(extra = {}) {
-  let extVersion = '5.8.5';
+  let extVersion = '5.9.0';
   try {
     const manifest = chrome.runtime && typeof chrome.runtime.getManifest === 'function'
       ? chrome.runtime.getManifest()
@@ -1370,8 +1576,34 @@ function captureHoYoLABMapViewport() {
             } catch (e) {}
           };
 
-          await applyPrivacyMask();
+          const isChosenTabStillActive = () => new Promise((resTab) => {
+            try {
+              chrome.tabs.query({ active: true, windowId: chosen.windowId }, (activeTabs) => {
+                void (chrome.runtime && chrome.runtime.lastError);
+                const t = Array.isArray(activeTabs) ? activeTabs[0] : null;
+                resTab(Boolean(
+                  t &&
+                  t.id === chosen.id &&
+                  typeof t.url === 'string' &&
+                  GHMapProviders.isSupportedMapUrl(t.url)
+                ));
+              });
+            } catch (_) {
+              resTab(false);
+            }
+          });
+
+          const maskApplied = await applyPrivacyMask();
+          if (!maskApplied) {
+            await removePrivacyMask();
+            resolve({ ok: false, reason: 'privacy_mask_failed' });
+            return;
+          }
           try {
+            if (!(await isChosenTabStillActive())) {
+              resolve({ ok: false, reason: 'active_tab_changed' });
+              return;
+            }
             const dataUrl = await new Promise((resCap) => {
               chrome.tabs.captureVisibleTab(chosen.windowId, { format: 'png' }, (url) => {
                 const capErr = chrome.runtime && chrome.runtime.lastError;
@@ -1382,6 +1614,10 @@ function captureHoYoLABMapViewport() {
                 resCap(url);
               });
             });
+            if (!(await isChosenTabStillActive())) {
+              resolve({ ok: false, reason: 'active_tab_changed' });
+              return;
+            }
             if (dataUrl) {
               resolve({ ok: true, dataUrl });
             } else {
@@ -1434,22 +1670,78 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
     const method = String(msg.method || 'GET').toUpperCase();
-    if (!trustedExt && !isAllowedMapTabApiRequest(path, method)) {
+    if (!trustedExt && !isAllowedMapTabApiRequest(path, method, msg.body)) {
       sendResponse({ ok: false, status: 403, data: null, error: 'Forbidden API route from web tab' });
       return false;
     }
-    const senderTabId = (sender && sender.tab && typeof sender.tab.id === 'number') ? sender.tab.id : null;
-    if (senderTabId !== null) {
-      if (path === '/nav_command') {
-        setPrimaryMapTab(senderTabId, false);
-      } else if (
-        ports.size > 1 &&
-        (path === '/nearby_pins' || path === '/lan_pins' || path === '/report_state')
+    let requestBody = msg.body;
+    const senderTab = (sender && sender.tab) ? sender.tab : null;
+    const senderTabId = (senderTab && typeof senderTab.id === 'number') ? senderTab.id : null;
+    const senderActive = Boolean(senderTab && senderTab.active);
+
+    if (!trustedExt) {
+      if (
+        path === '/plan_tsp_route' &&
+        requestBody &&
+        typeof requestBody === 'object' &&
+        Array.isArray(requestBody.pins) &&
+        requestBody.pins.length > 1000
       ) {
-        const primaryId = resolvePrimaryMapTabId();
-        if (primaryId !== null && senderTabId !== primaryId) {
+        sendResponse({ ok: false, status: 400, data: null, error: 'Too many pins for /plan_tsp_route (max 1000)' });
+        return false;
+      }
+
+      const primaryId = resolvePrimaryMapTabId();
+      if (senderTabId !== null) {
+        const isSecondaryInactive = ports.size > 1 && primaryId !== null && senderTabId !== primaryId && !senderActive;
+        if (
+          isSecondaryInactive &&
+          (
+            path === '/open_diagnostics' ||
+            path === '/save_diagnostic_note' ||
+            path === '/plan_tsp_route' ||
+            path === '/cross_map_export' ||
+            path === '/nav_command' ||
+            (path === '/route' && method === 'POST')
+          )
+        ) {
+          sendResponse({ ok: false, status: 403, data: null, error: 'Secondary inactive map tab cannot execute this action' });
+          return false;
+        }
+        if (path === '/nav_command' && (senderActive || primaryId === null || senderTabId === primaryId)) {
+          setPrimaryMapTab(senderTabId, false);
+        } else if (
+          ports.size > 1 &&
+          (path === '/nearby_pins' || path === '/lan_pins' || path === '/report_state') &&
+          primaryId !== null &&
+          senderTabId !== primaryId
+        ) {
           sendResponse({ ok: true, status: 200, data: { ok: true, ignored_secondary_tab: true } });
           return false;
+        }
+
+        if (
+          path === '/tab_visibility' ||
+          path === '/nearby_pins' ||
+          path === '/lan_pins' ||
+          path === '/report_state' ||
+          path === '/nav_command'
+        ) {
+          const authTabId = getAuthoritativeTabId(senderTabId);
+          const authProvider = (typeof senderTab.url === 'string' && GHMapProviders.detectProviderFromUrl(senderTab.url)) || 'hoyolab';
+          const cloned = (requestBody && typeof requestBody === 'object' && !Array.isArray(requestBody))
+            ? { ...requestBody }
+            : {};
+          if (authTabId) cloned.tab_id = authTabId;
+          cloned.provider_id = authProvider;
+          if (!senderActive) {
+            if ('visible' in cloned || path === '/tab_visibility') cloned.visible = false;
+            if ('tab_visible' in cloned || path !== '/tab_visibility') cloned.tab_visible = false;
+            if ('focused' in cloned) cloned.focused = false;
+            if ('tab_focused' in cloned) cloned.tab_focused = false;
+            if (path === '/tab_visibility') cloned.interacted = false;
+          }
+          requestBody = cloned;
         }
       }
     }
@@ -1460,7 +1752,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           : ((path.startsWith('/trigger_diagnostic') || path.startsWith('/attach_diagnostic_browser'))
               ? 25000
               : (path.startsWith('/app_update') || path.startsWith('/cross_map_import_history') ? 20000 : 12000)));
-    fetchApi(path, method, msg.body, timeoutMs).then(sendResponse);
+    const extraHeaders = trustedExt ? null : { 'X-GH-Caller-Tier': 'map-tab' };
+    fetchApi(path, method, requestBody, timeoutMs, extraHeaders).then(sendResponse);
     return true;
   }
 
@@ -2167,7 +2460,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       });
       const mapTab =
-        (typeof msg.tabId === 'number' && tabs.find((t) => t && t.id === msg.tabId)) ||
+        (typeof msg.tabId === 'number' &&
+          tabs.find(
+            (t) =>
+              t &&
+              t.id === msg.tabId &&
+              typeof t.url === 'string' &&
+              t.url.includes('/interactive-map/')
+          )) ||
         tabs.find((t) => t && t.active && typeof t.url === 'string' && t.url.includes('/interactive-map/')) ||
         tabs.find((t) => t && typeof t.url === 'string' && t.url.includes('/interactive-map/'));
       if (!mapTab || typeof mapTab.id !== 'number') {

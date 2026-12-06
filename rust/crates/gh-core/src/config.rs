@@ -41,6 +41,97 @@ pub const DEFAULT_HOYOLAB_RPC_MAP_VERSION: &str = "4.5";
 pub const DEFAULT_HOYOLAB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 pub const DEFAULT_PROBE_ID_RANGE: [i32; 2] = [1, 80];
 
+const TRUSTED_HOYOLAB_DOMAINS: &[&str] = &[
+    "hoyoverse.com",
+    "hoyolab.com",
+    "mihoyo.com",
+    "yuanshen.com",
+    "akamaized.net",
+];
+
+fn host_matches_trusted_domain(host: &str) -> bool {
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    TRUSTED_HOYOLAB_DOMAINS.iter().any(|d| {
+        host == *d
+            || host
+                .strip_suffix(d)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// Validates that `raw` targets an official HoYoLAB/HoYoverse/miHoYo HTTPS origin (or loopback
+/// HTTP/HTTPS only when `allow_loopback` is explicitly enabled for offline unit tests).
+pub fn is_trusted_hoyolab_url(raw: &str, allow_loopback: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        let h = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port_opt = if tail.is_empty() {
+            None
+        } else {
+            let Some(p) = tail.strip_prefix(':') else {
+                return false;
+            };
+            Some(p)
+        };
+        (h, port_opt)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+
+    if let Some(port) = port_opt
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().is_none_or(|p| p == 0))
+    {
+        return false;
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback =
+        host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "::1";
+    if is_loopback {
+        return allow_loopback;
+    }
+
+    is_https && port_opt.is_none() && host_matches_trusted_domain(&host_lower)
+}
+
 pub const DEFAULT_INSTRUCTIONS_VI: &str = "Cấu hình phím tắt cho Genshin Helper. Hỗ trợ: mouse4, mouse5, middle, alt+f11, alt+f12, alt+q, f10, alt+mouse4, ctrl+q, v.v. Bạn có thể sửa trực tiếp tại đây hoặc click vào biểu tượng bánh răng trên Web Map.";
 
 /// Overridable HoYoLAB map dataset sync & startup version-check settings (`src/hoyolab_sync.py`).
@@ -144,15 +235,17 @@ impl HoyolabSyncConfig {
     }
 
     pub fn normalize(&mut self) {
-        if self.base_api.trim().is_empty() {
+        let trimmed_api = self.base_api.trim().trim_end_matches('/').to_owned();
+        if trimmed_api.is_empty() || !is_trusted_hoyolab_url(&trimmed_api, false) {
             self.base_api = DEFAULT_HOYOLAB_BASE_API.to_owned();
         } else {
-            self.base_api = self.base_api.trim().trim_end_matches('/').to_owned();
+            self.base_api = trimmed_api;
         }
-        if self.tile_base.trim().is_empty() {
+        let trimmed_tile = self.tile_base.trim().trim_end_matches('/').to_owned();
+        if trimmed_tile.is_empty() || !is_trusted_hoyolab_url(&trimmed_tile, false) {
             self.tile_base = DEFAULT_HOYOLAB_TILE_BASE.to_owned();
         } else {
-            self.tile_base = self.tile_base.trim().trim_end_matches('/').to_owned();
+            self.tile_base = trimmed_tile;
         }
         if self.rpc_map_version.trim().is_empty() {
             self.rpc_map_version = DEFAULT_HOYOLAB_RPC_MAP_VERSION.to_owned();
@@ -919,7 +1012,15 @@ mod tests {
             }
         }"#;
         let cfg = AppConfig::from_json_str(raw).expect("valid json");
-        assert_eq!(cfg.hoyolab_sync.base_api, "https://example.com/api");
+        assert_eq!(cfg.hoyolab_sync.base_api, DEFAULT_HOYOLAB_BASE_API);
+        let trusted = AppConfig::from_json_str(
+            r#"{"hoyolab_sync":{"base_api":"https://sg-public-api.hoyolab.com/common/map_user/ys_obc/"}}"#,
+        )
+        .expect("valid trusted json");
+        assert_eq!(
+            trusted.hoyolab_sync.base_api,
+            "https://sg-public-api.hoyolab.com/common/map_user/ys_obc"
+        );
         assert_eq!(cfg.hoyolab_sync.rpc_map_version, "6.0");
         assert_eq!(cfg.hoyolab_sync.probe_id_range, [50, 50]);
         assert_eq!(cfg.hoyolab_sync.auto_update_mode, "auto_download");
@@ -1043,5 +1144,18 @@ mod tests {
 
         cfg = AppConfig::from_json_str(r#"{"radar_zoom": -5.0}"#).expect("under min zoom");
         assert!((cfg.radar_zoom - RADAR_ZOOM_MIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trusted_hoyolab_url_allows_official_https_and_rejects_untrusted_origins() {
+        assert!(is_trusted_hoyolab_url(DEFAULT_HOYOLAB_BASE_API, false));
+        assert!(is_trusted_hoyolab_url(DEFAULT_HOYOLAB_TILE_BASE, false));
+        assert!(is_trusted_hoyolab_url("https://uploadstatic.hoyoverse.com/a.png", false));
+        assert!(!is_trusted_hoyolab_url("http://sg-public-api.hoyolab.com/a", false));
+        assert!(!is_trusted_hoyolab_url("https://hoyolab.com.evil.example/a", false));
+        assert!(!is_trusted_hoyolab_url("https://user@sg-public-api.hoyolab.com/a", false));
+        assert!(!is_trusted_hoyolab_url("https://sg-public-api.hoyolab.com:8443/a", false));
+        assert!(!is_trusted_hoyolab_url("http://127.0.0.1:8080/api", false));
+        assert!(is_trusted_hoyolab_url("http://127.0.0.1:8080/api", true));
     }
 }

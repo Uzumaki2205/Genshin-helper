@@ -334,6 +334,8 @@ pub struct NativeResponse {
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acknowledged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firefox_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

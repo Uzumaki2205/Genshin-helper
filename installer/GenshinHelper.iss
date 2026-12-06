@@ -1,6 +1,6 @@
 ﻿; Genshin Helper Off-Store Public Installer (Inno Setup 6)
 #define MyAppName "Genshin Helper"
-#define MyAppVersion "5.8.5"
+#define MyAppVersion "5.9.0"
 #define MyAppPublisher "Genshin-Helper Contributors"
 #define MyAppExeName "GenshinHelper.exe"
 #define MyHostExeName "GenshinHelperHost.exe"
@@ -91,19 +91,19 @@ Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\{#NativeHostName}"; V
 
 [Run]
 ; Elevated Scheduled Task allows Extension Native Host to wake/start GenshinHelper silently with zero UAC prompt
-Filename: "schtasks.exe"; Parameters: "/create /f /rl HIGHEST /sc ONLOGON /tn ""{#ElevatedTaskName}"" /tr ""\""{app}\{#MyAppExeName}\"" --minimized"""; Tasks: autostart; Flags: runhidden waituntilterminated
-Filename: "schtasks.exe"; Parameters: "/create /f /rl HIGHEST /sc ONCE /sd 01/01/2000 /st 00:00 /tn ""{#ElevatedTaskName}"" /tr ""\""{app}\{#MyAppExeName}\"" --minimized"""; Tasks: not autostart; Flags: runhidden waituntilterminated
+Filename: "{sys}\schtasks.exe"; Parameters: "/create /f /rl HIGHEST /sc ONLOGON /tn ""{#ElevatedTaskName}"" /tr ""\""{app}\{#MyAppExeName}\"" --minimized"""; Tasks: autostart; Flags: runhidden waituntilterminated
+Filename: "{sys}\schtasks.exe"; Parameters: "/create /f /rl HIGHEST /sc ONCE /sd 01/01/2000 /st 00:00 /tn ""{#ElevatedTaskName}"" /tr ""\""{app}\{#MyAppExeName}\"" --minimized"""; Tasks: not autostart; Flags: runhidden waituntilterminated
 
 ; Post-install actions on Finish page (interactive installs)
-Filename: "schtasks.exe"; Parameters: "/run /tn ""{#ElevatedTaskName}"""; Description: "{cm:RunLaunchTray}"; Flags: runhidden nowait postinstall skipifsilent
-Filename: "{app}\install_extension.html"; Description: "{cm:RunOpenGuide}"; Flags: shellexec postinstall skipifsilent
+Filename: "{sys}\schtasks.exe"; Parameters: "/run /tn ""{#ElevatedTaskName}"""; Description: "{cm:RunLaunchTray}"; Flags: runhidden nowait postinstall skipifsilent
+Filename: "{app}\install_extension.html"; Description: "{cm:RunOpenGuide}"; Flags: shellexec postinstall skipifsilent runasoriginaluser
 ; Auto-relaunch elevated app after 1-click silent in-app update (skipped when /AUTOUPDATE=exit applies on user Quit)
-Filename: "schtasks.exe"; Parameters: "/run /tn ""{#ElevatedTaskName}"""; Flags: runhidden nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
+Filename: "{sys}\schtasks.exe"; Parameters: "/run /tn ""{#ElevatedTaskName}"""; Flags: runhidden nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
 
 [UninstallRun]
-Filename: "taskkill.exe"; Parameters: "/f /im {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillMainApp"
-Filename: "taskkill.exe"; Parameters: "/f /im {#MyHostExeName}"; Flags: runhidden; RunOnceId: "KillHostApp"
-Filename: "schtasks.exe"; Parameters: "/delete /f /tn ""{#ElevatedTaskName}"""; Flags: runhidden; RunOnceId: "DeleteElevTask"
+Filename: "{sys}\taskkill.exe"; Parameters: "/f /im {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillMainApp"
+Filename: "{sys}\taskkill.exe"; Parameters: "/f /im {#MyHostExeName}"; Flags: runhidden; RunOnceId: "KillHostApp"
+Filename: "{sys}\schtasks.exe"; Parameters: "/delete /f /tn ""{#ElevatedTaskName}"""; Flags: runhidden; RunOnceId: "DeleteElevTask"
 
 [UninstallDelete]
 Type: files; Name: "{app}\extension_path.js"
@@ -111,6 +111,14 @@ Type: files; Name: "{app}\extension_path.js"
 [Code]
 function PostMessageW(hWnd: HWND; Msg: Cardinal; wParam, lParam: LongInt): Integer;
   external 'PostMessageW@user32.dll stdcall';
+function GetFileAttributesW(lpFileName: string): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+function RemoveDirectoryW(lpPathName: string): Integer;
+  external 'RemoveDirectoryW@kernel32.dll stdcall';
+function DeleteFileW(lpFileName: string): Integer;
+  external 'DeleteFileW@kernel32.dll stdcall';
+function SetFileAttributesW(lpFileName: string; dwFileAttributes: Cardinal): Integer;
+  external 'SetFileAttributesW@kernel32.dll stdcall';
 
 var
   GExistingInstall: Boolean;
@@ -136,6 +144,43 @@ begin
   Result := WizardSilent() and (Lowercase(ExpandConstant('{param:AUTOUPDATE|1}')) <> 'exit');
 end;
 
+function SanitizeSemVer(const S: string): string;
+var
+  I, MaxLen: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  MaxLen := Length(S);
+  if MaxLen > 32 then
+    MaxLen := 32;
+  for I := 1 to MaxLen do
+  begin
+    Ch := S[I];
+    if ((Ch >= '0') and (Ch <= '9')) or
+       ((Ch >= 'A') and (Ch <= 'Z')) or
+       ((Ch >= 'a') and (Ch <= 'z')) or
+       (Ch = '.') or (Ch = '-') or (Ch = '+') then
+      Result := Result + Ch;
+  end;
+end;
+
+function IsSafeLocalInstallDir(const Dir: string): Boolean;
+var
+  D: string;
+begin
+  D := RemoveBackslashUnlessRoot(Trim(Dir));
+  Result := False;
+  if Length(D) < 3 then
+    Exit;
+  if not (((D[1] >= 'A') and (D[1] <= 'Z')) or ((D[1] >= 'a') and (D[1] <= 'z'))) then
+    Exit;
+  if (D[2] <> ':') or (D[3] <> '\') then
+    Exit;
+  if Pos('..', D) > 0 then
+    Exit;
+  Result := True;
+end;
+
 procedure DetectExistingInstall();
 var
   UninstKey, Ver, Dir, DefaultDir: string;
@@ -145,19 +190,21 @@ begin
   GPrevInstallDir := '';
   UninstKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F6B7A43-4D7E-4C19-9A2B-1E4500B45000}_is1';
 
-  if RegQueryStringValue(HKLM, UninstKey, 'DisplayVersion', Ver) or
-     RegQueryStringValue(HKCU, UninstKey, 'DisplayVersion', Ver) then
+  // Security (#32): only trust HKLM Uninstall entries (matches PrivilegesRequired=admin)
+  if RegQueryStringValue(HKLM, UninstKey, 'DisplayVersion', Ver) then
   begin
     GExistingInstall := True;
-    GPrevVersion := Trim(Ver);
+    GPrevVersion := SanitizeSemVer(Trim(Ver));
   end;
 
-  if RegQueryStringValue(HKLM, UninstKey, 'InstallLocation', Dir) or
-     RegQueryStringValue(HKCU, UninstKey, 'InstallLocation', Dir) then
+  if RegQueryStringValue(HKLM, UninstKey, 'InstallLocation', Dir) then
   begin
-    GPrevInstallDir := RemoveBackslashUnlessRoot(Trim(Dir));
-    if GPrevInstallDir <> '' then
+    Dir := RemoveBackslashUnlessRoot(Trim(Dir));
+    if IsSafeLocalInstallDir(Dir) then
+    begin
+      GPrevInstallDir := Dir;
       GExistingInstall := True;
+    end;
   end;
 
   if not GExistingInstall then
@@ -444,6 +491,53 @@ begin
   GPurgeUserData := HasUninstallSwitch('/PURGEDATA');
 end;
 
+procedure SafeDeleteTreeNoReparse(const TargetPath: string);
+var
+  Attrs: Cardinal;
+  FindRec: TFindRec;
+  ChildPath: string;
+begin
+  if Trim(TargetPath) = '' then
+    Exit;
+  Attrs := GetFileAttributesW(TargetPath);
+  if Attrs = $FFFFFFFF then
+    Exit;
+  // Security (#33): unlink reparse points / junctions directly without recursing into target
+  if (Attrs and $0400) <> 0 then
+  begin
+    if (Attrs and $0010) <> 0 then
+      RemoveDirectoryW(TargetPath)
+    else
+      DeleteFileW(TargetPath);
+    Exit;
+  end;
+  if (Attrs and $0010) = 0 then
+  begin
+    if (Attrs and $0001) <> 0 then
+      SetFileAttributesW(TargetPath, Attrs and (not $0001));
+    DeleteFileW(TargetPath);
+    Exit;
+  end;
+
+  if FindFirst(TargetPath + '\*', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        begin
+          ChildPath := TargetPath + '\' + FindRec.Name;
+          SafeDeleteTreeNoReparse(ChildPath);
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+  if (Attrs and $0001) <> 0 then
+    SetFileAttributesW(TargetPath, Attrs and (not $0001));
+  RemoveDirectoryW(TargetPath);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   PurgeMsg, RoamingDir, LocalDir, DoneMsg: string;
@@ -480,10 +574,8 @@ begin
   begin
     RoamingDir := ExpandConstant('{userappdata}\GenshinHelper');
     LocalDir := ExpandConstant('{localappdata}\GenshinHelper');
-    if DirExists(RoamingDir) then
-      DelTree(RoamingDir, True, True, True);
-    if DirExists(LocalDir) then
-      DelTree(LocalDir, True, True, True);
+    SafeDeleteTreeNoReparse(RoamingDir);
+    SafeDeleteTreeNoReparse(LocalDir);
 
     if not UninstallSilent() then
     begin
@@ -515,10 +607,33 @@ begin
 end;
 
 function EscapeJsonPath(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
 begin
-  Result := S;
-  StringChangeEx(Result, '\', '\\', True);
-  StringChangeEx(Result, '"', '\"', True);
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if Ch = '\' then
+      Result := Result + '\\'
+    else if Ch = '"' then
+      Result := Result + '\"'
+    else if Ch = #13 then
+      Result := Result + '\r'
+    else if Ch = #10 then
+      Result := Result + '\n'
+    else if Ch = #9 then
+      Result := Result + '\t'
+    else if Ch = '<' then
+      Result := Result + '\u003c'
+    else if Ch = '>' then
+      Result := Result + '\u003e'
+    else if Ord(Ch) < 32 then
+      Continue
+    else
+      Result := Result + Ch;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -544,7 +659,7 @@ begin
       '    "chrome-extension://{#FixedExtensionId}/"' + #13#10 +
       '  ]' + #13#10 +
       '}' + #13#10;
-    SaveStringToFile(ManifestPath, JsonText, False);
+    SaveStringToFile(ManifestPath, Utf8Encode(JsonText), False);
 
     FirefoxJsonText :=
       '{' + #13#10 +
@@ -556,7 +671,7 @@ begin
       '    "{#FixedGeckoId}"' + #13#10 +
       '  ]' + #13#10 +
       '}' + #13#10;
-    SaveStringToFile(FirefoxManifestPath, FirefoxJsonText, False);
+    SaveStringToFile(FirefoxManifestPath, Utf8Encode(FirefoxJsonText), False);
 
     if GExistingInstall then
       InstallMode := 'update'
@@ -573,6 +688,6 @@ begin
       'window.__GH_INSTALL_MODE = "' + InstallMode + '";' + #13#10 +
       'window.__GH_INSTALL_LANG = "' + InstallLang + '";' + #13#10 +
       'window.__GH_PREV_VERSION = "' + EscapeJsonPath(GPrevVersion) + '";' + #13#10;
-    SaveStringToFile(PathJsPath, JsText, False);
+    SaveStringToFile(PathJsPath, Utf8Encode(JsText), False);
   end;
 end;

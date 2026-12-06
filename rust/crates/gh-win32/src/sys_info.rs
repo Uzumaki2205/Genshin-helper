@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -597,12 +597,22 @@ pub fn reveal_path_in_explorer(path: &Path) -> bool {
     if is_desktop_sandbox_env() {
         return false;
     }
+    if gh_core::atomic_io::ensure_no_reparse_in_path(path).is_err() {
+        return false;
+    }
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if gh_core::atomic_io::ensure_no_reparse_in_path(&target).is_err() {
+        return false;
+    }
     // Strip Windows verbatim `\\?\` prefix because `explorer.exe /select,` fails on `\\?\` paths.
     let target_str = target.to_string_lossy();
     let clean_str = target_str.strip_prefix(r"\\?\").unwrap_or(&target_str);
 
-    let mut cmd = Command::new("explorer.exe");
+    let win_root = std::env::var_os("SystemRoot")
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let win_dir = PathBuf::from(win_root);
+    let mut cmd = Command::new(win_dir.join("explorer.exe"));
+    cmd.current_dir(&win_dir);
     if target.is_file() {
         let escaped = clean_str.replace('"', "");
         cmd.raw_arg(format!("/select,\"{escaped}\""));

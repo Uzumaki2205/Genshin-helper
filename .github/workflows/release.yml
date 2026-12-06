@@ -24,35 +24,35 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "rust -> ../../gh-cargo-target"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cargo-nextest
+        uses: taiki-e/install-action@3823b5ea9591600c17b76a66e90cd604c935272c # cargo-nextest
 
       - name: Set up Python 3.12 (stdlib tooling)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
 
       - name: Install Inno Setup 6
-        run: choco install innosetup -y --no-progress
+        run: choco install innosetup --version 6.7.1 -y --no-progress
 
       - name: Verify pre-build gates (clippy, nextest, i18n/ext, IP audit)
         run: |
@@ -124,7 +124,7 @@ jobs:
       - name: Upload unsigned Setup installer for SignPath provenance
         id: upload_unsigned_setup
         if: startsWith(github.ref, 'refs/tags/v') && steps.signpath_gate.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-setup-for-signpath
           path: dist/installer/GenshinHelper-Setup-v*.exe
@@ -133,7 +133,7 @@ jobs:
 
       - name: Sign Windows Setup Installer via SignPath Foundation
         if: startsWith(github.ref, 'refs/tags/v') && steps.signpath_gate.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
@@ -216,7 +216,7 @@ jobs:
           $Ver = [string]$Mf.version
           python scripts/build_firefox_xpi.py --stage-dir dist/firefox-stage --out "dist/firefox-stage.zip" --lint
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx --yes web-ext sign --source-dir dist/firefox-stage --artifacts-dir dist/firefox-signed --channel unlisted
+          npx --yes web-ext@10.9.0 sign --source-dir dist/firefox-stage --artifacts-dir dist/firefox-signed --channel unlisted
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $SignedXpi = Get-ChildItem -Path "dist/firefox-signed/*.xpi" | Select-Object -First 1
           if (-not $SignedXpi) {
@@ -231,7 +231,7 @@ jobs:
 
       - name: Generate GitHub build provenance attestation (Setup only)
         if: startsWith(github.ref, 'refs/tags/v') && steps.amo_gate.outputs.enabled != 'true'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             ${{ github.workspace }}/dist/installer/GenshinHelper-Setup-v*.exe
@@ -239,7 +239,7 @@ jobs:
 
       - name: Generate GitHub build provenance attestation (Setup + Firefox .xpi)
         if: startsWith(github.ref, 'refs/tags/v') && steps.amo_gate.outputs.enabled == 'true'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             ${{ github.workspace }}/dist/installer/GenshinHelper-Setup-v*.exe
@@ -286,7 +286,7 @@ jobs:
 
       - name: Publish GitHub Release (Setup.exe + signed .xpi + SHA256SUMS.txt)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Genshin-Helper ${{ github.ref_name }}
           body_path: dist/installer/RELEASE_NOTES.md
@@ -298,7 +298,7 @@ jobs:
 
       - name: Upload workflow artifact (manual dispatch preview)
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GenshinHelper-Setup
           path: |

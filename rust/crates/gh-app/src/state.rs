@@ -585,7 +585,7 @@ impl AppState {
 
     pub fn snapshot_ui_state(&self) -> UiFrameSnapshot {
         let (nav_hud_enabled, radar_enabled) = {
-            let cfg = self.config.read().expect("config lock poisoned");
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
             (cfg.nav_hud_enabled, cfg.radar_enabled)
         };
         let radar_edit_mode = self
@@ -611,7 +611,7 @@ impl AppState {
         let nav_hud_enabled = self
             .config
             .read()
-            .expect("config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .nav_hud_enabled;
         let nav_state = {
             let nav = self
@@ -649,7 +649,7 @@ impl AppState {
             return false;
         };
         if let Some(enabled) = obj.get("nav_hud_enabled").and_then(Value::as_bool) {
-            let mut cfg = self.config.write().expect("config lock poisoned");
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
             cfg.nav_hud_enabled = enabled;
         }
         let mut applied_nav = false;
@@ -765,7 +765,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (cfg_clone, out) = {
-            let mut cfg = self.config.write().expect("config lock poisoned");
+            let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
             let out = mutator(&mut cfg);
             (cfg.clone(), out)
         };
@@ -1029,10 +1029,22 @@ impl AppState {
                     .broadcast(json!({"type": "GH_CMD_PLAN_TSP"}), false, true);
             }
             "SET_FLOOR_PC" => {
+                let floor_id = match obj.get("floor_id") {
+                    Some(Value::Number(n)) => Value::Number(n.clone()),
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        if t.is_empty() || t.len() > 64 {
+                            Value::Null
+                        } else {
+                            Value::String(t.to_owned())
+                        }
+                    }
+                    _ => Value::Null,
+                };
                 self.server.broadcast(
                     json!({
                         "type": "LAN_SET_FLOOR",
-                        "floor_id": obj.get("floor_id").cloned().unwrap_or(Value::Null),
+                        "floor_id": floor_id,
                         "floor_name": json_str_trimmed(obj.get("floor_name")),
                     }),
                     false,
@@ -1891,7 +1903,7 @@ impl AppState {
     }
 
     pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
-        let gp_cfg = self.config.read().expect("config lock poisoned").gamepad.clone();
+        let gp_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).gamepad.clone();
         let snap = self.gamepad_mgr.telemetry_snapshot();
         let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
 
@@ -2221,7 +2233,7 @@ impl AppState {
 
         if !applied.is_empty() {
             let cfg_clone = {
-                let mut cfg = self.config.write().expect("config lock poisoned");
+                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
                 for (act, norm) in &applied {
                     set_hotkey_field(&mut cfg, act, norm);
                 }
@@ -2264,7 +2276,7 @@ impl AppState {
     }
 
     pub fn gamepad_status_json(&self) -> Value {
-        let gp_cfg = self.config.read().expect("config lock poisoned").gamepad.clone();
+        let gp_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).gamepad.clone();
         let snap = self.gamepad_mgr.telemetry_snapshot();
         let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
         let bindings = gp_cfg.resolved_bindings_map();
@@ -2325,7 +2337,7 @@ impl AppState {
             return false;
         }
         {
-            let cfg = self.config.read().expect("config lock poisoned");
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
             if !cfg.gamepad.should_auto_enable_on_connect() {
                 return false;
             }
@@ -2437,7 +2449,7 @@ impl AppState {
 
     pub fn check_gamepad_conflicts(&self, payload: &Value) -> CoreResult<Value> {
         let req = payload.as_object().cloned().unwrap_or_default();
-        let cfg_gp = self.config.read().expect("config lock poisoned").gamepad.clone();
+        let cfg_gp = self.config.read().unwrap_or_else(|e| e.into_inner()).gamepad.clone();
         let snap = self.gamepad_mgr.telemetry_snapshot();
         let lang = req
             .get("lang")
@@ -3451,7 +3463,7 @@ impl AppState {
         let nav_hud_enabled = self
             .config
             .read()
-            .expect("config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .nav_hud_enabled;
         let game_rect = self
             .game_state
@@ -3593,7 +3605,7 @@ impl AppState {
             return;
         }
         // Snapshot config BEFORE locking radar_map to preserve lock order (config -> radar_map).
-        let cfg = self.config.read().expect("config lock poisoned").clone();
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut slot = self.radar_map.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             self.radar_active.store(true, Ordering::Release);
@@ -3726,7 +3738,7 @@ impl AppState {
         let next_enabled = !self
             .config
             .read()
-            .expect("config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .radar_enabled;
         let Ok(res) = self.set_radar(&json!({"enabled": next_enabled})) else {
             return;
@@ -3825,7 +3837,7 @@ impl AppState {
         let zoom = self
             .config
             .read()
-            .expect("config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .radar_zoom;
         let tz = (zoom.ceil() as i32).clamp(d2.min_zoom, d2.max_zoom);
         let tile_world = 256.0 / 2f64.powi(tz);
@@ -3944,7 +3956,7 @@ impl AppState {
         let next_enabled = !self
             .config
             .read()
-            .expect("config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .nav_hud_enabled;
         let Ok(res) = self.set_nav_hud(&json!({"enabled": next_enabled})) else {
             return;
@@ -4527,7 +4539,7 @@ mod tests {
         state.hotkey_mgr.set_should_suppress(Some(Arc::new(move |_| {
             state_weak
                 .upgrade()
-                .map(|st| st.config.read().expect("config lock poisoned").hotkey_suppress_conflicts)
+                .map(|st| st.config.read().unwrap_or_else(|e| e.into_inner()).hotkey_suppress_conflicts)
                 .unwrap_or(false)
         })));
 
@@ -4553,7 +4565,7 @@ mod tests {
                 let _suppress = reader_state
                     .config
                     .read()
-                    .expect("config lock poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .hotkey_suppress_conflicts;
                 let _disp = reader_state.hotkey_mgr.get_display_name("sync");
                 reads += 1;

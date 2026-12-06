@@ -11,6 +11,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::{
@@ -228,13 +229,34 @@ pub fn verify_authenticode_signature(path: &Path) -> AuthenticodeStatus {
             reason: "file_not_found".to_owned(),
         };
     }
+    verify_authenticode_inner(path, None)
+}
 
+/// Verifies the Authenticode signature of an already-opened file handle via `WINTRUST_FILE_INFO.hFile`
+/// to prevent TOCTOU swaps between verification and execution.
+pub fn verify_authenticode_file_handle(path: &Path, file: &std::fs::File) -> AuthenticodeStatus {
+    let Ok(meta) = file.metadata() else {
+        return AuthenticodeStatus::Invalid {
+            code: 0x8007_0006,
+            reason: "invalid_file_handle".to_owned(),
+        };
+    };
+    if !meta.is_file() {
+        return AuthenticodeStatus::Invalid {
+            code: 0x8007_0002,
+            reason: "handle_not_regular_file".to_owned(),
+        };
+    }
+    verify_authenticode_inner(path, Some(HANDLE(file.as_raw_handle())))
+}
+
+fn verify_authenticode_inner(path: &Path, raw_handle: Option<HANDLE>) -> AuthenticodeStatus {
     let wide = encode_wide_nul(path);
     let mut action_id = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(wide.as_ptr()),
-        hFile: HANDLE::default(),
+        hFile: raw_handle.unwrap_or_default(),
         pgKnownSubject: null_mut(),
     };
     let mut wvt_data = WINTRUST_DATA {
@@ -348,7 +370,7 @@ pub fn evaluate_installer_signature_policy(
                 }
             }
         }
-        AuthenticodeStatus::Unsigned | AuthenticodeStatus::UnknownFormat => match installer_sig {
+        AuthenticodeStatus::Unsigned => match installer_sig {
             AuthenticodeStatus::Unsigned => Ok(()),
             AuthenticodeStatus::Valid { signer_subject } => {
                 if signer_subject.trim().is_empty() {
@@ -361,6 +383,9 @@ pub fn evaluate_installer_signature_policy(
                 unreachable!("handled above")
             }
         },
+        AuthenticodeStatus::UnknownFormat => {
+            Err("running executable is not a valid Windows executable format".to_owned())
+        }
         AuthenticodeStatus::Invalid { .. } => unreachable!("handled above"),
     }
 }
@@ -374,6 +399,22 @@ pub fn verify_installer_against_current_exe(
         .map_err(|e| format!("failed to resolve current exe for Authenticode check: {e}"))?;
     let self_sig = verify_authenticode_signature(&current_exe);
     let installer_sig = verify_authenticode_signature(installer_path);
+    evaluate_installer_signature_policy(&self_sig, &installer_sig)?;
+    Ok(installer_sig)
+}
+
+/// Verifies an already-opened read-locked `installer_handle` with `WinVerifyTrust` (`hFile`) and
+/// checks it against the currently running executable's Authenticode status.
+pub fn verify_installer_handle_against_current_exe(
+    installer_path: &Path,
+    installer_handle: &std::fs::File,
+) -> Result<AuthenticodeStatus, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current exe for Authenticode check: {e}"))?;
+    let self_handle = gh_core::atomic_io::open_file_no_follow_locked_read(&current_exe)
+        .map_err(|e| format!("failed to lock current exe for Authenticode check: {e}"))?;
+    let self_sig = verify_authenticode_file_handle(&current_exe, &self_handle);
+    let installer_sig = verify_authenticode_file_handle(installer_path, installer_handle);
     evaluate_installer_signature_policy(&self_sig, &installer_sig)?;
     Ok(installer_sig)
 }
@@ -423,6 +464,7 @@ mod tests {
         assert!(evaluate_installer_signature_policy(&unsigned, &unsigned).is_ok());
         assert!(evaluate_installer_signature_policy(&unsigned, &signed_a).is_ok());
         assert!(evaluate_installer_signature_policy(&unsigned, &unknown).is_err());
+        assert!(evaluate_installer_signature_policy(&unknown, &unsigned).is_err());
         assert!(evaluate_installer_signature_policy(&unsigned, &invalid).is_err());
         assert!(evaluate_installer_signature_policy(&invalid, &unsigned).is_err());
     }
@@ -431,6 +473,16 @@ mod tests {
     fn live_verify_authenticode_handles_unsigned_current_exe_non_pe_and_missing_file() {
         let current = std::env::current_exe().expect("current test exe");
         assert_eq!(verify_authenticode_signature(&current), AuthenticodeStatus::Unsigned);
+        let locked_current =
+            gh_core::atomic_io::open_file_no_follow_locked_read(&current).expect("lock current exe");
+        assert_eq!(
+            verify_authenticode_file_handle(&current, &locked_current),
+            AuthenticodeStatus::Unsigned
+        );
+        assert_eq!(
+            verify_installer_handle_against_current_exe(&current, &locked_current),
+            Ok(AuthenticodeStatus::Unsigned)
+        );
 
         let non_pe = temp_path("not_pe.txt");
         std::fs::write(&non_pe, b"hello plain text not an executable").expect("write non-pe");

@@ -4,14 +4,17 @@ use crate::community_guide::{
     CommunitySource, GuideSuggestion, build_suggestions, looks_like_screenshot, text_for_hud_lang,
 };
 use crate::hd_assets::run_blocking_http;
+use gh_core::sha256::sha256_hex;
 use gh_core::{CoreError, CoreResult, atomic_io};
+use image::ImageReader;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::redirect;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub const API_BASE: &str = "https://sg-public-api.hoyolab.com/common/map_user/ys_obc";
@@ -1826,6 +1829,24 @@ struct PinIconState {
     ui_inflight: HashSet<MarkerUiAsset>,
 }
 
+const URL_MISSING_MAX_ENTRIES: usize = 1024;
+const MAX_URL_ICON_CACHE_FILES: usize = 512;
+const MAX_URL_ICON_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ICON_DECODE_DIM: u32 = 4096;
+const MAX_ICON_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+fn url_icon_cache_key(url: &str) -> String {
+    let hex = sha256_hex(url.trim().as_bytes());
+    hex[..32].to_owned()
+}
+
+fn insert_url_missing(st: &mut PinIconState, key: &str) {
+    if st.url_missing.len() >= URL_MISSING_MAX_ENTRIES && !st.url_missing.contains(key) {
+        st.url_missing.clear();
+    }
+    st.url_missing.insert(key.to_owned());
+}
+
 struct PinIconInner {
     disk_dir: PathBuf,
     catalog: Arc<HoYoLABLabelCatalog>,
@@ -1833,6 +1854,7 @@ struct PinIconInner {
     offline: bool,
     generation: AtomicU64,
     state: Mutex<PinIconState>,
+    url_cv: Condvar,
     worker_tx: Mutex<Option<mpsc::Sender<IconWorkerJob>>>,
 }
 
@@ -1882,6 +1904,7 @@ impl PinIconCache {
                 offline,
                 generation: AtomicU64::new(0),
                 state: Mutex::new(PinIconState::default()),
+                url_cv: Condvar::new(),
                 worker_tx: Mutex::new(None),
             }),
         }
@@ -1904,7 +1927,7 @@ impl PinIconCache {
     pub fn icon_url_path(&self, url: &str) -> PathBuf {
         self.inner
             .disk_dir
-            .join(format!("url_{:016x}.img", fnv1a64(url.trim())))
+            .join(format!("url_{}.img", url_icon_cache_key(url)))
     }
 
     pub fn ui_asset_path(&self, asset: MarkerUiAsset) -> PathBuf {
@@ -1981,6 +2004,12 @@ impl PinIconCache {
         }
         if self.inner.offline {
             return None;
+        }
+        {
+            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed || st.url_missing.contains(trimmed) {
+                return None;
+            }
         }
         self.inner.fetch_and_save_url_sync(trimmed)
     }
@@ -2124,6 +2153,7 @@ impl PinIconCache {
             st.url_inflight.clear();
             st.ui_inflight.clear();
         }
+        self.inner.url_cv.notify_all();
         let mut tx_guard = self.inner.worker_tx.lock().unwrap_or_else(|e| e.into_inner());
         *tx_guard = None;
     }
@@ -2144,13 +2174,45 @@ impl PinIconCache {
     }
 }
 
-fn fnv1a64(s: &str) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in s.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+fn prune_url_icon_disk_cache(disk_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(disk_dir) else {
+        return;
+    };
+    let mut url_files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("url_") || !name.ends_with(".img") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        url_files.push((modified, len, path));
     }
-    hash
+    if url_files.len() <= MAX_URL_ICON_CACHE_FILES && total_bytes <= MAX_URL_ICON_CACHE_BYTES {
+        return;
+    }
+    url_files.sort_by_key(|(mtime, _, _)| *mtime);
+    let mut remaining_count = url_files.len();
+    for (_mtime, len, path) in url_files {
+        if remaining_count <= MAX_URL_ICON_CACHE_FILES && total_bytes <= MAX_URL_ICON_CACHE_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining_count = remaining_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
 }
 
 fn rewrite_broken_hoyolab_icon_url(url: &str) -> std::borrow::Cow<'_, str> {
@@ -2185,20 +2247,41 @@ fn normalize_icon_bytes_for_cache(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if !is_valid_icon_bytes(&bytes) {
         return None;
     }
-    if bytes.len() > PIN_ICON_NORMALIZE_TRIGGER_BYTES
-        && let Ok(img) = image::load_from_memory(&bytes)
-        && (img.width() > PIN_ICON_MAX_DIM || img.height() > PIN_ICON_MAX_DIM)
+    let dim_reader = ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    if w == 0
+        || h == 0
+        || w > MAX_ICON_DECODE_DIM
+        || h > MAX_ICON_DECODE_DIM
+        || (w as u64).saturating_mul(h as u64).saturating_mul(4) > MAX_ICON_DECODE_ALLOC_BYTES
     {
-        let resized = img.resize(
-            PIN_ICON_MAX_DIM,
-            PIN_ICON_MAX_DIM,
-            image::imageops::FilterType::Lanczos3,
-        );
-        let mut out = std::io::Cursor::new(Vec::new());
-        if resized.write_to(&mut out, image::ImageFormat::Png).is_ok() {
-            let encoded = out.into_inner();
-            if is_valid_icon_bytes(&encoded) && encoded.len() < bytes.len() {
-                return Some(encoded);
+        return None;
+    }
+    if bytes.len() > PIN_ICON_NORMALIZE_TRIGGER_BYTES
+        && (w > PIN_ICON_MAX_DIM || h > PIN_ICON_MAX_DIM)
+    {
+        let mut reader = ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_ICON_DECODE_DIM);
+        limits.max_image_height = Some(MAX_ICON_DECODE_DIM);
+        limits.max_alloc = Some(MAX_ICON_DECODE_ALLOC_BYTES);
+        reader.limits(limits);
+        if let Ok(img) = reader.decode() {
+            let resized = img.resize(
+                PIN_ICON_MAX_DIM,
+                PIN_ICON_MAX_DIM,
+                image::imageops::FilterType::Lanczos3,
+            );
+            let mut out = std::io::Cursor::new(Vec::new());
+            if resized.write_to(&mut out, image::ImageFormat::Png).is_ok() {
+                let encoded = out.into_inner();
+                if is_valid_icon_bytes(&encoded) && encoded.len() < bytes.len() {
+                    return Some(encoded);
+                }
             }
         }
     }
@@ -2285,7 +2368,64 @@ impl PinIconInner {
         let trimmed = url.trim();
         if !is_allowed_provider_image_url(trimmed) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.url_missing.insert(trimmed.to_owned());
+            insert_url_missing(&mut st, trimmed);
+            return None;
+        }
+        let disk_path = self
+            .disk_dir
+            .join(format!("url_{}.img", url_icon_cache_key(trimmed)));
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let wait_deadline = Instant::now() + self.timeout;
+            while st.url_inflight.contains(trimmed) && !st.closed {
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return None;
+                }
+                let (next_st, wait_res) = self
+                    .url_cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next_st;
+                if wait_res.timed_out() && st.url_inflight.contains(trimmed) {
+                    return None;
+                }
+            }
+            if st.closed || st.url_missing.contains(trimmed) {
+                return None;
+            }
+            if let Ok(existing) = std::fs::read(&disk_path)
+                && is_valid_icon_bytes(&existing)
+            {
+                return Some(existing);
+            }
+            st.url_inflight.insert(trimmed.to_owned());
+        }
+
+        struct UrlLeaderGuard<'a> {
+            inner: &'a PinIconInner,
+            url: String,
+        }
+        impl Drop for UrlLeaderGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.url_inflight.remove(&self.url);
+                }
+                self.inner.url_cv.notify_all();
+            }
+        }
+        let _guard = UrlLeaderGuard {
+            inner: self,
+            url: trimmed.to_owned(),
+        };
+        self.fetch_and_save_url_sync_leader(trimmed)
+    }
+
+    fn fetch_and_save_url_sync_leader(&self, trimmed: &str) -> Option<Vec<u8>> {
+        if !is_allowed_provider_image_url(trimmed) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            insert_url_missing(&mut st, trimmed);
             return None;
         }
         let bytes = match fetch_icon_bytes_with_fallbacks(trimmed, self.timeout) {
@@ -2293,16 +2433,17 @@ impl PinIconInner {
             Err(perm) => {
                 if perm {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.url_missing.insert(trimmed.to_owned());
+                    insert_url_missing(&mut st, trimmed);
                 }
                 return None;
             }
         };
-        let _ = std::fs::create_dir_all(&self.disk_dir);
+        let _ = atomic_io::create_dir_all_no_reparse(&self.disk_dir);
         let path = self
             .disk_dir
-            .join(format!("url_{:016x}.img", fnv1a64(trimmed)));
+            .join(format!("url_{}.img", url_icon_cache_key(trimmed)));
         if atomic_io::write_bytes_atomic(&path, &bytes).is_ok() {
+            prune_url_icon_disk_cache(&self.disk_dir);
             self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         }
         Some(bytes)
@@ -2310,20 +2451,23 @@ impl PinIconInner {
 
     fn fetch_and_save_url(&self, url: &str) {
         struct UrlGuard<'a> {
-            state: &'a Mutex<PinIconState>,
+            inner: &'a PinIconInner,
             url: String,
         }
         impl Drop for UrlGuard<'_> {
             fn drop(&mut self) {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.url_inflight.remove(&self.url);
+                {
+                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.url_inflight.remove(&self.url);
+                }
+                self.inner.url_cv.notify_all();
             }
         }
         let _guard = UrlGuard {
-            state: &self.state,
+            inner: self,
             url: url.to_owned(),
         };
-        let _ = self.fetch_and_save_url_sync(url);
+        let _ = self.fetch_and_save_url_sync_leader(url.trim());
     }
 
     fn fetch_and_save_ui_asset_sync(&self, asset: MarkerUiAsset) -> Option<Vec<u8>> {
@@ -2390,23 +2534,84 @@ fn http_get_bytes(url: &str, timeout: Duration, limit: usize) -> Result<Vec<u8>,
     http_get_bytes_with_timeouts(url, timeout, timeout, limit)
 }
 
+fn pooled_https_blocking_client() -> Option<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let policy = redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3 {
+                    return attempt.error("too many redirects");
+                }
+                if is_allowed_provider_image_url(attempt.url().as_str()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("redirect blocked by HTTPS host allowlist")
+                }
+            });
+            reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(policy)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 fn http_get_bytes_with_timeouts(
     url: &str,
     connect_timeout: Duration,
     total_timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
-    let url_owned = url.to_owned();
+    let url_owned = url.trim().to_owned();
+    let test_loopback = if cfg!(test) {
+        http_loopback_authority(&url_owned).map(str::to_ascii_lowercase)
+    } else {
+        None
+    };
+    if !url_owned.starts_with("https://") && test_loopback.is_none() {
+        return Err("insecure non-HTTPS URL rejected".to_owned());
+    }
     let res = run_blocking_http(move || {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers.insert(ACCEPT, HeaderValue::from_static("application/json, image/*"));
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(connect_timeout)
-            .timeout(total_timeout)
-            .build()
-            .ok()?;
-        let resp = client.get(&url_owned).headers(headers).send().ok()?;
+        let resp = if let Some(loopback_auth) = test_loopback {
+            let policy = redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 3 {
+                    return attempt.error("too many redirects");
+                }
+                let target = attempt.url().as_str();
+                let same_loopback = http_loopback_authority(target)
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&loopback_auth));
+                if same_loopback || is_allowed_provider_image_url(target) {
+                    attempt.follow()
+                } else {
+                    attempt.error("redirect blocked by loopback/HTTPS allowlist")
+                }
+            });
+            let client = reqwest::blocking::Client::builder()
+                .connect_timeout(connect_timeout)
+                .timeout(total_timeout)
+                .no_proxy()
+                .redirect(policy)
+                .build()
+                .ok()?;
+            client
+                .get(&url_owned)
+                .headers(headers)
+                .timeout(total_timeout)
+                .send()
+                .ok()?
+        } else {
+            let client = pooled_https_blocking_client()?;
+            client
+                .get(&url_owned)
+                .headers(headers)
+                .timeout(total_timeout)
+                .send()
+                .ok()?
+        };
         if !resp.status().is_success() {
             return Some(Err(format!("HTTP {}", resp.status())));
         }
@@ -3830,6 +4035,37 @@ mod tests {
         std::fs::write(&path, png_bytes(32, 32)).unwrap();
         assert!(cache.get_cached_url_bytes(ky_url).is_some());
         assert!(cache.get_cached_url_bytes("https://evil.example.com/26.png").is_none());
+
+        // `url_missing` caps safely without unbounded memory growth, and singleflight check runs cleanly.
+        {
+            let mut st = cache.inner.state.lock().unwrap();
+            for i in 0..(URL_MISSING_MAX_ENTRIES + 50) {
+                insert_url_missing(&mut st, &format!("https://assets.yuanshen.site/miss_{i}.png"));
+            }
+            assert!(st.url_missing.len() <= URL_MISSING_MAX_ENTRIES);
+        }
+
+        // Cross-origin redirect from loopback test URL to untrusted external URL is blocked.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let redir_addr = rt.block_on(async {
+            let app = Router::new().route(
+                "/redir.png",
+                get(|| async {
+                    (
+                        reqwest::StatusCode::FOUND,
+                        [("location", "https://evil.example.com/ssrf.png")],
+                    )
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        });
+        assert!(http_get_bytes(&format!("http://{redir_addr}/redir.png"), Duration::from_secs(2), 4096).is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

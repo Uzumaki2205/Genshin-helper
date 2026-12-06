@@ -5,8 +5,9 @@
 use crate::capture_backend::FrameCapturer;
 use crate::log_buffer::LogRingBuffer;
 use gh_core::atomic_io::{
-    AtomicTempFile, DEFAULT_REPLACE_RETRIES, DEFAULT_REPLACE_RETRY_DELAY, write_bytes_atomic,
-    write_json_atomic, write_str_atomic,
+    AtomicTempFile, DEFAULT_REPLACE_RETRIES, DEFAULT_REPLACE_RETRY_DELAY,
+    create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
+    open_file_no_follow_read, write_bytes_atomic, write_json_atomic, write_str_atomic,
 };
 use gh_core::config::AppConfig;
 use gh_core::frame::{FrameBuf, PixelFormat, RectI32};
@@ -124,8 +125,29 @@ fn epoch_secs_now() -> u64 {
 
 fn is_symlink_path(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
+        .map(|m| is_reparse_or_symlink(&m))
         .unwrap_or(false)
+}
+
+fn is_allowed_diagnostic_entry(rel_name: &str) -> bool {
+    if matches!(
+        rel_name,
+        "01_game.png"
+            | "02_browser.png"
+            | "03_report.json"
+            | "04_cv_annotated.png"
+            | "05_user_note.txt"
+            | "06_app_log.txt"
+            | "07_pre_lost_frames/index.json"
+    ) {
+        return true;
+    }
+    if let Some(rest) = rel_name.strip_prefix("07_pre_lost_frames/frame_")
+        && let Some(digits) = rest.strip_suffix(".png")
+    {
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 /// Records process startup in `<cache_dir>/session_state.json` (zero PII) and returns the
@@ -168,7 +190,7 @@ pub fn record_session_start(cache_dir: &Path) -> Option<Value> {
             }))
         });
 
-    let _ = std::fs::create_dir_all(cache_dir);
+    let _ = create_dir_all_no_reparse(cache_dir);
     let _ = write_json_atomic(
         &path,
         &json!({
@@ -188,7 +210,7 @@ pub fn record_session_exit(cache_dir: &Path, exit_reason: &str) {
         return;
     }
     let reason = sanitize_diag_tag(exit_reason, "clean");
-    let _ = std::fs::create_dir_all(cache_dir);
+    let _ = create_dir_all_no_reparse(cache_dir);
     let _ = write_json_atomic(
         &path,
         &json!({
@@ -1176,7 +1198,7 @@ fn collect_bundle_zip_entries(
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             continue;
         }
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
@@ -1188,7 +1210,9 @@ fn collect_bundle_zip_entries(
             format!("{rel_prefix}/{name}")
         };
         if meta.is_file() {
-            out.push((rel, p));
+            if is_allowed_diagnostic_entry(&rel) {
+                out.push((rel, p));
+            }
         } else if meta.is_dir() && rel_prefix.is_empty() && name == "07_pre_lost_frames" {
             collect_bundle_zip_entries(&p, &rel, out)?;
         }
@@ -1197,11 +1221,14 @@ fn collect_bundle_zip_entries(
 }
 
 fn write_bundle_zip(bundle_dir: &Path, zip_path: &Path, folder_name: &str) -> CoreResult<u64> {
+    ensure_no_reparse_in_path(bundle_dir)?;
+    ensure_no_reparse_in_path(zip_path)?;
     if is_symlink_path(bundle_dir) || is_symlink_path(zip_path) {
         return Err(CoreError::InvalidArgument(
             "Refusing symlink in diagnostic ZIP path".to_owned(),
         ));
     }
+    let canon_bundle = std::fs::canonicalize(bundle_dir)?;
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     collect_bundle_zip_entries(bundle_dir, "", &mut entries)?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1212,10 +1239,18 @@ fn write_bundle_zip(bundle_dir: &Path, zip_path: &Path, folder_name: &str) -> Co
         let mut writer = zip::ZipWriter::new(file);
         let mut total_bytes: u64 = 0;
         for (rel_name, path) in &entries {
-            if is_symlink_path(path) {
+            if !is_allowed_diagnostic_entry(rel_name) || is_symlink_path(path) {
                 continue;
             }
-            let src = std::fs::File::open(path)?;
+            let Ok(canon_entry) = std::fs::canonicalize(path) else {
+                continue;
+            };
+            if !canon_entry.starts_with(&canon_bundle) {
+                continue;
+            }
+            let Ok(src) = open_file_no_follow_read(&canon_entry) else {
+                continue;
+            };
             let mut buf = Vec::new();
             src.take((MAX_ZIP_ENTRY_BYTES + 1) as u64)
                 .read_to_end(&mut buf)?;
@@ -1310,7 +1345,7 @@ impl DiagnosticManager {
     }
 
     fn ensure_diagnostics_dir(&self) -> CoreResult<&Path> {
-        std::fs::create_dir_all(&self.paths.diagnostics_dir)?;
+        create_dir_all_no_reparse(&self.paths.diagnostics_dir)?;
         if self.paths.mode == RuntimeMode::Dev
             && let Some(parent) = self.paths.diagnostics_dir.parent()
         {
@@ -1331,11 +1366,12 @@ impl DiagnosticManager {
         }
 
         let diag_root = self.ensure_diagnostics_dir()?.to_path_buf();
+        ensure_no_reparse_in_path(&diag_root)?;
         let bundle_dir = diag_root.join(clean);
         let meta = std::fs::symlink_metadata(&bundle_dir).map_err(|_| {
             CoreError::NotFound(format!("Diagnostic folder not found: {clean}"))
         })?;
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             return Err(CoreError::InvalidArgument(
                 "Invalid diagnostic folder symlink".to_owned(),
             ));
@@ -1497,7 +1533,7 @@ impl DiagnosticManager {
                 }
             }
         }
-        std::fs::create_dir_all(&bundle_dir)?;
+        create_dir_all_no_reparse(&bundle_dir)?;
 
         let display_topo = collect_display_topology();
         let env_health = self
@@ -1633,7 +1669,7 @@ impl DiagnosticManager {
                 }
             }
         }
-        std::fs::create_dir_all(&bundle_dir)?;
+        create_dir_all_no_reparse(&bundle_dir)?;
         let game_win = game_frame.map(|f| {
             json!({
                 "found": true,
@@ -2026,7 +2062,7 @@ impl DiagnosticManager {
             let snaps = ring.snapshot();
             if !snaps.is_empty() {
                 let pre_dir = bundle_dir.join("07_pre_lost_frames");
-                if std::fs::create_dir_all(&pre_dir).is_ok() {
+                if create_dir_all_no_reparse(&pre_dir).is_ok() {
                     let mut index_rows = Vec::with_capacity(snaps.len());
                     for (idx, item) in snaps.iter().enumerate() {
                         let fname = format!("frame_{idx:02}.png");
@@ -2912,6 +2948,35 @@ mod tests {
             assert!(ctrl.get(pii).is_none(), "unexpected pii field {pii}");
         }
         assert!(report["config"]["gamepad"]["enabled"].is_boolean());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_export_excludes_unexpected_files_not_in_allowlist() {
+        let (root, _paths) = temp_diag_paths("zip_allowlist");
+        let diag_dir = root.join("diagnostics");
+        let bdir = diag_dir.join("diag_20261207_000001");
+        let pre = bdir.join("07_pre_lost_frames");
+        std::fs::create_dir_all(&pre).unwrap();
+        std::fs::write(bdir.join("03_report.json"), "{}").unwrap();
+        std::fs::write(bdir.join("05_user_note.txt"), "ok").unwrap();
+        std::fs::write(bdir.join("secret.txt"), "should_not_leak").unwrap();
+        std::fs::write(pre.join("index.json"), "{}").unwrap();
+        std::fs::write(pre.join("frame_00.png"), b"png").unwrap();
+        std::fs::write(pre.join("rogue.dat"), "should_not_leak").unwrap();
+
+        let zip_path = diag_dir.join("diag_20261207_000001.zip");
+        let sz = write_bundle_zip(&bdir, &zip_path, "diag_20261207_000001").unwrap();
+        assert!(sz > 0);
+        let zf = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(zf).unwrap();
+        assert_eq!(archive.len(), 4);
+        assert!(archive.by_name("diag_20261207_000001/03_report.json").is_ok());
+        assert!(archive.by_name("diag_20261207_000001/05_user_note.txt").is_ok());
+        assert!(archive.by_name("diag_20261207_000001/07_pre_lost_frames/index.json").is_ok());
+        assert!(archive.by_name("diag_20261207_000001/07_pre_lost_frames/frame_00.png").is_ok());
+        assert!(archive.by_name("diag_20261207_000001/secret.txt").is_err());
+        assert!(archive.by_name("diag_20261207_000001/07_pre_lost_frames/rogue.dat").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

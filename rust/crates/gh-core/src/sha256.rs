@@ -1,7 +1,7 @@
 //! Pure-Rust FIPS 180-4 SHA-256 implementation (zero external crypto dependencies).
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 const FILE_HASH_BUFFER_BYTES: usize = 64 * 1024;
@@ -183,13 +183,13 @@ pub fn sha256_hex(data: &[u8]) -> String {
     encode_hex_lower(&sha256_bytes(data))
 }
 
-/// Streams a file on disk and returns its lowercase 64-character SHA-256 hex digest.
-pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+/// Streams an already-opened reader from its current position and returns its lowercase
+/// 64-character SHA-256 hex digest.
+pub fn sha256_reader<R: io::Read>(reader: &mut R) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; FILE_HASH_BUFFER_BYTES];
     loop {
-        match file.read(&mut buf) {
+        match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -197,6 +197,12 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         }
     }
     Ok(hasher.finalize_hex())
+}
+
+/// Streams a file on disk and returns its lowercase 64-character SHA-256 hex digest.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    sha256_reader(&mut file)
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {

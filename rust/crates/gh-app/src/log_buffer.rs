@@ -42,7 +42,8 @@ impl LogRingBuffer {
         if trimmed.is_empty() {
             return;
         }
-        let clamped = truncate_chars(trimmed, self.max_line_chars);
+        let redacted = crate::diagnostics::sanitize_pii(trimmed);
+        let clamped = truncate_chars(&redacted, self.max_line_chars);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         while guard.len() >= self.capacity {
             guard.pop_front();

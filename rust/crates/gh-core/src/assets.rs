@@ -334,19 +334,39 @@ pub fn promote_staged_assets(pairs: &[(PathBuf, PathBuf)]) -> CoreResult<()> {
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            atomic_io::create_dir_all_no_reparse(parent)?;
         }
+        atomic_io::ensure_no_reparse_in_path(staged)?;
+        atomic_io::ensure_no_reparse_in_path(dest)?;
 
         let file_name = dest
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| CoreError::InvalidArgument("destination missing filename".to_owned()))?;
         let previous = dest.with_file_name(format!(".{file_name}.previous"));
-        if previous.exists() {
+        if let Ok(prev_meta) = std::fs::symlink_metadata(&previous) {
+            if atomic_io::is_reparse_or_symlink(&prev_meta) {
+                return Err(CoreError::InvalidArgument(format!(
+                    "Refusing symlink/reparse backup path at {}",
+                    previous.display()
+                )));
+            }
             remove_path(&previous)?;
         }
 
-        let had_previous = dest.exists();
+        let had_previous = match std::fs::symlink_metadata(dest) {
+            Ok(meta) => {
+                if atomic_io::is_reparse_or_symlink(&meta) {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "Refusing symlink/reparse destination at {}",
+                        dest.display()
+                    )));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(CoreError::Io(err)),
+        };
         if had_previous {
             atomic_io::replace_with_retry(
                 dest,
@@ -424,14 +444,29 @@ struct StageDirGuard(PathBuf);
 
 impl StageDirGuard {
     fn create_under(parent: &Path) -> CoreResult<Self> {
-        std::fs::create_dir_all(parent)?;
+        atomic_io::create_dir_all_no_reparse(parent)?;
         let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         for _ in 0..256 {
             let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".genshin_helper_stage_{pid}_{seq}"));
-            if !candidate.exists() {
-                std::fs::create_dir_all(&candidate)?;
-                return Ok(Self(candidate));
+            let nonce = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq;
+            let candidate = parent.join(format!(".genshin_helper_stage_{pid}_{nonce:016x}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    let meta = std::fs::symlink_metadata(&candidate)?;
+                    if atomic_io::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "Refusing symlink/reparse staging dir at {}",
+                            candidate.display()
+                        )));
+                    }
+                    return Ok(Self(candidate));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(CoreError::Io(err)),
             }
         }
         Err(CoreError::Io(std::io::Error::new(
@@ -503,7 +538,7 @@ pub fn ensure_data_ready(
         let src = bundle_dir.join(name);
         if validate_asset_file(&src) {
             let dst = stage.path().join(name);
-            let _ = std::fs::copy(&src, &dst);
+            let _ = atomic_io::copy_file_no_follow(&src, &dst);
         }
     }
 
@@ -525,7 +560,7 @@ pub fn ensure_data_ready(
     )?;
     let staged_manifest = write_manifest(stage.path(), &manifest)?;
 
-    std::fs::create_dir_all(&target_cache)?;
+    atomic_io::create_dir_all_no_reparse(&target_cache)?;
     let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut seen = BTreeSet::new();
     for &name in opts.required_assets {
@@ -558,9 +593,20 @@ pub fn ensure_data_ready(
 }
 
 fn remove_path(path: &Path) -> CoreResult<()> {
-    if path.is_dir() {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    if atomic_io::is_reparse_or_symlink(&meta) {
+        return Err(CoreError::InvalidArgument(format!(
+            "Refusing symlink/reparse path removal at {}",
+            path.display()
+        )));
+    }
+    if meta.is_dir() {
         std::fs::remove_dir_all(path)?;
-    } else if path.exists() {
+    } else {
         std::fs::remove_file(path)?;
     }
     Ok(())

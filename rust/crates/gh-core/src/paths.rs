@@ -253,6 +253,10 @@ fn find_repo_root(start: &Path) -> Option<PathBuf> {
         start
     };
     for ancestor in base.ancestors() {
+        // Never allow drive/filesystem roots (e.g. C:\) to trigger Dev mode even if user-writable.
+        if ancestor.parent().is_none() {
+            continue;
+        }
         // Require both `extension/manifest.json` and `rust/Cargo.toml` so an installed Inno Setup
         // folder (`C:\Program Files\Genshin Helper\extension\manifest.json`) is never misclassified
         // as a Dev workspace.
@@ -266,16 +270,16 @@ fn find_repo_root(start: &Path) -> Option<PathBuf> {
 }
 
 fn detect_dev_root(env: &PathEnv) -> Option<PathBuf> {
-    if let Some(explicit) = non_empty_path(env.dev_root_env.as_ref()) {
-        return Some(explicit);
+    if env.exe_path.as_ref().is_some_and(|p| {
+        has_component_ci(p, "dist")
+            || has_component_ci(p, "Program Files")
+            || has_component_ci(p, "Program Files (x86)")
+    }) {
+        return None;
     }
 
-    if env
-        .exe_path
-        .as_ref()
-        .is_some_and(|p| has_component_ci(p, "dist"))
-    {
-        return None;
+    if let Some(explicit) = non_empty_path(env.dev_root_env.as_ref()) {
+        return Some(explicit);
     }
 
     if let Some(exe) = non_empty_path(env.exe_path.as_ref())
@@ -533,5 +537,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn program_files_and_drive_root_never_trigger_dev_mode() {
+        // Synthetic Program Files path must never traverse up into Dev mode even if CWD looks dev-like.
+        let fake_repo = make_temp_dir("pf_guard");
+        std::fs::create_dir_all(fake_repo.join("extension")).expect("ext");
+        std::fs::create_dir_all(fake_repo.join("rust")).expect("rust");
+        std::fs::write(fake_repo.join("extension").join("manifest.json"), "{}").expect("m");
+        std::fs::write(fake_repo.join("rust").join("Cargo.toml"), "[workspace]").expect("c");
+
+        let env = PathEnv {
+            appdata: Some(PathBuf::from(r"X:\Roaming")),
+            localappdata: Some(PathBuf::from(r"X:\Local")),
+            exe_path: Some(PathBuf::from(
+                r"C:\Program Files\Genshin Helper\GenshinHelper.exe",
+            )),
+            cwd: Some(fake_repo.clone()),
+            ..PathEnv::default()
+        };
+        let paths = AppPaths::resolve_with(&env);
+        assert_eq!(paths.mode, RuntimeMode::Installed);
+        assert_eq!(paths.dev_root(), None);
+
+        // Filesystem root itself is never matched by find_repo_root.
+        assert_eq!(find_repo_root(Path::new(r"C:\")), None);
+
+        let _ = std::fs::remove_dir_all(&fake_repo);
     }
 }

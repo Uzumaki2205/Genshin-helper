@@ -15,10 +15,14 @@
 //!   immediately before invoking `ShellExecuteW` (TOCTOU defense).
 
 use crate::state::AppState;
-use gh_core::atomic_io::write_json_atomic;
+use gh_core::atomic_io::{
+    create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
+    open_file_no_follow_locked_read, open_file_no_follow_read, write_json_atomic,
+};
 use gh_core::config::VALID_APP_UPDATE_MODES;
 use gh_core::i18n::{get_language, t};
 use gh_core::paths::RuntimeMode;
+use gh_core::sha256::sha256_reader;
 use gh_core::{APP_VERSION, CoreError, CoreResult};
 use gh_hud::toast::ToastKind;
 use gh_net::hoyolab_sync::{
@@ -26,14 +30,17 @@ use gh_net::hoyolab_sync::{
 };
 use gh_net::update_check::{
     ConditionalUpdateCheck, DEFAULT_GITHUB_REPO, UpdateCheckClient, UpdateCheckConfig,
-    UpdateCheckResult, VerifiedInstaller, cleanup_stale_update_files, is_newer_version,
-    is_safe_installer_filename, sha256_hex_ct_eq, verify_file_sha256,
+    UpdateCheckResult, VerifiedInstaller, cleanup_stale_update_files,
+    is_allowed_release_page_url_for_repo, is_newer_version, is_safe_installer_filename,
+    sha256_hex_ct_eq,
 };
-use gh_win32::authenticode::verify_installer_against_current_exe;
+use gh_win32::authenticode::verify_installer_handle_against_current_exe;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -112,15 +119,28 @@ impl PersistedUpdaterState {
     }
 
     fn load_from(updates_dir: &Path) -> Self {
+        const MAX_UPDATER_STATE_BYTES: usize = 128 * 1024;
         let p = Self::path_in(updates_dir);
-        let Ok(raw) = std::fs::read_to_string(&p) else {
+        if ensure_no_reparse_in_path(&p).is_err() {
+            return Self::default();
+        }
+        let Ok(file) = open_file_no_follow_read(&p) else {
             return Self::default();
         };
-        serde_json::from_str::<Self>(&raw).unwrap_or_default()
+        let mut buf = Vec::new();
+        if file
+            .take((MAX_UPDATER_STATE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() > MAX_UPDATER_STATE_BYTES
+        {
+            return Self::default();
+        }
+        serde_json::from_slice::<Self>(&buf).unwrap_or_default()
     }
 
     fn save_to(&self, updates_dir: &Path) {
-        let _ = std::fs::create_dir_all(updates_dir);
+        let _ = create_dir_all_no_reparse(updates_dir);
         let _ = write_json_atomic(&Self::path_in(updates_dir), self);
     }
 }
@@ -241,15 +261,17 @@ impl Default for AppUpdater {
 impl AppUpdater {
     pub fn new_from_env() -> Self {
         let mut cfg = UpdateCheckConfig::default();
-        if let Ok(base) = std::env::var("GH_UPDATE_API_BASE")
-            && !base.trim().is_empty()
-        {
-            cfg.api_base_url = base.trim().to_owned();
-        }
-        if let Ok(repo) = std::env::var("GH_UPDATE_REPO")
-            && !repo.trim().is_empty()
-        {
-            cfg.repo = repo.trim().to_owned();
+        if cfg!(any(debug_assertions, test)) {
+            if let Ok(base) = std::env::var("GH_UPDATE_API_BASE")
+                && !base.trim().is_empty()
+            {
+                cfg.api_base_url = base.trim().to_owned();
+            }
+            if let Ok(repo) = std::env::var("GH_UPDATE_REPO")
+                && !repo.trim().is_empty()
+            {
+                cfg.repo = repo.trim().to_owned();
+            }
         }
         Self::with_config(cfg, APP_VERSION.to_owned())
     }
@@ -549,8 +571,8 @@ impl AppUpdater {
             .unwrap_or_default();
         let release_url = check
             .map(|r| r.release_url.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("https://github.com/{}/releases", self.client_config.repo));
+            .filter(|u| is_allowed_release_page_url_for_repo(u, &self.client_config.repo, false))
+            .unwrap_or_else(|| self.default_release_page_url());
         let release_name = check.map(|r| r.release_name.clone()).unwrap_or_default();
         let release_notes = check.map(|r| r.release_notes.clone()).unwrap_or_default();
         let published_at = check.map(|r| r.published_at.clone()).unwrap_or_default();
@@ -606,13 +628,25 @@ impl AppUpdater {
         })
     }
 
+    fn default_release_page_url(&self) -> String {
+        let candidate = format!(
+            "https://github.com/{}/releases",
+            self.client_config.repo.trim()
+        );
+        if is_allowed_release_page_url_for_repo(&candidate, &self.client_config.repo, false) {
+            candidate
+        } else {
+            format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases")
+        }
+    }
+
     pub fn release_page_url(&self) -> String {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.latest_check
             .as_ref()
             .map(|r| r.release_url.clone())
-            .filter(|u| u.starts_with("https://github.com/"))
-            .unwrap_or_else(|| format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases"))
+            .filter(|u| is_allowed_release_page_url_for_repo(u, &self.client_config.repo, false))
+            .unwrap_or_else(|| self.default_release_page_url())
     }
 }
 
@@ -652,7 +686,8 @@ fn cleanup_non_newer_installers(updates_dir: &Path, current_version: &str) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| !is_reparse_or_symlink(&m) && m.is_file())
+        {
             continue;
         }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -674,26 +709,64 @@ fn cleanup_non_newer_installers(updates_dir: &Path, current_version: &str) {
     }
 }
 
+fn build_inno_update_arg_list(lang: &str, trigger: InstallTrigger) -> [&'static str; 6] {
+    let inno_lang = if lang.eq_ignore_ascii_case("vi") {
+        "/LANG=vietnamese"
+    } else {
+        "/LANG=english"
+    };
+    let mode = match trigger {
+        InstallTrigger::RestartNow => "/AUTOUPDATE=1",
+        InstallTrigger::OnExit => "/AUTOUPDATE=exit",
+    };
+    [
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        mode,
+        inno_lang,
+    ]
+}
+
 /// Builds Inno Setup windowless `/VERYSILENT` CLI parameters localized to the active app language.
 ///
 /// - `InstallTrigger::RestartNow` passes `/AUTOUPDATE=1` so Inno Setup relaunches `GenshinHelper.exe`.
 /// - `InstallTrigger::OnExit` passes `/AUTOUPDATE=exit` so Inno Setup upgrades silently and stays closed.
 pub fn build_inno_update_args(lang: &str, trigger: InstallTrigger) -> String {
-    let inno_lang = if lang.eq_ignore_ascii_case("vi") {
-        "vietnamese"
-    } else {
-        "english"
-    };
-    let mode = match trigger {
-        InstallTrigger::RestartNow => "1",
-        InstallTrigger::OnExit => "exit",
-    };
-    format!(
-        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /AUTOUPDATE={mode} /LANG={inno_lang}"
-    )
+    build_inno_update_arg_list(lang, trigger).join(" ")
 }
 
-/// Validates a verified installer on disk (TOCTOU re-hash) and launches Inno Setup via `ShellExecuteW`.
+fn system32_dir() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    PathBuf::from(root).join("System32")
+}
+
+/// Locks `path` (`FILE_SHARE_READ`, non-reparse), re-computes its SHA-256 over the open handle,
+/// rewinds, and verifies Authenticode via `WINTRUST_FILE_INFO.hFile` so the same verified image
+/// stays immutable through hand-off to process creation or UAC elevation.
+fn verify_verified_installer_locked(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<std::fs::File, String> {
+    ensure_no_reparse_in_path(path)
+        .map_err(|e| format!("SHA-256 re-verification error: {e}"))?;
+    let mut locked = open_file_no_follow_locked_read(path)
+        .map_err(|e| format!("SHA-256 re-verification error: {e}"))?;
+    let actual_sha = sha256_reader(&mut locked)
+        .map_err(|e| format!("SHA-256 re-verification error: {e}"))?;
+    if !sha256_hex_ct_eq(&actual_sha, expected_sha256) {
+        return Err("SHA-256 re-verification failed before launch".to_owned());
+    }
+    locked
+        .rewind()
+        .map_err(|e| format!("SHA-256 re-verification error: {e}"))?;
+    verify_installer_handle_against_current_exe(path, &locked)
+        .map_err(|e| format!("Authenticode verification failed before launch: {e}"))?;
+    Ok(locked)
+}
+
+/// Validates a verified installer on disk (locked handle SHA-256 + Authenticode) and launches Inno Setup.
 fn spawn_verified_installer_exe(
     verified: &VerifiedInstaller,
     lang: &str,
@@ -708,48 +781,54 @@ fn spawn_verified_installer_exe(
             verified.path.display()
         ));
     }
-    match verify_file_sha256(&verified.path, &verified.sha256) {
-        Ok(true) => {}
-        Ok(false) => {
+    let locked = match verify_verified_installer_locked(&verified.path, &verified.sha256) {
+        Ok(file) => file,
+        Err(err) => {
             let _ = std::fs::remove_file(&verified.path);
-            return Err("SHA-256 re-verification failed before launch; removed file".to_owned());
+            return Err(format!("{err}; removed file"));
         }
-        Err(e) => return Err(format!("SHA-256 re-verification error: {e}")),
-    }
-    if let Err(err) = verify_installer_against_current_exe(&verified.path) {
-        let _ = std::fs::remove_file(&verified.path);
-        return Err(format!(
-            "Authenticode verification failed before launch; removed file: {err}"
-        ));
+    };
+
+    let cwd = system32_dir();
+    let args_list = build_inno_update_arg_list(lang, trigger);
+    if gh_win32::game_settings::is_process_elevated() {
+        let mut child = Command::new(&verified.path)
+            .args(args_list)
+            .current_dir(&cwd)
+            .spawn()
+            .map_err(|e| format!("failed to launch elevated installer: {e}"))?;
+        let _ = std::thread::Builder::new()
+            .name("gh-installer-lock-hold".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+                drop(locked);
+            });
+        return Ok(());
     }
 
-    let args = build_inno_update_args(lang, trigger);
+    let args = args_list.join(" ");
     let path_str = verified.path.to_string_lossy();
     let exe_w: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
     let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
-    let dir_w: Option<Vec<u16>> = verified.path.parent().map(|p| {
-        p.to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect()
-    });
-    let verb = if gh_win32::game_settings::is_process_elevated() {
-        w!("open")
-    } else {
-        w!("runas")
-    };
+    let cwd_w: Vec<u16> = cwd
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
-    // SAFETY: All wide strings are NUL-terminated for the duration of `ShellExecuteW`.
+    // SAFETY: All wide strings are NUL-terminated for the duration of `ShellExecuteW`, and
+    // `locked` remains open across UAC elevation so `%LOCALAPPDATA%\updates` cannot be swapped mid-prompt.
     let res = unsafe {
         ShellExecuteW(
             None,
-            verb,
+            w!("runas"),
             PCWSTR(exe_w.as_ptr()),
             PCWSTR(args_w.as_ptr()),
-            dir_w.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            PCWSTR(cwd_w.as_ptr()),
             SW_SHOWNORMAL,
         )
     };
+    drop(locked);
     if (res.0 as isize) <= 32 {
         return Err(format!(
             "Windows declined or failed to start installer (ShellExecute code {})",
@@ -759,9 +838,9 @@ fn spawn_verified_installer_exe(
     Ok(())
 }
 
-fn open_https_url_in_browser(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://github.com/") {
-        return Err(format!("refused to open non-GitHub URL: {url}"));
+fn open_https_url_in_browser(url: &str, repo: &str) -> Result<(), String> {
+    if !is_allowed_release_page_url_for_repo(url, repo, false) {
+        return Err(format!("refused to open untrusted GitHub release URL: {url}"));
     }
     let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is NUL-terminated for the duration of `ShellExecuteW`.
@@ -1272,9 +1351,7 @@ impl AppState {
             {
                 g.verified_installer.clone().filter(|v| {
                     v.sha256.eq_ignore_ascii_case(sha)
-                        && v.path.is_file()
-                        && verify_file_sha256(&v.path, sha).unwrap_or(false)
-                        && verify_installer_against_current_exe(&v.path).is_ok()
+                        && verify_verified_installer_locked(&v.path, sha).is_ok()
                 })
             } else {
                 None
@@ -1542,9 +1619,11 @@ impl AppState {
                         },
                     )?;
 
-                    if let Err(sig_err) = verify_installer_against_current_exe(&verified.path) {
+                    if let Err(sig_err) =
+                        verify_verified_installer_locked(&verified.path, &verified.sha256)
+                    {
                         let _ = std::fs::remove_file(&verified.path);
-                        return Err(format!("Authenticode verification failed: {sig_err}"));
+                        return Err(sig_err);
                     }
                     Ok(DownloadStepOutcome::Verified(verified))
                 })();
@@ -1660,14 +1739,7 @@ impl AppState {
         let updates_dir = self.paths.updates_dir();
         let lang = get_language();
         if dry_run {
-            let check_err = match verify_file_sha256(&verified.path, &verified.sha256) {
-                Ok(true) => verify_installer_against_current_exe(&verified.path)
-                    .err()
-                    .map(|e| format!("Authenticode verification failed before launch: {e}")),
-                Ok(false) => Some("SHA-256 re-verification failed before launch".to_owned()),
-                Err(e) => return Err(CoreError::InvalidData(e)),
-            };
-            if let Some(msg) = check_err {
+            if let Err(msg) = verify_verified_installer_locked(&verified.path, &verified.sha256) {
                 let _ = std::fs::remove_file(&verified.path);
                 let mut g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
                 g.phase = UpdatePhase::Error;
@@ -1815,7 +1887,7 @@ impl AppState {
                 }
             }
             UpdatePhase::Available if has_update => {
-                let _ = open_https_url_in_browser(&release_url);
+                let _ = open_https_url_in_browser(&release_url, &self.updater.client_config.repo);
             }
             _ => {
                 let _ = self.run_app_update_check(true, true);
@@ -1974,7 +2046,8 @@ impl AppState {
             }
             "open_release" => {
                 let url = self.updater.release_page_url();
-                open_https_url_in_browser(&url).map_err(CoreError::Sync)?;
+                open_https_url_in_browser(&url, &self.updater.client_config.repo)
+                    .map_err(CoreError::Sync)?;
                 Ok(json!({ "ok": true, "url": url }))
             }
             "set_mode" | "set_auto_check" => {
@@ -2045,11 +2118,8 @@ fn find_cached_verified_installer(
         return None;
     }
     let path = updates_dir.join(&asset.name);
-    if path.is_file()
-        && verify_file_sha256(&path, expected).unwrap_or(false)
-        && verify_installer_against_current_exe(&path).is_ok()
-    {
-        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(asset.size);
+    if let Ok(locked) = verify_verified_installer_locked(&path, expected) {
+        let size_bytes = locked.metadata().map(|m| m.len()).unwrap_or(asset.size);
         return Some(VerifiedInstaller {
             path,
             filename: asset.name.clone(),

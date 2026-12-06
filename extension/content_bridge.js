@@ -5,7 +5,7 @@
     if (!loc) return false;
     const host = String(loc.hostname || '').toLowerCase();
     const path = String(loc.pathname || '');
-    if (host.includes('hoyolab.com')) return path.includes('/interactive-map/');
+    if (host === 'hoyolab.com' || host.endsWith('.hoyolab.com')) return path.includes('/interactive-map/');
     if (host === 'v3.yuanshen.site' || host === 'yuanshen.site') return true;
     if (host === 'genshin-impact-map.appsample.com') return true;
     return false;
@@ -151,12 +151,43 @@
     '/open_diagnostics': Object.freeze(['POST'])
   });
 
-  function isAllowedMapTabApiRequest(path, method) {
+  const MAP_TAB_ALLOWED_ROUTE_ACTIONS = new Set([
+    'load',
+    'clear',
+    'reset',
+    'sync_marked',
+    'export',
+    'status',
+    'section_prev',
+    'section_next',
+    'step_prev',
+    'step_next',
+    'set_section',
+    'mark_stop',
+    'unmark_stop',
+    'parse_share_url'
+  ]);
+
+  function inferRouteActionFromPayload(body, normMethod) {
+    if (normMethod === 'GET') return 'status';
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return 'status';
+    const raw = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+    if (raw) return raw;
+    if (body.sections || body.data || body.format || body.raw || body.document) return 'load';
+    return 'status';
+  }
+
+  function isAllowedMapTabApiRequest(path, method, body) {
     if (typeof path !== 'string' || !path.startsWith('/')) return false;
     if (/[?#\\\s]/.test(path) || path.includes('..')) return false;
     if (!Object.prototype.hasOwnProperty.call(MAP_TAB_ALLOWED_ROUTES, path)) return false;
     const normMethod = String(method || 'GET').toUpperCase();
-    return MAP_TAB_ALLOWED_ROUTES[path].includes(normMethod);
+    if (!MAP_TAB_ALLOWED_ROUTES[path].includes(normMethod)) return false;
+    if (path === '/route' && normMethod === 'POST') {
+      const action = inferRouteActionFromPayload(body, normMethod);
+      if (!MAP_TAB_ALLOWED_ROUTE_ACTIONS.has(action)) return false;
+    }
+    return true;
   }
 
   window.addEventListener('message', (e) => {
@@ -179,7 +210,7 @@
       return;
     }
     const normMethod = String(method || 'GET').toUpperCase();
-    if (!isAllowedMapTabApiRequest(path, normMethod)) {
+    if (!isAllowedMapTabApiRequest(path, normMethod, body)) {
       window.postMessage(
         {
           __gh_ext: true,

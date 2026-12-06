@@ -36,7 +36,9 @@ use gh_core::tsp_route::{
     TspWaypointInput, load_waypoints_for_map, normalize_waypoints, plan_route,
 };
 use gh_core::{CoreError, CoreResult, DEFAULT_SYNC_HOST, DEFAULT_SYNC_PORT};
+use rand::Rng;
 use serde_json::{Map, Value, json};
+use subtle::ConstantTimeEq;
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -84,8 +86,27 @@ const HEADER_ALLOW_PRIVATE_NETWORK: HeaderName =
 const HEADER_SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 const HEADER_SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
 const HEADER_ACRM: HeaderName = HeaderName::from_static("access-control-request-method");
+const HEADER_FIREFOX_TOKEN: HeaderName = HeaderName::from_static("x-gh-firefox-token");
+const HEADER_CALLER_TIER: HeaderName = HeaderName::from_static("x-gh-caller-tier");
 const DOCS_ALLOWED_ORIGIN: &str = "https://tuanminh26596.github.io";
 const FORBIDDEN_JSON_BODY: &str = r#"{"ok":false,"error":"Forbidden"}"#;
+
+fn generate_firefox_auth_token() -> String {
+    let mut raw = [0u8; 32];
+    rand::rng().fill(&mut raw);
+    let mut out = String::with_capacity(64);
+    for b in raw {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn is_map_tab_caller(headers: &HeaderMap) -> bool {
+    headers
+        .get(&HEADER_CALLER_TIER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("map-tab"))
+}
 
 // ---------------------------------------------------------------------------
 // Config & Shared State
@@ -198,6 +219,7 @@ struct SyncInner {
     is_running: AtomicBool,
     engine_active: AtomicBool,
     skip_exit_update: AtomicBool,
+    firefox_auth_token: String,
 
     config: RwLock<AppConfig>,
     config_path: Option<PathBuf>,
@@ -272,6 +294,7 @@ struct VisibilityOwnerUpdate<'a> {
 }
 
 impl SyncInner {
+    #[cfg(test)]
     fn claim_or_check_pin_owner(
         &self,
         tab_id: Option<&str>,
@@ -281,9 +304,45 @@ impl SyncInner {
         user_initiated: bool,
         now: Instant,
     ) -> bool {
-        let Some(tid) = tab_id.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64) else {
-            // Backward compatibility for callers/tests that omit `tab_id`.
-            return true;
+        self.claim_or_check_pin_owner_with_tier(
+            tab_id,
+            provider,
+            visible,
+            focused,
+            user_initiated,
+            now,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn claim_or_check_pin_owner_with_tier(
+        &self,
+        tab_id: Option<&str>,
+        provider: Option<&str>,
+        visible: Option<bool>,
+        focused: Option<bool>,
+        user_initiated: bool,
+        now: Instant,
+        caller_is_map_tab: bool,
+    ) -> bool {
+        let tid = match tab_id {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() || t.len() > 64 {
+                    return false;
+                }
+                t
+            }
+            None => {
+                let guard = self.pin_owner.lock().expect("pin_owner lock poisoned");
+                let active_owner_present = guard.as_ref().is_some_and(|o| {
+                    now.saturating_duration_since(o.last_seen).as_secs_f64() <= PIN_OWNER_TTL_SECS
+                });
+                // Fail closed when a map tab omits `tab_id` or when an active owner exists;
+                // only single-client non-map-tab legacy callers without an owner proceed.
+                return !caller_is_map_tab && !active_owner_present;
+            }
         };
         let norm_prov = normalize_provider_opt(provider);
         let mut guard = self.pin_owner.lock().expect("pin_owner lock poisoned");
@@ -476,6 +535,7 @@ impl SyncServer {
                 is_running: AtomicBool::new(false),
                 engine_active: AtomicBool::new(true),
                 skip_exit_update: AtomicBool::new(false),
+                firefox_auth_token: generate_firefox_auth_token(),
                 config: RwLock::new(cfg.config),
                 config_path: cfg.config_path,
                 diagnostics_dir: cfg.diagnostics_dir,
@@ -526,6 +586,10 @@ impl SyncServer {
         self.inner
             .current_owner_snapshot(Instant::now())
             .map(|(tid, _)| tid)
+    }
+
+    pub fn firefox_auth_token(&self) -> &str {
+        &self.inner.firefox_auth_token
     }
 
     /// Returns `true` when `/shutdown` was initiated by a native Setup/Uninstaller process that
@@ -1068,8 +1132,11 @@ async fn handle_raw_options(
     let mut origin_val: Option<&str> = None;
     let mut origin_count = 0usize;
     let mut sec_fetch_site: Option<&str> = None;
+    let mut sec_fetch_site_count = 0usize;
     let mut sec_fetch_mode: Option<&str> = None;
+    let mut sec_fetch_mode_count = 0usize;
     let mut acrm: Option<&str> = None;
+    let mut acrm_count = 0usize;
 
     for line in lines {
         if line.is_empty() {
@@ -1087,10 +1154,13 @@ async fn handle_raw_options(
             origin_count += 1;
             origin_val = Some(val_trimmed);
         } else if name_trimmed.eq_ignore_ascii_case("sec-fetch-site") {
+            sec_fetch_site_count += 1;
             sec_fetch_site = Some(val_trimmed);
         } else if name_trimmed.eq_ignore_ascii_case("sec-fetch-mode") {
+            sec_fetch_mode_count += 1;
             sec_fetch_mode = Some(val_trimmed);
         } else if name_trimmed.eq_ignore_ascii_case("access-control-request-method") {
+            acrm_count += 1;
             acrm = Some(val_trimmed);
         }
     }
@@ -1101,8 +1171,13 @@ async fn handle_raw_options(
         origin: origin_val,
         origin_count,
         sec_fetch_site,
+        sec_fetch_site_count,
         sec_fetch_mode,
+        sec_fetch_mode_count,
         acrm,
+        acrm_count,
+        firefox_token: None,
+        expected_firefox_token: "",
         method: &Method::OPTIONS,
         path,
         is_options: true,
@@ -1114,7 +1189,7 @@ async fn handle_raw_options(
             "HTTP/1.1 204 No Content\r\n\
 Access-Control-Allow-Origin: {orig}\r\n\
 Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: Content-Type, Accept\r\n\
+Access-Control-Allow-Headers: Content-Type, Accept, X-GH-Firefox-Token, X-GH-Caller-Tier\r\n\
 Access-Control-Allow-Private-Network: true\r\n\
 Vary: Origin\r\n\
 Connection: close\r\n\
@@ -1174,6 +1249,45 @@ impl axum::serve::Listener for OptionsPreListener {
 // Port Bind & WSAEADDRINUSE Takeover
 // ---------------------------------------------------------------------------
 
+async fn is_existing_genshin_helper_listener(target_host: &str, port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect((target_host, port)).await else {
+        return false;
+    };
+    let probe = format!(
+        "GET /status HTTP/1.1\r\nHost: {target_host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(probe.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut raw = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 512];
+    while raw.len() < 16 * 1024 {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if status_code != 200 {
+        return false;
+    }
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&raw[sep + 4..]) else {
+        return false;
+    };
+    map.get("status").and_then(Value::as_str) == Some("connected")
+        && map.contains_key("version")
+        && map.contains_key("script_version")
+}
+
 async fn try_shutdown_existing(host: &str, port: u16) -> bool {
     let target_host = if host.trim().is_empty() || host == "0.0.0.0" {
         "127.0.0.1"
@@ -1181,6 +1295,9 @@ async fn try_shutdown_existing(host: &str, port: u16) -> bool {
         host
     };
     let req_future = async {
+        if !is_existing_genshin_helper_listener(target_host, port).await {
+            return Some(false);
+        }
         let mut stream = TcpStream::connect((target_host, port)).await.ok()?;
         let req = format!(
             "POST /shutdown HTTP/1.1\r\nHost: {target_host}:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
@@ -1414,6 +1531,7 @@ fn broadcast_inner(
 fn build_router(inner: Arc<SyncInner>) -> Router {
     Router::new()
         .route("/status", any(handle_status))
+        .route("/internal/firefox_token", any(handle_internal_firefox_token))
         .route("/set_engine_state", any(handle_set_engine_state))
         .route("/set_auto_sync", any(handle_set_auto_sync))
         .route("/set_single_monitor", any(handle_set_single_monitor))
@@ -1468,7 +1586,8 @@ fn build_router(inner: Arc<SyncInner>) -> Router {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OriginPolicy {
     NoOrigin,
-    Extension(String),
+    ChromeExtension(String),
+    FirefoxExtension(String),
     DocsStatusOnly(String),
     Rejected,
 }
@@ -1486,8 +1605,13 @@ struct RequestAccessInput<'a> {
     origin: Option<&'a str>,
     origin_count: usize,
     sec_fetch_site: Option<&'a str>,
+    sec_fetch_site_count: usize,
     sec_fetch_mode: Option<&'a str>,
+    sec_fetch_mode_count: usize,
     acrm: Option<&'a str>,
+    acrm_count: usize,
+    firefox_token: Option<&'a str>,
+    expected_firefox_token: &'a str,
     method: &'a Method,
     path: &'a str,
     is_options: bool,
@@ -1527,14 +1651,17 @@ fn classify_origin(origin_raw: Option<&str>) -> OriginPolicy {
 
     let expected_chrome = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
     if trimmed.eq_ignore_ascii_case(&expected_chrome) {
-        return OriginPolicy::Extension(expected_chrome);
+        return OriginPolicy::ChromeExtension(expected_chrome);
     }
 
     if let Some((scheme, rest)) = trimmed.split_once("://")
         && scheme.eq_ignore_ascii_case("moz-extension")
         && is_valid_uuid(rest)
     {
-        return OriginPolicy::Extension(format!("moz-extension://{}", rest.to_ascii_lowercase()));
+        return OriginPolicy::FirefoxExtension(format!(
+            "moz-extension://{}",
+            rest.to_ascii_lowercase()
+        ));
     }
 
     if trimmed.eq_ignore_ascii_case(DOCS_ALLOWED_ORIGIN) {
@@ -1657,7 +1784,11 @@ fn is_mutating_route(path: &str) -> bool {
 fn is_read_only_route(path: &str) -> bool {
     matches!(
         path,
-        "/status" | "/poll" | "/browser_state" | "/gamepad/record/status"
+        "/status"
+            | "/poll"
+            | "/browser_state"
+            | "/gamepad/record/status"
+            | "/internal/firefox_token"
     )
 }
 
@@ -1669,7 +1800,12 @@ fn is_dual_method_route(path: &str) -> bool {
 }
 
 fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, ()> {
-    if input.host_count != 1 || input.origin_count > 1 {
+    if input.host_count != 1
+        || input.origin_count > 1
+        || input.sec_fetch_site_count > 1
+        || input.sec_fetch_mode_count > 1
+        || input.acrm_count > 1
+    {
         return Err(());
     }
     if !is_allowed_loopback_host(input.host, input.expected_port) {
@@ -1677,7 +1813,29 @@ fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, (
     }
     match classify_origin(input.origin) {
         OriginPolicy::Rejected => Err(()),
-        OriginPolicy::Extension(orig) => Ok(CorsGrant::Extension(orig)),
+        OriginPolicy::ChromeExtension(orig) => {
+            if input.path == "/internal/firefox_token" {
+                Err(())
+            } else {
+                Ok(CorsGrant::Extension(orig))
+            }
+        }
+        OriginPolicy::FirefoxExtension(orig) => {
+            if input.path == "/internal/firefox_token" {
+                return Err(());
+            }
+            if !input.is_options {
+                let expected = input.expected_firefox_token.as_bytes();
+                let provided = input.firefox_token.map(str::trim).unwrap_or("").as_bytes();
+                if expected.is_empty()
+                    || provided.len() != expected.len()
+                    || !bool::from(provided.ct_eq(expected))
+                {
+                    return Err(());
+                }
+            }
+            Ok(CorsGrant::Extension(orig))
+        }
         OriginPolicy::DocsStatusOnly(orig) => {
             let path_ok = input.path == "/status";
             let method_ok = if input.is_options {
@@ -1694,6 +1852,11 @@ fn evaluate_request_access(input: RequestAccessInput<'_>) -> Result<CorsGrant, (
             }
         }
         OriginPolicy::NoOrigin => {
+            if input.path == "/internal/firefox_token"
+                && (input.sec_fetch_site.is_some() || input.sec_fetch_mode.is_some())
+            {
+                return Err(());
+            }
             if is_rejected_fetch_metadata(input.sec_fetch_site, input.sec_fetch_mode) {
                 Err(())
             } else {
@@ -1719,7 +1882,9 @@ fn attach_cors_pna_headers(resp: &mut Response, grant: &CorsGrant) {
             );
             headers.insert(
                 ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("Content-Type, Accept"),
+                HeaderValue::from_static(
+                    "Content-Type, Accept, X-GH-Firefox-Token, X-GH-Caller-Tier",
+                ),
             );
             headers.insert(HEADER_ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
         }
@@ -1773,6 +1938,9 @@ async fn cors_pna_middleware(
     let headers = req.headers();
     let host_count = headers.get_all(HOST).iter().count();
     let origin_count = headers.get_all(ORIGIN).iter().count();
+    let sec_fetch_site_count = headers.get_all(&HEADER_SEC_FETCH_SITE).iter().count();
+    let sec_fetch_mode_count = headers.get_all(&HEADER_SEC_FETCH_MODE).iter().count();
+    let acrm_count = headers.get_all(&HEADER_ACRM).iter().count();
     let Ok(host) = header_str_checked(headers, &HOST) else {
         return forbidden_no_cors_response();
     };
@@ -1788,6 +1956,9 @@ async fn cors_pna_middleware(
     let Ok(acrm) = header_str_checked(headers, &HEADER_ACRM) else {
         return forbidden_no_cors_response();
     };
+    let Ok(firefox_token) = header_str_checked(headers, &HEADER_FIREFOX_TOKEN) else {
+        return forbidden_no_cors_response();
+    };
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -1800,8 +1971,13 @@ async fn cors_pna_middleware(
         origin,
         origin_count,
         sec_fetch_site,
+        sec_fetch_site_count,
         sec_fetch_mode,
+        sec_fetch_mode_count,
         acrm,
+        acrm_count,
+        firefox_token,
+        expected_firefox_token: &inner.firefox_auth_token,
         method: &method,
         path: &path,
         is_options,
@@ -2174,7 +2350,11 @@ async fn handle_tab_visibility(
         any_tab_visible_at(&tabs, now, TAB_VISIBLE_TTL_SECS)
     };
     let active_provider = inner.current_provider();
-    let owner_tab_id = inner.current_owner_snapshot(now).map(|(tid, _)| tid);
+    let owner_tab_id = if is_owner {
+        inner.current_owner_snapshot(now).map(|(tid, _)| tid)
+    } else {
+        None
+    };
     json_response(
         StatusCode::OK,
         &json!({
@@ -2184,6 +2364,16 @@ async fn handle_tab_visibility(
             "is_owner": is_owner,
             "owner_tab_id": owner_tab_id,
             "active_provider": active_provider,
+        }),
+    )
+}
+
+async fn handle_internal_firefox_token(State(inner): State<Arc<SyncInner>>) -> Response {
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "token": inner.firefox_auth_token,
         }),
     )
 }
@@ -2877,22 +3067,32 @@ async fn handle_check_gamepad_conflicts(
 
 async fn handle_report_state(
     State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     mark_client_poll(&inner);
     let req_map = parse_lenient_json_map(&body);
-    let tab_id = req_map
-        .get("tab_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let caller_is_map_tab = is_map_tab_caller(&headers);
+    let tab_id = if req_map.get("tab_id").is_some_and(|v| !v.is_string()) {
+        Some("")
+    } else {
+        req_map.get("tab_id").and_then(Value::as_str)
+    };
     let visible = req_map.get("tab_visible").and_then(Value::as_bool);
     let focused = req_map.get("tab_focused").and_then(Value::as_bool);
     let provider_id = req_map
         .get("provider_id")
         .or_else(|| req_map.get("provider"))
         .and_then(Value::as_str);
-    if !inner.claim_or_check_pin_owner(tab_id, provider_id, visible, focused, false, Instant::now()) {
+    if !inner.claim_or_check_pin_owner_with_tier(
+        tab_id,
+        provider_id,
+        visible,
+        focused,
+        false,
+        Instant::now(),
+        caller_is_map_tab,
+    ) {
         return json_response(
             StatusCode::OK,
             &json!({
@@ -2904,12 +3104,30 @@ async fn handle_report_state(
     }
     notify_provider_if_switched(&inner, provider_id).await;
     if !req_map.is_empty() {
+        const MAX_BROWSER_STATE_KEYS: usize = 128;
+        const MAX_BROWSER_STATE_VAL_BYTES: usize = 16 * 1024;
+        const MAX_BROWSER_STATE_TOTAL_BYTES: usize = 64 * 1024;
         let mut st = inner
             .browser_state
             .lock()
             .expect("browser_state lock poisoned");
+        let mut cur_bytes = serde_json::to_vec(&*st).map_or(usize::MAX, |b| b.len());
         for (k, v) in req_map {
+            if k.len() > 128 || (!st.contains_key(&k) && st.len() >= MAX_BROWSER_STATE_KEYS) {
+                continue;
+            }
+            let Ok(v_bytes) = serde_json::to_vec(&v) else {
+                continue;
+            };
+            if v_bytes.len() > MAX_BROWSER_STATE_VAL_BYTES {
+                continue;
+            }
+            let entry_overhead = k.len().saturating_add(v_bytes.len()).saturating_add(8);
+            if !st.contains_key(&k) && cur_bytes.saturating_add(entry_overhead) > MAX_BROWSER_STATE_TOTAL_BYTES {
+                continue;
+            }
             st.insert(k, v);
+            cur_bytes = serde_json::to_vec(&*st).map_or(usize::MAX, |b| b.len());
         }
     }
     json_response(StatusCode::OK, &json!({}))
@@ -3218,6 +3436,23 @@ fn save_diagnostic_note_standalone(
             "error": format!("Diagnostic folder not found: {folder_name}"),
         });
     }
+    if gh_core::atomic_io::ensure_no_reparse_in_path(root).is_err()
+        || gh_core::atomic_io::ensure_no_reparse_in_path(&bundle_dir).is_err()
+    {
+        return json!({
+            "ok": false,
+            "error": "Refusing reparse/junction diagnostic folder",
+        });
+    }
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return json!({"ok": false, "error": "Invalid diagnostic root"});
+    };
+    let Ok(canon_bundle) = std::fs::canonicalize(&bundle_dir) else {
+        return json!({"ok": false, "error": "Invalid diagnostic folder"});
+    };
+    if !canon_bundle.starts_with(&canon_root) {
+        return json!({"ok": false, "error": "Diagnostic folder escapes root"});
+    }
 
     let note_clean: String = note
         .trim()
@@ -3331,11 +3566,11 @@ async fn handle_trigger_sync(
     State(inner): State<Arc<SyncInner>>,
     body: Bytes,
 ) -> Response {
-    let mut payload = Map::new();
+    let mut payload = parse_lenient_json_map(&body);
+    payload.remove("type");
+    payload.remove("owner_tab_id");
+    payload.remove("target_provider");
     payload.insert("type".to_owned(), Value::String("SYNC_AND_MARK".to_owned()));
-    for (k, v) in parse_lenient_json_map(&body) {
-        payload.insert(k, v);
-    }
     let val = Value::Object(payload);
     broadcast_inner(&inner, val.clone(), false, false);
     json_response(StatusCode::OK, &json!({"ok": true, "broadcasted": val}))
@@ -3853,15 +4088,17 @@ async fn handle_set_audio(
 
 async fn handle_nearby_pins(
     State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     mark_client_poll(&inner);
     let req = parse_lenient_json_map(&body);
-    let tab_id = req
-        .get("tab_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let caller_is_map_tab = is_map_tab_caller(&headers);
+    let tab_id = if req.get("tab_id").is_some_and(|v| !v.is_string()) {
+        Some("")
+    } else {
+        req.get("tab_id").and_then(Value::as_str)
+    };
     let visible = req.get("tab_visible").and_then(Value::as_bool);
     let focused = req.get("tab_focused").and_then(Value::as_bool);
     let user_initiated = req
@@ -3872,7 +4109,15 @@ async fn handle_nearby_pins(
         .get("provider_id")
         .or_else(|| req.get("provider"))
         .and_then(Value::as_str);
-    if !inner.claim_or_check_pin_owner(tab_id, provider_id, visible, focused, user_initiated, Instant::now()) {
+    if !inner.claim_or_check_pin_owner_with_tier(
+        tab_id,
+        provider_id,
+        visible,
+        focused,
+        user_initiated,
+        Instant::now(),
+        caller_is_map_tab,
+    ) {
         return json_response(
             StatusCode::OK,
             &json!({
@@ -3948,10 +4193,12 @@ async fn handle_nearby_pins(
 
 async fn handle_nav_command(
     State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     mark_client_poll(&inner);
     let req = parse_lenient_json_map(&body);
+    let caller_is_map_tab = is_map_tab_caller(&headers);
     let inferred_pin_prov = req
         .get("pin")
         .and_then(Value::as_object)
@@ -3965,16 +4212,37 @@ async fn handle_nav_command(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or(inferred_pin_prov);
-    if let Some(tab_id) = req.get("tab_id").and_then(Value::as_str) {
-        // User-initiated Navigate / lock_target from a browser tab promotes that tab as pin owner.
-        let _ = inner.claim_or_check_pin_owner(
-            Some(tab_id),
+    if caller_is_map_tab || req.contains_key("tab_id") {
+        let tab_id_opt = if req.get("tab_id").is_some_and(|v| !v.is_string()) {
+            Some("")
+        } else {
+            req.get("tab_id").and_then(Value::as_str)
+        };
+        let visible = req.get("tab_visible").and_then(Value::as_bool).or(Some(true));
+        let focused = req.get("tab_focused").and_then(Value::as_bool).or(Some(true));
+        let user_initiated = req
+            .get("user_initiated")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !inner.claim_or_check_pin_owner_with_tier(
+            tab_id_opt,
             req_prov.as_deref(),
-            Some(true),
-            Some(true),
-            true,
+            visible,
+            focused,
+            user_initiated,
             Instant::now(),
-        );
+            caller_is_map_tab,
+        ) {
+            return json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "ignored_secondary_client": true,
+                    "is_owner": false,
+                    "active_provider": inner.current_provider(),
+                }),
+            );
+        }
     }
     if req_prov.is_some() {
         notify_provider_if_switched(&inner, req_prov.as_deref()).await;
@@ -4194,6 +4462,21 @@ async fn handle_plan_tsp_route(
 ) -> Response {
     mark_client_poll(&inner);
     let req = parse_lenient_json_map(&body);
+    if let Some(arr) = req.get("pins").and_then(Value::as_array)
+        && arr.len() > gh_core::tsp_route::MAX_TSP_PINS
+    {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "ok": false,
+                "error": format!(
+                    "Too many pins for TSP planning ({} > max {})",
+                    arr.len(),
+                    gh_core::tsp_route::MAX_TSP_PINS
+                ),
+            }),
+        );
+    }
     let map_id = json_i64(req.get("map_id")).unwrap_or(2) as i32;
     let teleport_penalty = json_f64(req.get("teleport_penalty"))
         .filter(|f| f.is_finite())
@@ -4445,6 +4728,7 @@ fn broadcast_standalone_route_updated(inner: &Arc<SyncInner>, status_json: &Valu
 
 async fn handle_route(
     State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
     method: Method,
     body: Bytes,
 ) -> Response {
@@ -4473,6 +4757,17 @@ async fn handle_route(
                 "status".to_owned()
             }
         });
+    if is_map_tab_caller(&headers)
+        && matches!(
+            action.as_str(),
+            "save" | "list_saved" | "load_saved" | "delete_saved" | "import"
+        )
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({"ok": false, "error": "Route library mutation is forbidden from map tabs"}),
+        );
+    }
     req.insert("action".to_owned(), Value::String(action.clone()));
     let req_val = Value::Object(req.clone());
 
@@ -4815,8 +5110,6 @@ async fn handle_lan_companion(
             json!({
                 "type": "LAN_COMPANION_UPDATED",
                 "running": info.is_running,
-                "url": info.url,
-                "pin": info.pin,
             }),
             false,
             false,
@@ -4832,7 +5125,11 @@ async fn handle_lan_companion(
     json_response(StatusCode::OK, &Value::Object(resp_map))
 }
 
-async fn handle_lan_pins(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Response {
+async fn handle_lan_pins(
+    State(inner): State<Arc<SyncInner>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     mark_client_poll(&inner);
     let Ok(val @ Value::Object(_)) = serde_json::from_slice::<Value>(&body) else {
         return json_response(
@@ -4840,12 +5137,13 @@ async fn handle_lan_pins(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Re
             &json!({"ok": false, "error": "Invalid JSON object"}),
         );
     };
+    let caller_is_map_tab = is_map_tab_caller(&headers);
     if let Value::Object(ref obj) = val {
-        let tab_id = obj
-            .get("tab_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let tab_id = if obj.get("tab_id").is_some_and(|v| !v.is_string()) {
+            Some("")
+        } else {
+            obj.get("tab_id").and_then(Value::as_str)
+        };
         let visible = obj.get("tab_visible").and_then(Value::as_bool);
         let focused = obj.get("tab_focused").and_then(Value::as_bool);
         let user_initiated = obj
@@ -4856,7 +5154,15 @@ async fn handle_lan_pins(State(inner): State<Arc<SyncInner>>, body: Bytes) -> Re
             .get("provider_id")
             .or_else(|| obj.get("provider"))
             .and_then(Value::as_str);
-        if !inner.claim_or_check_pin_owner(tab_id, provider_id, visible, focused, user_initiated, Instant::now()) {
+        if !inner.claim_or_check_pin_owner_with_tier(
+            tab_id,
+            provider_id,
+            visible,
+            focused,
+            user_initiated,
+            Instant::now(),
+            caller_is_map_tab,
+        ) {
             return json_response(
                 StatusCode::OK,
                 &json!({
@@ -5226,6 +5532,13 @@ async fn handle_poll(
                     return json_response(StatusCode::OK, &ev);
                 }
             }
+            const MAX_POLL_WAITERS: usize = 64;
+            if st.active_waiters >= MAX_POLL_WAITERS {
+                return json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"ok": false, "error": "Too many active poll waiters"}),
+                );
+            }
             st.active_waiters += 1;
             notified.as_mut().enable();
             WaiterGuard {
@@ -5298,11 +5611,16 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(expected_methods)
         );
+        let expected_acah = if expected_methods == "GET, POST, OPTIONS" {
+            "Content-Type, Accept, X-GH-Firefox-Token, X-GH-Caller-Tier"
+        } else {
+            "Content-Type, Accept"
+        };
         assert_eq!(
             headers
                 .get("access-control-allow-headers")
                 .and_then(|v| v.to_str().ok()),
-            Some("Content-Type, Accept")
+            Some(expected_acah)
         );
         assert_eq!(
             headers
@@ -8055,7 +8373,20 @@ mod tests {
         let pinned_ext_origin = format!("chrome-extension://{}", gh_core::PINNED_EXTENSION_ID);
         let firefox_ext_origin = "moz-extension://12345678-1234-4abc-8def-0123456789ab";
 
-        // 1. Allowlisted Chrome & Firefox extensions get echoed ACAO + Vary: Origin + ACAPN
+        // 1. Pinned Chrome ext & Firefox ext (with valid per-session X-GH-Firefox-Token) work;
+        //    Firefox ext without or with wrong token is rejected on GET/POST and never receives /internal/firefox_token.
+        let tok_res: Value = cli
+            .get(format!("{base}/internal/firefox_token"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tok_res["ok"], true);
+        let ff_token = tok_res["token"].as_str().unwrap().to_owned();
+        assert_eq!(ff_token, srv.firefox_auth_token());
+
         for origin in [pinned_ext_origin.as_str(), firefox_ext_origin] {
             let opt = cli
                 .request(reqwest::Method::OPTIONS, format!("{base}/launch_borderless"))
@@ -8067,17 +8398,46 @@ mod tests {
             assert_eq!(opt.status(), 204, "OPTIONS for {origin}");
             assert_cors_pna_for_origin(opt.headers(), origin, "GET, POST, OPTIONS");
 
-            let st = cli
-                .get(format!("{base}/status"))
-                .header("Origin", origin)
-                .send()
-                .await
-                .unwrap();
+            let mut req = cli.get(format!("{base}/status")).header("Origin", origin);
+            if origin == firefox_ext_origin {
+                req = req.header("X-GH-Firefox-Token", &ff_token);
+            }
+            let st = req.send().await.unwrap();
             assert_eq!(st.status(), 200);
             assert_cors_pna_for_origin(st.headers(), origin, "GET, POST, OPTIONS");
             let body: Value = st.json().await.unwrap();
             assert!(body.get("hotkey_sync").is_some());
         }
+
+        // Firefox origin without token or with wrong token must return 403
+        for wrong_tok in [None, Some("wrong_firefox_token")] {
+            let mut req = cli.get(format!("{base}/status")).header("Origin", firefox_ext_origin);
+            if let Some(tok) = wrong_tok {
+                req = req.header("X-GH-Firefox-Token", tok);
+            }
+            let rejected = req.send().await.unwrap();
+            assert_eq!(rejected.status(), 403);
+            assert!(rejected.headers().get("access-control-allow-origin").is_none());
+        }
+        // Browser origins / Sec-Fetch headers must never read /internal/firefox_token
+        assert_eq!(
+            cli.get(format!("{base}/internal/firefox_token"))
+                .header("Origin", pinned_ext_origin.as_str())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            cli.get(format!("{base}/internal/firefox_token"))
+                .header("Sec-Fetch-Site", "same-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
 
         // 2. Docs origin allowed ONLY for GET/OPTIONS /status with minimal payload
         let docs_opt = cli
@@ -8246,5 +8606,145 @@ mod tests {
 
         srv.stop().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wave2_sync_server_hardening_trigger_sync_route_owner_and_lan_event() {
+        let srv = SyncServer::new(SyncServerConfig::default());
+        let port = srv.start().await.expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+        let cli = reqwest::Client::new();
+
+        // 1. POST /trigger_sync cannot spoof `type: UNINSTALL_EXTENSION`, `owner_tab_id`, or `target_provider`
+        let seq0 = srv.latest_seq();
+        let trig: Value = cli
+            .post(format!("{base}/trigger_sync"))
+            .json(&json!({
+                "type": "UNINSTALL_EXTENSION",
+                "owner_tab_id": "forged_tab",
+                "target_provider": "evil",
+                "extra": 42
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(trig["broadcasted"]["type"], "SYNC_AND_MARK");
+        let ev: Value = cli
+            .get(format!("{base}/poll?since={seq0}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ev["type"], "SYNC_AND_MARK");
+        assert_eq!(ev["extra"], 42);
+        assert_ne!(ev.get("owner_tab_id").and_then(Value::as_str), Some("forged_tab"));
+
+        // 2. X-GH-Caller-Tier: map-tab is forbidden from saved route library actions, allowed on status/clear
+        for forbidden_act in ["save", "list_saved", "load_saved", "delete_saved", "import"] {
+            let r = cli
+                .post(format!("{base}/route"))
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({"action": forbidden_act, "filename": "x.ghroute.json"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "action {forbidden_act} must be blocked for map-tab");
+        }
+        assert_eq!(
+            cli.post(format!("{base}/route"))
+                .header("X-GH-Caller-Tier", "map-tab")
+                .json(&json!({"action": "status"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // 3. PinOwnerState isolation: non-owner /tab_visibility does not receive owner_tab_id;
+        //    omitted/oversized tab_id or secondary map-tab /nav_command fails closed when owner exists.
+        let v_own: Value = cli
+            .post(format!("{base}/tab_visibility"))
+            .json(&json!({"tab_id": "tab_1", "provider_id": "hoyolab", "visible": true, "focused": true, "interacted": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v_own["is_owner"], true);
+        assert_eq!(v_own["owner_tab_id"], "tab_1");
+
+        let v_other: Value = cli
+            .post(format!("{base}/tab_visibility"))
+            .json(&json!({"tab_id": "tab_2", "provider_id": "hoyolab", "visible": false, "focused": false, "interacted": false}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v_other["is_owner"], false);
+        assert!(v_other["owner_tab_id"].is_null());
+
+        let np_omitted: Value = cli
+            .post(format!("{base}/nearby_pins"))
+            .json(&json!({"map_id": 2, "pins": []}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(np_omitted["ignored_secondary_client"], true);
+
+        let nav_omitted: Value = cli
+            .post(format!("{base}/nav_command"))
+            .header("X-GH-Caller-Tier", "map-tab")
+            .json(&json!({"action": "next"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(nav_omitted["ignored_secondary_client"], true);
+
+        // 4. LAN_COMPANION_UPDATED /poll broadcast omits `url` and `pin`
+        let seq_lan = srv.latest_seq();
+        let lan_resp: Value = cli
+            .post(format!("{base}/lan_companion"))
+            .json(&json!({"action": "start"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lan_resp["ok"], true);
+        let ev_lan: Value = cli
+            .get(format!("{base}/poll?since={seq_lan}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ev_lan["type"], "LAN_COMPANION_UPDATED");
+        assert!(ev_lan.get("url").is_none());
+        assert!(ev_lan.get("pin").is_none());
+        let _ = cli
+            .post(format!("{base}/lan_companion"))
+            .json(&json!({"action": "stop"}))
+            .send()
+            .await
+            .unwrap();
+
+        srv.stop().await;
     }
 }

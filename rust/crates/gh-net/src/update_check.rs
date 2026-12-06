@@ -12,6 +12,12 @@
 //!   unsafe asset filenames, and refuses to commit or launch any installer without a matching
 //!   `SHA256SUMS.txt` digest.
 
+use gh_core::atomic_io::{
+    create_dir_all_no_reparse, create_file_no_follow_exclusive, ensure_no_reparse_in_path,
+    is_reparse_or_symlink, next_temp_nonce, open_file_no_follow_locked_read,
+    open_file_no_follow_read, replace_with_retry,
+};
+use gh_core::sha256::sha256_reader;
 use reqwest::header::{
     ACCEPT, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, USER_AGENT,
 };
@@ -19,12 +25,11 @@ use reqwest::{StatusCode, Url, redirect};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
@@ -57,8 +62,6 @@ const INSTALLER_ASSET_PREFIX: &str = "GenshinHelper-Setup-";
 const INSTALLER_ASSET_SUFFIX: &str = ".exe";
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const FILE_HASH_BUFFER_BYTES: usize = 64 * 1024;
-
-static DOWNLOAD_PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Pure-Rust FIPS 180-4 SHA-256 (re-exported from gh-core)
@@ -176,8 +179,10 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool, Strin
         ));
     }
     let expected_lower = trimmed.to_ascii_lowercase();
+    let mut file = open_file_no_follow_read(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let actual_lower =
-        sha256_file(path).map_err(|e| format!("failed to hash {}: {e}", path.display()))?;
+        sha256_reader(&mut file).map_err(|e| format!("failed to hash {}: {e}", path.display()))?;
     let eq = actual_lower
         .as_bytes()
         .ct_eq(expected_lower.as_bytes());
@@ -450,7 +455,7 @@ impl UpdateCheckClient {
             format!("https://github.com/{repo}/releases")
         } else {
             let trimmed_url = release.html_url.trim();
-            if !is_allowed_release_page_url(trimmed_url, allow_loopback) {
+            if !is_allowed_release_page_url_for_repo(trimmed_url, repo, allow_loopback) {
                 return Err(format!("untrusted GitHub release URL: {trimmed_url}"));
             }
             trimmed_url.to_owned()
@@ -464,7 +469,7 @@ impl UpdateCheckClient {
             let dl_url = asset.browser_download_url.trim();
 
             if installer_asset.is_none() && is_safe_installer_filename(name) {
-                if !is_allowed_asset_url(dl_url, allow_loopback) {
+                if !is_allowed_asset_url_for_repo(dl_url, repo, allow_loopback) {
                     return Err(format!("untrusted installer download URL: {dl_url}"));
                 }
                 installer_asset = Some(ReleaseAsset {
@@ -474,7 +479,7 @@ impl UpdateCheckClient {
                     digest_sha256: parse_github_asset_sha256_digest(asset.digest.as_deref()),
                 });
             } else if checksum_asset_url.is_none() && name == CHECKSUM_ASSET_NAME {
-                if !is_allowed_asset_url(dl_url, allow_loopback) {
+                if !is_allowed_asset_url_for_repo(dl_url, repo, allow_loopback) {
                     return Err(format!("untrusted checksum download URL: {dl_url}"));
                 }
                 checksum_asset_url = Some(dl_url.to_owned());
@@ -536,7 +541,7 @@ impl UpdateCheckClient {
         }
 
         let sums_url = checksum_asset_url.trim();
-        if !is_allowed_asset_url(sums_url, allow_loopback) {
+        if !is_allowed_asset_url_for_repo(sums_url, &self.config.repo, allow_loopback) {
             return Err(format!("untrusted checksum download URL: {sums_url}"));
         }
 
@@ -586,12 +591,18 @@ impl UpdateCheckClient {
             return false;
         }
         let release_url = res.release_url.trim();
-        if !release_url.is_empty() && !is_allowed_release_page_url(release_url, allow_loopback) {
+        if !release_url.is_empty()
+            && !is_allowed_release_page_url_for_repo(release_url, &self.config.repo, allow_loopback)
+        {
             return false;
         }
         if let Some(ref asset) = res.installer_asset
             && (!is_safe_installer_filename(asset.name.trim())
-                || !is_allowed_asset_url(asset.download_url.trim(), allow_loopback)
+                || !is_allowed_asset_url_for_repo(
+                    asset.download_url.trim(),
+                    &self.config.repo,
+                    allow_loopback,
+                )
                 || asset.size > MAX_INSTALLER_BYTES
                 || asset
                     .digest_sha256
@@ -601,7 +612,7 @@ impl UpdateCheckClient {
             return false;
         }
         if let Some(ref sums_url) = res.checksum_asset_url
-            && !is_allowed_asset_url(sums_url.trim(), allow_loopback)
+            && !is_allowed_asset_url_for_repo(sums_url.trim(), &self.config.repo, allow_loopback)
         {
             return false;
         }
@@ -645,7 +656,7 @@ impl UpdateCheckClient {
 
         let (_, allow_loopback) = validate_api_base_url(&self.config.api_base_url)?;
         let dl_url = installer.download_url.trim();
-        if !is_allowed_asset_url(dl_url, allow_loopback) {
+        if !is_allowed_asset_url_for_repo(dl_url, &self.config.repo, allow_loopback) {
             return Err(format!("untrusted installer download URL: {dl_url}"));
         }
 
@@ -654,14 +665,23 @@ impl UpdateCheckClient {
             return Err("update checker user_agent must not be empty".to_owned());
         }
 
-        std::fs::create_dir_all(dest_dir)
-            .map_err(|e| format!("failed to create updates directory {}: {e}", dest_dir.display()))?;
+        create_dir_all_no_reparse(dest_dir).map_err(|e| {
+            format!(
+                "failed to create safe updates directory {}: {e}",
+                dest_dir.display()
+            )
+        })?;
+        ensure_no_reparse_in_path(dest_dir)
+            .map_err(|e| format!("unsafe reparse/symlink in updates directory: {e}"))?;
 
         let final_path = dest_dir.join(filename);
-        if final_path.is_file()
-            && verify_file_sha256(&final_path, &expected_lower).unwrap_or(false)
+        if let Ok(mut cached_file) = open_file_no_follow_locked_read(&final_path)
+            && sha256_reader(&mut cached_file)
+                .map(|actual| sha256_hex_ct_eq(&actual, &expected_lower))
+                .unwrap_or(false)
         {
-            let size_bytes = std::fs::metadata(&final_path)
+            let size_bytes = cached_file
+                .metadata()
                 .map(|m| m.len())
                 .unwrap_or(installer.size);
             on_progress(size_bytes, size_bytes);
@@ -737,15 +757,15 @@ impl UpdateCheckClient {
             }
             let total_expected = content_len.unwrap_or(hint_size);
 
-            let seq = DOWNLOAD_PART_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-            let part_name = format!(".{filename_owned}.part.{}.{seq}", std::process::id());
+            let nonce = next_temp_nonce();
+            let part_name = format!(".{filename_owned}.part.{}.{nonce:016x}", std::process::id());
             let part_path = dest_dir_owned.join(part_name);
             let mut guard = PartFileGuard::new(part_path.clone());
 
             let mut downloaded: u64 = 0;
             let mut hasher = Sha256::new();
             {
-                let mut out_file = File::create(&part_path)
+                let mut out_file = create_file_no_follow_exclusive(&part_path)
                     .map_err(|e| format!("failed to create temp installer {}: {e}", part_path.display()))?;
                 let mut buf = [0u8; FILE_HASH_BUFFER_BYTES];
                 on_progress(0, total_expected);
@@ -805,10 +825,17 @@ impl UpdateCheckClient {
             }
 
             let final_path = dest_dir_owned.join(&filename_owned);
-            if final_path.exists() {
-                let _ = std::fs::remove_file(&final_path);
+            ensure_no_reparse_in_path(&dest_dir_owned)
+                .map_err(|e| format!("unsafe updates directory before promote: {e}"))?;
+            if let Ok(meta) = std::fs::symlink_metadata(&final_path)
+                && is_reparse_or_symlink(&meta)
+            {
+                return Err(format!(
+                    "refusing symlinked destination installer path: {}",
+                    final_path.display()
+                ));
             }
-            std::fs::rename(&part_path, &final_path).map_err(|e| {
+            replace_with_retry(&part_path, &final_path, 8, Duration::from_millis(50)).map_err(|e| {
                 format!(
                     "failed to commit verified installer to {}: {e}",
                     final_path.display()
@@ -1028,6 +1055,72 @@ pub fn is_allowed_asset_url(raw: &str, allow_loopback: bool) -> bool {
         && (host.eq_ignore_ascii_case("github.com")
             || host.eq_ignore_ascii_case("objects.githubusercontent.com")
             || host.eq_ignore_ascii_case("release-assets.githubusercontent.com"))
+}
+
+fn parse_repo_slug(repo: &str) -> Option<(&str, &str)> {
+    let (owner, name) = repo.trim().split_once('/')?;
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if valid_part(owner) && valid_part(name) {
+        Some((owner, name))
+    } else {
+        None
+    }
+}
+
+pub fn is_allowed_release_page_url_for_repo(raw: &str, repo: &str, allow_loopback: bool) -> bool {
+    if !is_allowed_release_page_url(raw, allow_loopback) {
+        return false;
+    }
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if allow_loopback && is_loopback_host_str(host) {
+        return true;
+    }
+    let Some((owner, name)) = parse_repo_slug(repo) else {
+        return false;
+    };
+    let expected = format!(
+        "/{}/{}/releases",
+        owner.to_ascii_lowercase(),
+        name.to_ascii_lowercase()
+    );
+    let path_lower = url.path().to_ascii_lowercase();
+    path_lower == expected || path_lower.starts_with(&(expected + "/"))
+}
+
+pub fn is_allowed_asset_url_for_repo(raw: &str, repo: &str, allow_loopback: bool) -> bool {
+    if !is_allowed_asset_url(raw, allow_loopback) {
+        return false;
+    }
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if allow_loopback && is_loopback_host_str(host) {
+        return true;
+    }
+    if !host.eq_ignore_ascii_case("github.com") {
+        return false;
+    }
+    let Some((owner, name)) = parse_repo_slug(repo) else {
+        return false;
+    };
+    let expected = format!(
+        "/{}/{}/releases/download/",
+        owner.to_ascii_lowercase(),
+        name.to_ascii_lowercase()
+    );
+    url.path().to_ascii_lowercase().starts_with(&expected)
 }
 
 fn is_allowed_release_page_url(raw: &str, allow_loopback: bool) -> bool {

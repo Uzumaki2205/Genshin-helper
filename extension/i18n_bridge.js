@@ -16,7 +16,7 @@
     if (!loc) return false;
     const host = String(loc.hostname || '').toLowerCase();
     const path = String(loc.pathname || '');
-    if (host.includes('hoyolab.com')) return path.includes('/interactive-map/');
+    if (host === 'hoyolab.com' || host.endsWith('.hoyolab.com')) return path.includes('/interactive-map/');
     if (host === 'v3.yuanshen.site' || host === 'yuanshen.site') return true;
     if (host === 'genshin-impact-map.appsample.com') return true;
     return false;
@@ -187,7 +187,13 @@
   }
 
   window.addEventListener('message', (e) => {
-    if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-isolated') {
+    if (
+      e.source !== window ||
+      e.origin !== window.location.origin ||
+      !e.data ||
+      e.data.__gh_ext !== true ||
+      e.data.dir !== 'to-isolated'
+    ) {
       return;
     }
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {

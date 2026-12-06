@@ -18,6 +18,8 @@ pub const DEFAULT_2OPT_EPS: f64 = 1e-9;
 pub const TELEPORT_GAIN_EPS: f64 = 1e-6;
 pub const NN_EXHAUSTIVE_SEED_LIMIT: usize = 24;
 pub const PRIMARY_LANDMARK_LABELS: [i32; 3] = [2, 3, 154];
+pub const MAX_TSP_PINS: usize = 1_000;
+pub const MAX_TSP_TELEPORTS: usize = 2_000;
 
 fn round4(x: f64) -> f64 {
     let r = (x * 10_000.0).round() / 10_000.0;
@@ -597,9 +599,16 @@ pub fn plan_route(
         ));
     }
     let penalty = options.teleport_penalty.max(0.0);
+    if pins.len() > MAX_TSP_PINS {
+        return Err(CoreError::InvalidArgument(format!(
+            "Too many pins for TSP planning ({} > max {MAX_TSP_PINS})",
+            pins.len()
+        )));
+    }
+    let capped_pins = &pins[..pins.len().min(MAX_TSP_PINS)];
 
-    let mut norm_pins = Vec::with_capacity(pins.len());
-    for (idx, p) in pins.iter().enumerate() {
+    let mut norm_pins = Vec::with_capacity(capped_pins.len());
+    for (idx, p) in capped_pins.iter().enumerate() {
         norm_pins.push(p.normalize(idx)?);
     }
     let n_pins = norm_pins.len();
@@ -664,6 +673,7 @@ pub fn plan_route(
         .unwrap_or(&[])
         .iter()
         .filter(|w| w.lat.is_finite() && w.lng.is_finite())
+        .take(MAX_TSP_TELEPORTS)
         .collect();
 
     let find_best_teleport =
@@ -1274,5 +1284,20 @@ mod tests {
         }))
         .unwrap();
         assert!(!pin.is_underground);
+    }
+
+    #[test]
+    fn plan_route_rejects_oversized_pin_array_before_quadratic_alloc() {
+        let pins = vec![
+            TspPinInput {
+                lat: Some(1.0),
+                lng: Some(2.0),
+                ..TspPinInput::default()
+            };
+            MAX_TSP_PINS + 1
+        ];
+        let err = plan_route(&pins, None, None, TspPlanOptions::default())
+            .expect_err("must reject excessive pins");
+        assert!(matches!(err, CoreError::InvalidArgument(_)));
     }
 }

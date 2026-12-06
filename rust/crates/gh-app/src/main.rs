@@ -220,6 +220,7 @@ async fn main() {
         return;
     }
 
+    let _redirection_trust_enabled = gh_win32::game_settings::enable_redirection_trust_policy();
     let paths = AppPaths::resolve();
     let config_path = args.config.clone().unwrap_or_else(|| paths.config_path.clone());
     let mut cfg = AppConfig::load_or_create(&config_path);

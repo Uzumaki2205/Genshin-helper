@@ -187,8 +187,10 @@ impl MinimapRecorder {
     }
 
     fn start_worker_locked(self: &Arc<Self>, st: &mut RecorderState) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.frames_dir)?;
-        let meta_file = File::create(self.out_dir.join("meta.jsonl"))?;
+        gh_core::atomic_io::create_dir_all_no_reparse(&self.frames_dir)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let meta_file = gh_core::atomic_io::create_file_no_follow_exclusive(&self.out_dir.join("meta.jsonl"))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         let writer = BufWriter::new(meta_file);
         let rec = Arc::clone(self);
         let handle = std::thread::Builder::new()

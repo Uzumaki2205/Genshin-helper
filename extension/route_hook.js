@@ -1,7 +1,11 @@
 (function () {
     'use strict';
 
-    if (!window.location.hostname.includes('hoyolab.com') || !window.location.pathname.includes('/interactive-map/')) {
+    const _ghHost = String(window.location.hostname || '').toLowerCase();
+    if (
+        (_ghHost !== 'hoyolab.com' && !_ghHost.endsWith('.hoyolab.com')) ||
+        !window.location.pathname.includes('/interactive-map/')
+    ) {
         return;
     }
     if (window.__ghRouteHookVer === 3) {

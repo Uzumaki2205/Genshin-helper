@@ -113,9 +113,14 @@ def assert_cors_pna_headers(
             (resp.header("access-control-allow-methods") or "").lower(),
             expected_methods.lower(),
         )
+        expected_acah = (
+            "content-type, accept"
+            if expected_methods.lower() == "get, options"
+            else "content-type, accept, x-gh-firefox-token, x-gh-caller-tier"
+        )
         tc.assertEqual(
             (resp.header("access-control-allow-headers") or "").lower(),
-            "content-type, accept",
+            expected_acah,
         )
         tc.assertEqual(
             (resp.header("access-control-allow-private-network") or "").lower(),

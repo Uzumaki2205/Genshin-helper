@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 
 pub const ROUTE_FORMAT: &str = "genshin-helper-route";
 pub const ROUTE_SCHEMA_VERSION: u32 = 1;
+pub const MAX_ROUTE_SECTIONS: usize = 256;
+pub const MAX_ROUTE_NODES: usize = 10_000;
+pub const MAX_ROUTE_RELATIONS: usize = 50_000;
 
 pub const TELEPORT_LABEL_IDS: &[i32] = &[2, 3, 154];
 const KNOWN_CAVE_WAYPOINT_LABELS: &[i32] = &[150, 167, 318, 426, 437, 499, 542, 650, 651];
@@ -206,8 +209,11 @@ impl RouteDocument {
             } else {
                 sec.name = sec.name.trim().to_owned();
             }
-            if sec.color.trim().is_empty() {
+            let col = sec.color.trim();
+            if !is_valid_hex_color(col) {
                 sec.color = palette_color(i + 1, i);
+            } else {
+                sec.color = col.to_owned();
             }
             for stop in &mut sec.stops {
                 enrich_stop_floor(stop, self.map_id, db);
@@ -277,6 +283,17 @@ impl RouteAdapter for GhRouteJsonAdapter {
                 "Route document contains no sections".to_owned(),
             ));
         }
+        if doc.sections.len() > MAX_ROUTE_SECTIONS {
+            return Err(CoreError::InvalidArgument(format!(
+                "Route document exceeds maximum sections ({MAX_ROUTE_SECTIONS})"
+            )));
+        }
+        let total_stops: usize = doc.sections.iter().map(|s| s.stops.len()).sum();
+        if total_stops > MAX_ROUTE_NODES {
+            return Err(CoreError::InvalidArgument(format!(
+                "Route document exceeds maximum stops ({total_stops} > {MAX_ROUTE_NODES})"
+            )));
+        }
         doc.normalize_and_enrich(db);
         Ok(doc)
     }
@@ -313,6 +330,11 @@ impl RouteAdapter for HoYoLabRouteAdapter {
             return Err(CoreError::InvalidData(
                 "HoYoLAB route contains no sections".to_owned(),
             ));
+        }
+        if raw_sections.len() > MAX_ROUTE_SECTIONS {
+            return Err(CoreError::InvalidArgument(format!(
+                "HoYoLAB route exceeds maximum sections ({MAX_ROUTE_SECTIONS})"
+            )));
         }
 
         let explicit_map_id = opt_i64(
@@ -391,11 +413,23 @@ impl RouteAdapter for HoYoLabRouteAdapter {
             if nodes.is_empty() {
                 continue;
             }
+            if nodes.len() > MAX_ROUTE_NODES {
+                return Err(CoreError::InvalidArgument(format!(
+                    "HoYoLAB route section exceeds maximum nodes ({} > {MAX_ROUTE_NODES})",
+                    nodes.len()
+                )));
+            }
             let relations = sec_obj
                 .get("relation")
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            if relations.len() > MAX_ROUTE_RELATIONS {
+                return Err(CoreError::InvalidArgument(format!(
+                    "HoYoLAB route section exceeds maximum relations ({} > {MAX_ROUTE_RELATIONS})",
+                    relations.len()
+                )));
+            }
             let (mut stops, edges) = linearize_nodes(&nodes, relations);
             for stop in &mut stops {
                 enrich_stop_floor(stop, inferred_map_id, db);
@@ -507,9 +541,10 @@ pub struct SavedRouteMeta {
 }
 
 pub fn save_route_to_library(dir: &Path, doc: &RouteDocument) -> CoreResult<PathBuf> {
-    fs::create_dir_all(dir)?;
+    atomic_io::create_dir_all_no_reparse(dir)?;
     let fname = doc.suggested_filename();
-    let path = dir.join(fname);
+    let safe_name = validate_library_filename(&fname)?;
+    let path = dir.join(safe_name);
     let val = doc.to_value()?;
     atomic_io::write_json_atomic(&path, &val)?;
     Ok(path)
@@ -519,31 +554,39 @@ pub fn list_saved_routes(dir: &Path) -> CoreResult<Vec<SavedRouteMeta>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
+    atomic_io::ensure_no_reparse_in_path(dir)?;
+    let canon_dir = fs::canonicalize(dir)?;
     let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(&canon_dir)? {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() {
             continue;
         }
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !fname.ends_with(".ghroute.json") && !fname.ends_with(".json") {
+        if validate_library_filename(fname).is_err() {
             continue;
         }
-        let Ok(raw_str) = fs::read_to_string(&path) else {
+        let Ok(mut file) = atomic_io::open_file_no_follow_read(&path) else {
             continue;
         };
+        let mut raw_str = String::new();
+        if std::io::Read::read_to_string(&mut file, &mut raw_str).is_err() {
+            continue;
+        }
         let Ok(doc) = serde_json::from_str::<RouteDocument>(&raw_str) else {
             continue;
         };
         if doc.format != ROUTE_FORMAT {
             continue;
         }
-        let modified_ms = entry
-            .metadata()
-            .and_then(|m| m.modified())
+        let modified_ms = meta
+            .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
@@ -562,18 +605,64 @@ pub fn list_saved_routes(dir: &Path) -> CoreResult<Vec<SavedRouteMeta>> {
     Ok(out)
 }
 
+fn is_windows_reserved_device_name(filename: &str) -> bool {
+    let stem = filename.split('.').next().unwrap_or(filename);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_library_filename(filename: &str) -> CoreResult<&str> {
     let trimmed = filename.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.contains(':')
         || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+        || is_windows_reserved_device_name(trimmed)
     {
         return Err(CoreError::InvalidArgument(
             "Invalid route filename".to_owned(),
         ));
     }
-    Ok(trimmed)
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.ends_with(".ghroute.json") && !lower.ends_with(".json") {
+        return Err(CoreError::InvalidArgument(
+            "Invalid route filename".to_owned(),
+        ));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err(CoreError::InvalidArgument(
+            "Invalid route filename".to_owned(),
+        )),
+    }
 }
 
 pub fn load_saved_route(
@@ -582,20 +671,61 @@ pub fn load_saved_route(
     db: Option<&MultimapDb>,
 ) -> CoreResult<RouteDocument> {
     let safe_name = validate_library_filename(filename)?;
-    let path = dir.join(safe_name);
-    let raw_str = fs::read_to_string(&path)?;
+    atomic_io::ensure_no_reparse_in_path(dir)?;
+    let canon_dir = fs::canonicalize(dir)?;
+    let candidate = canon_dir.join(safe_name);
+    let meta = fs::symlink_metadata(&candidate)?;
+    if atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Err(CoreError::InvalidArgument(
+            "Invalid route filename".to_owned(),
+        ));
+    }
+    let canon_path = fs::canonicalize(&candidate)?;
+    if !canon_path.starts_with(&canon_dir) {
+        return Err(CoreError::InvalidArgument(
+            "Invalid route filename".to_owned(),
+        ));
+    }
+    let mut file = atomic_io::open_file_no_follow_read(&canon_path)?;
+    let mut raw_str = String::new();
+    std::io::Read::read_to_string(&mut file, &mut raw_str)?;
     let val: Value = serde_json::from_str(&raw_str)?;
     GhRouteJsonAdapter.parse(&val, db)
 }
 
 pub fn delete_saved_route(dir: &Path, filename: &str) -> CoreResult<bool> {
     let safe_name = validate_library_filename(filename)?;
-    let path = dir.join(safe_name);
-    if !path.is_file() {
+    if !dir.exists() {
         return Ok(false);
     }
-    fs::remove_file(&path)?;
+    atomic_io::ensure_no_reparse_in_path(dir)?;
+    let canon_dir = fs::canonicalize(dir)?;
+    let candidate = canon_dir.join(safe_name);
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    if atomic_io::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Err(CoreError::InvalidArgument(
+            "Invalid route filename".to_owned(),
+        ));
+    }
+    let canon_path = fs::canonicalize(&candidate)?;
+    if !canon_path.starts_with(&canon_dir) || !canon_path.is_file() {
+        return Err(CoreError::InvalidArgument(
+            "Invalid route filename".to_owned(),
+        ));
+    }
+    fs::remove_file(&canon_path)?;
     Ok(true)
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn palette_color(color_id: usize, fallback_idx: usize) -> String {
@@ -926,19 +1056,29 @@ fn linearize_nodes(
     let mut order_orig = Vec::with_capacity(nodes.len());
 
     fn dfs_walk(
-        cur: usize,
+        start: usize,
         adj: &[Vec<usize>],
         visited: &mut [bool],
         order: &mut Vec<usize>,
     ) {
-        if visited[cur] {
+        if visited[start] {
             return;
         }
-        visited[cur] = true;
-        order.push(cur);
-        for &nxt in &adj[cur] {
-            if !visited[nxt] {
-                dfs_walk(nxt, adj, visited, order);
+        visited[start] = true;
+        order.push(start);
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some((cur, edge_idx)) = stack.last_mut() {
+            let nbrs = &adj[*cur];
+            if *edge_idx < nbrs.len() {
+                let nxt = nbrs[*edge_idx];
+                *edge_idx += 1;
+                if !visited[nxt] {
+                    visited[nxt] = true;
+                    order.push(nxt);
+                    stack.push((nxt, 0));
+                }
+            } else {
+                stack.pop();
             }
         }
     }
@@ -1488,5 +1628,74 @@ mod tests {
         let pdoc = parse_route_auto(&personal, Some(&db)).expect("parse data.sections shape");
         assert_eq!(pdoc.title, "Personal Route");
         assert_eq!(pdoc.sections.len(), 1);
+    }
+
+    #[test]
+    fn library_filename_rejects_drive_prefix_ads_reserved_and_non_route_extensions() {
+        let dir = std::env::temp_dir().join(format!("gh_route_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for bad in [
+            "D:target.json",
+            "C:route.ghroute.json",
+            "route.ghroute.json:ads",
+            "CON.json",
+            "nul.ghroute.json",
+            "COM1.json",
+            "LPT9.ghroute.json",
+            "secret.txt",
+            "noext",
+            "../escape.json",
+            "sub/file.json",
+            "bad\nname.json",
+        ] {
+            assert!(
+                load_saved_route(&dir, bad, None).is_err(),
+                "load must reject {bad:?}"
+            );
+            assert!(
+                delete_saved_route(&dir, bad).is_err(),
+                "delete must reject {bad:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iterative_dfs_handles_deep_linear_chain_and_caps_oversized_routes() {
+        let n = MAX_ROUTE_NODES;
+        let nodes: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({
+                    "id": format!("n{i}"),
+                    "label_id": 17,
+                    "x_pos": i as f64,
+                    "y_pos": 0.0
+                })
+            })
+            .collect();
+        let rels: Vec<Value> = (0..n - 1)
+            .map(|i| json!({ "start_id": format!("n{i}"), "end_id": format!("n{}", i + 1) }))
+            .collect();
+        let valid_deep = json!({
+            "title": "Deep chain",
+            "map_id": 2,
+            "raw": { "retcode": 0, "data": { "sections": [{ "system_points": nodes, "relation": rels }] } }
+        });
+        let doc = parse_route_auto(&valid_deep, None).expect("iterative dfs must not overflow stack");
+        assert_eq!(doc.sections[0].stops.len(), n);
+        assert_eq!(doc.sections[0].stops[0].id, "n0");
+        assert_eq!(doc.sections[0].stops[n - 1].id, "n9999");
+
+        let too_many_nodes: Vec<Value> = (0..=MAX_ROUTE_NODES)
+            .map(|i| json!({ "id": i + 1, "label_id": 17, "x_pos": 0.0, "y_pos": 0.0 }))
+            .collect();
+        let oversized = json!({
+            "title": "Too many",
+            "map_id": 2,
+            "raw": { "retcode": 0, "data": { "sections": [{ "system_points": too_many_nodes }] } }
+        });
+        assert!(parse_route_auto(&oversized, None).is_err());
     }
 }

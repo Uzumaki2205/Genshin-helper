@@ -3,12 +3,16 @@
 
     window.__gh_runtime_mode = 'extension';
 
-    if (!window.location.hostname.includes('hoyolab.com') || !window.location.pathname.includes('/interactive-map/')) {
+    const _ghHost = String(window.location.hostname || '').toLowerCase();
+    if (
+        (_ghHost !== 'hoyolab.com' && !_ghHost.endsWith('.hoyolab.com')) ||
+        !window.location.pathname.includes('/interactive-map/')
+    ) {
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.8.5';
-    const SCRIPT_BUILD = '5.8.5-r1';
+    const SCRIPT_VERSION = 'v5.9.0';
+    const SCRIPT_BUILD = '5.9.0-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -7755,7 +7759,9 @@
 
         const dot = document.createElement('span');
         dot.className = 'gh-route-dot';
-        dot.style.background = routeStatus.section_color || '#38bdf8';
+        dot.style.background = /^#[0-9a-fA-F]{3,8}$/.test(routeStatus.section_color || '')
+          ? routeStatus.section_color
+          : '#38bdf8';
 
         const titleEl = document.createElement('span');
         titleEl.className = 'gh-route-title';

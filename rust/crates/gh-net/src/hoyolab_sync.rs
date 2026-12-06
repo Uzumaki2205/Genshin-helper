@@ -6,7 +6,7 @@ use gh_core::assets::{
     validate_asset_file, verify_data_dir, write_manifest,
 };
 use gh_core::atomic_io;
-use gh_core::config::HoyolabSyncConfig;
+use gh_core::config::{HoyolabSyncConfig, is_trusted_hoyolab_url};
 use gh_core::multimap::{
     AreaEntry, DEFAULT_MULTIMAP_VERSION, DetailV2Meta, FloorEntry, FloorOverlayMeta,
     LandmarkLabelEntry, MapMeta, MultimapDb, PointGroupEntry, WaypointEntry,
@@ -17,12 +17,14 @@ use gh_core::paths::AppPaths;
 use gh_core::traits::{DatasetSyncRunner, MapVersionCheckResult};
 use gh_core::{CoreError, CoreResult};
 use image::imageops::FilterType;
-use image::{ImageBuffer, Luma};
+use image::{ImageBuffer, ImageReader, Limits, Luma};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::redirect;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +35,49 @@ use tokio::task::JoinSet;
 const HEADER_RPC_MAP_VERSION: HeaderName = HeaderName::from_static("x-rpc-map_version");
 const DISCOVERY_CONCURRENCY: usize = 12;
 const ASSET_CONCURRENCY: usize = 16;
+const MAX_HOYOLAB_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HOYOLAB_POINT_LIST_JSON_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HOYOLAB_TILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HOYOLAB_MASK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TILE_DECODE_DIM: u32 = 1024;
+const MAX_TILE_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MASK_DECODE_DIM: u32 = 8192;
+const MAX_MASK_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TERRAIN_CANVAS_DIM: usize = 32_768;
+const MAX_TERRAIN_CANVAS_AREA: usize = 256 * 1024 * 1024;
+
+fn is_safe_map_version(ver: &str) -> bool {
+    let trimmed = ver.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn sync_allows_loopback(sync_cfg: &HoyolabSyncConfig) -> bool {
+    cfg!(test)
+        && (sync_cfg.base_api.trim().starts_with("http://")
+            || sync_cfg.tile_base.trim().starts_with("http://"))
+}
+
+fn validate_sync_urls(sync_cfg: &HoyolabSyncConfig) -> CoreResult<bool> {
+    let allow_loopback = sync_allows_loopback(sync_cfg);
+    if !is_trusted_hoyolab_url(&sync_cfg.base_api, allow_loopback) {
+        return Err(CoreError::InvalidArgument(format!(
+            "untrusted hoyolab base_api URL: {}",
+            sync_cfg.base_api
+        )));
+    }
+    if !is_trusted_hoyolab_url(&sync_cfg.tile_base, allow_loopback) {
+        return Err(CoreError::InvalidArgument(format!(
+            "untrusted hoyolab tile_base URL: {}",
+            sync_cfg.tile_base
+        )));
+    }
+    Ok(allow_loopback)
+}
 
 static UPDATE_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -111,8 +156,9 @@ impl HoyolabSyncClient {
         let cfg = sync_cfg.clone();
         let m = meta.clone();
         let shorts = legacy_shorts.clone();
+        let allow_loopback = validate_sync_urls(&cfg)?;
         run_on_worker_runtime(move || async move {
-            let http = build_http_client()?;
+            let http = build_http_client(allow_loopback)?;
             client.fetch_map_bundle_async(&http, &cfg, &m, &shorts).await
         })
     }
@@ -125,10 +171,11 @@ impl HoyolabSyncClient {
     ) -> CoreResult<usize> {
         let client = self.clone();
         let cfg = sync_cfg.clone();
+        let allow_loopback = validate_sync_urls(&cfg)?;
         let maps_owned = maps.clone();
         let out_path = out_npz.to_path_buf();
         run_on_worker_runtime(move || async move {
-            let http = build_http_client()?;
+            let http = build_http_client(allow_loopback)?;
             client
                 .download_cave_masks_async(&http, &cfg, &maps_owned, &out_path)
                 .await
@@ -143,10 +190,11 @@ impl HoyolabSyncClient {
     ) -> CoreResult<BTreeMap<i32, (usize, usize)>> {
         let client = self.clone();
         let cfg = sync_cfg.clone();
+        let allow_loopback = validate_sync_urls(&cfg)?;
         let maps_owned = maps.clone();
         let out_path = out_npz.to_path_buf();
         run_on_worker_runtime(move || async move {
-            let http = build_http_client()?;
+            let http = build_http_client(allow_loopback)?;
             client
                 .download_terrain_tiles_async(&http, &cfg, &maps_owned, &out_path)
                 .await
@@ -181,10 +229,11 @@ impl HoyolabSyncClient {
 
         let client = self.clone();
         let cfg = sync_cfg.clone();
+        let allow_loopback = validate_sync_urls(&cfg)?;
         let out_dir = data_dir.to_path_buf();
 
         let (maps_bundle, _mask_count, _shapes) = run_on_worker_runtime(move || async move {
-            let http = build_http_client()?;
+            let http = build_http_client(allow_loopback)?;
             let mut maps_bundle = BTreeMap::new();
             for (&mid, meta) in &active_maps {
                 let bundle = client
@@ -231,7 +280,8 @@ impl HoyolabSyncClient {
         sync_cfg: &HoyolabSyncConfig,
         extra_ids: &[i32],
     ) -> CoreResult<BTreeMap<i32, DiscoveredMap>> {
-        let http = build_http_client()?;
+        let allow_loopback = validate_sync_urls(sync_cfg)?;
+        let http = build_http_client(allow_loopback)?;
         let headers = Arc::new(build_api_headers(sync_cfg)?);
         let base_api = sync_cfg.base_api.trim().trim_end_matches('/').to_owned();
         let info_timeout = self.api_timeout.min(Duration::from_secs(10));
@@ -269,14 +319,21 @@ impl HoyolabSyncClient {
                 let Ok(_guard) = permit.acquire_owned().await else {
                     return None;
                 };
-                let data = fetch_json_opt(&http, &url, &headers, info_timeout).await?;
+                let data = fetch_json_opt(
+                    &http,
+                    &url,
+                    &headers,
+                    info_timeout,
+                    MAX_HOYOLAB_JSON_BYTES,
+                )
+                .await?;
                 if !is_retcode_ok(&data) {
                     return None;
                 }
                 let info = data.get("data")?.get("info")?.as_object()?;
                 let raw_d2 = info.get("detail_v2")?;
                 let d2 = parse_detail_v2(raw_d2)?;
-                if d2.map_version.trim().is_empty() {
+                if !is_safe_map_version(&d2.map_version) {
                     return None;
                 }
                 let name = info
@@ -322,10 +379,34 @@ impl HoyolabSyncClient {
         let pg_url = format!("{base_api}/v2/map/point_group?map_id={mid}&app_sn=ys_obc&lang=vi-vn");
 
         let (areas_resp, tree_resp, pts_resp, pg_resp) = tokio::join!(
-            fetch_json_opt(http, &areas_url, &headers, self.api_timeout),
-            fetch_json_opt(http, &tree_url, &headers, self.api_timeout),
-            fetch_json_opt(http, &pts_url, &headers, self.list_timeout),
-            fetch_json_opt(http, &pg_url, &headers, self.api_timeout),
+            fetch_json_opt(
+                http,
+                &areas_url,
+                &headers,
+                self.api_timeout,
+                MAX_HOYOLAB_JSON_BYTES
+            ),
+            fetch_json_opt(
+                http,
+                &tree_url,
+                &headers,
+                self.api_timeout,
+                MAX_HOYOLAB_JSON_BYTES
+            ),
+            fetch_json_opt(
+                http,
+                &pts_url,
+                &headers,
+                self.list_timeout,
+                MAX_HOYOLAB_POINT_LIST_JSON_BYTES
+            ),
+            fetch_json_opt(
+                http,
+                &pg_url,
+                &headers,
+                self.api_timeout,
+                MAX_HOYOLAB_JSON_BYTES
+            ),
         );
 
         let mut areas = Vec::new();
@@ -546,13 +627,14 @@ impl HoyolabSyncClient {
         out_npz: &Path,
     ) -> CoreResult<usize> {
         let headers = Arc::new(build_bytes_headers(sync_cfg)?);
+        let allow_loopback = validate_sync_urls(sync_cfg)?;
         let mut tasks = Vec::new();
         for (&mid, mdata) in maps {
             for g in &mdata.point_groups {
                 for fl in &g.floors {
                     if let Some(ov) = &fl.overlay {
                         let url = ov.url.trim();
-                        if !url.is_empty() {
+                        if !url.is_empty() && is_trusted_hoyolab_url(url, allow_loopback) {
                             tasks.push((format!("{mid}_{}_{}", g.id, fl.id), url.to_owned()));
                         }
                     }
@@ -572,7 +654,8 @@ impl HoyolabSyncClient {
                 let Ok(_guard) = permit.acquire_owned().await else {
                     return None;
                 };
-                let raw = fetch_bytes_opt(&http, &url, &headers, timeout).await?;
+                let raw =
+                    fetch_bytes_opt(&http, &url, &headers, timeout, MAX_HOYOLAB_MASK_BYTES).await?;
                 decode_and_binarize_cave_mask(&key, &raw)
             });
         }
@@ -595,6 +678,7 @@ impl HoyolabSyncClient {
         maps: &BTreeMap<i32, MapMeta>,
         out_npz: &Path,
     ) -> CoreResult<BTreeMap<i32, (usize, usize)>> {
+        let allow_loopback = validate_sync_urls(sync_cfg)?;
         let headers = Arc::new(build_bytes_headers(sync_cfg)?);
         let tile_base = sync_cfg.tile_base.trim().trim_end_matches('/').to_owned();
         let tile_timeout = self.bytes_timeout.min(Duration::from_secs(10));
@@ -606,6 +690,19 @@ impl HoyolabSyncClient {
             let Some(d2) = &mdata.detail_v2 else {
                 continue;
             };
+            if !is_safe_map_version(&d2.map_version)
+                || !d2.total_size[0].is_finite()
+                || !d2.total_size[1].is_finite()
+                || d2.total_size[0] <= 0.0
+                || d2.total_size[1] <= 0.0
+                || !d2.padding[0].is_finite()
+                || !d2.padding[1].is_finite()
+                || d2.padding[0] < 0.0
+                || d2.padding[1] < 0.0
+            {
+                eprintln!("[gh-net::hoyolab_sync] skipping map {mid}: invalid metadata bounds");
+                continue;
+            }
             let z: i32 = if mid == 2 { -2 } else { -1 };
             let s = 2f64.powi(z);
             let z_str = if z < 0 {
@@ -633,27 +730,57 @@ impl HoyolabSyncClient {
                 .min(max_ty as f64)
                 .max(ty_start as f64) as i32;
 
-            let cols = (tx_end - tx_start + 1) as usize;
-            let rows = (ty_end - ty_start + 1) as usize;
-            let canvas_w = cols * 256;
-            let canvas_h = rows * 256;
-            let mut canvas = vec![0u8; canvas_w * canvas_h];
+            let Some(cols_i) = tx_end.checked_sub(tx_start).and_then(|d| d.checked_add(1)) else {
+                continue;
+            };
+            let Some(rows_i) = ty_end.checked_sub(ty_start).and_then(|d| d.checked_add(1)) else {
+                continue;
+            };
+            if cols_i <= 0 || rows_i <= 0 {
+                continue;
+            }
+            let cols = cols_i as usize;
+            let rows = rows_i as usize;
+            let Some(canvas_w) = cols.checked_mul(256) else {
+                continue;
+            };
+            let Some(canvas_h) = rows.checked_mul(256) else {
+                continue;
+            };
+            let Some(canvas_area) = canvas_w.checked_mul(canvas_h) else {
+                continue;
+            };
+            if canvas_w > MAX_TERRAIN_CANVAS_DIM
+                || canvas_h > MAX_TERRAIN_CANVAS_DIM
+                || canvas_area > MAX_TERRAIN_CANVAS_AREA
+            {
+                eprintln!(
+                    "[gh-net::hoyolab_sync] skipping map {mid}: canvas {canvas_w}x{canvas_h} exceeds safe limit"
+                );
+                continue;
+            }
+            let mut canvas = vec![0u8; canvas_area];
 
             let sem = Arc::new(Semaphore::new(ASSET_CONCURRENCY));
             let mut join_set = JoinSet::new();
 
             for ty in ty_start..=ty_end {
                 for tx in tx_start..=tx_end {
+                    let url =
+                        format!("{tile_base}/{mid}/{}/{tx}_{ty}_{z_str}.webp", d2.map_version);
+                    if !is_trusted_hoyolab_url(&url, allow_loopback) {
+                        continue;
+                    }
                     let permit = Arc::clone(&sem);
                     let http = http.clone();
                     let headers = Arc::clone(&headers);
-                    let url =
-                        format!("{tile_base}/{mid}/{}/{tx}_{ty}_{z_str}.webp", d2.map_version);
                     join_set.spawn(async move {
                         let Ok(_guard) = permit.acquire_owned().await else {
                             return None;
                         };
-                        let raw = fetch_bytes_opt(&http, &url, &headers, tile_timeout).await?;
+                        let raw =
+                            fetch_bytes_opt(&http, &url, &headers, tile_timeout, MAX_HOYOLAB_TILE_BYTES)
+                                .await?;
                         decode_terrain_tile(mid, tx, ty, &raw)
                     });
                 }
@@ -940,8 +1067,22 @@ where
     }
 }
 
-fn build_http_client() -> CoreResult<reqwest::Client> {
-    reqwest::Client::builder()
+fn build_http_client(allow_loopback: bool) -> CoreResult<reqwest::Client> {
+    let policy = redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("too many redirects");
+        }
+        if is_trusted_hoyolab_url(attempt.url().as_str(), allow_loopback) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect target blocked by trusted HoYoLAB URL policy")
+        }
+    });
+    let mut builder = reqwest::Client::builder().redirect(policy);
+    if allow_loopback {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| CoreError::Sync(format!("http client build failed: {e}")))
 }
@@ -965,11 +1106,28 @@ fn build_bytes_headers(sync_cfg: &HoyolabSyncConfig) -> CoreResult<HeaderMap> {
     Ok(headers)
 }
 
+async fn read_limited_async_body(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Some(out)
+}
+
 async fn fetch_json_opt(
     client: &reqwest::Client,
     url: &str,
     headers: &HeaderMap,
     timeout: Duration,
+    max_bytes: usize,
 ) -> Option<Value> {
     let resp = match client
         .get(url)
@@ -992,7 +1150,11 @@ async fn fetch_json_opt(
         eprintln!("[gh-net::hoyolab_sync] HTTP {status} fetching {url}");
         return None;
     }
-    match resp.json::<Value>().await {
+    let Some(bytes) = read_limited_async_body(resp, max_bytes).await else {
+        eprintln!("[gh-net::hoyolab_sync] oversized or truncated response from {url}");
+        return None;
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
         Ok(val) => Some(val),
         Err(err) => {
             eprintln!("[gh-net::hoyolab_sync] invalid JSON from {url}: {err}");
@@ -1006,6 +1168,7 @@ async fn fetch_bytes_opt(
     url: &str,
     headers: &HeaderMap,
     timeout: Duration,
+    max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let resp = client
         .get(url)
@@ -1017,11 +1180,42 @@ async fn fetch_bytes_opt(
     if !resp.status().is_success() {
         return None;
     }
-    resp.bytes().await.ok().map(|b| b.to_vec())
+    read_limited_async_body(resp, max_bytes).await
+}
+
+fn decode_bounded_image(
+    raw: &[u8],
+    max_dim: u32,
+    max_alloc: u64,
+) -> Result<image::DynamicImage, String> {
+    if raw.is_empty() {
+        return Err("empty image".to_owned());
+    }
+    let dim_reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let (w, h) = dim_reader.into_dimensions().map_err(|e| e.to_string())?;
+    if w == 0
+        || h == 0
+        || w > max_dim
+        || h > max_dim
+        || (w as u64).saturating_mul(h as u64).saturating_mul(4) > max_alloc
+    {
+        return Err(format!("image dimensions {w}x{h} exceed limit"));
+    }
+    let mut reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader.decode().map_err(|e| e.to_string())
 }
 
 fn decode_and_binarize_cave_mask(key: &str, raw: &[u8]) -> Option<(String, NpyArray)> {
-    let img = image::load_from_memory(raw).ok()?;
+    let img = decode_bounded_image(raw, MAX_MASK_DECODE_DIM, MAX_MASK_DECODE_ALLOC_BYTES).ok()?;
     let (mw, mh) = (img.width(), img.height());
     if mw == 0 || mh == 0 {
         return None;
@@ -1056,7 +1250,7 @@ fn decode_and_binarize_cave_mask(key: &str, raw: &[u8]) -> Option<(String, NpyAr
 }
 
 fn decode_terrain_tile(mid: i32, tx: i32, ty: i32, raw: &[u8]) -> Option<(i32, i32, Vec<u8>)> {
-    let img = match image::load_from_memory(raw) {
+    let img = match decode_bounded_image(raw, MAX_TILE_DECODE_DIM, MAX_TILE_DECODE_ALLOC_BYTES) {
         Ok(i) => i,
         Err(err) => {
             eprintln!("[gh-net::hoyolab_sync] corrupt tile {mid}/{tx}_{ty}: {err}");
@@ -1503,14 +1697,13 @@ mod tests {
         )
         .unwrap();
 
-        let mut cfg = HoyolabSyncConfig {
+        let cfg = HoyolabSyncConfig {
             base_api: format!("http://{addr}/api"),
             tile_base: format!("http://{addr}/tiles"),
             default_map_ids: vec![2, 7],
             probe_id_range: [1, 10],
             ..HoyolabSyncConfig::default()
         };
-        cfg.normalize();
 
         let runner = HoyolabSyncClient::with_timeouts(
             Duration::from_secs(3),
@@ -1755,6 +1948,54 @@ mod tests {
             std::fs::read_to_string(cache_dir.join("multimap_v4.json")).unwrap(),
             r#"{"version":"orig"}"#
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hoyolab_sync_rejects_untrusted_urls_bad_map_version_and_huge_canvas_bounds() {
+        let mut bad_cfg = HoyolabSyncConfig {
+            base_api: "http://evil.example.com/api".to_owned(),
+            tile_base: "https://hoyolab.com.evil.com/tiles".to_owned(),
+            ..HoyolabSyncConfig::default()
+        };
+        assert!(validate_sync_urls(&bad_cfg).is_err());
+        bad_cfg.normalize();
+        assert!(is_trusted_hoyolab_url(&bad_cfg.base_api, false));
+        assert!(is_trusted_hoyolab_url(&bad_cfg.tile_base, false));
+
+        assert!(!is_safe_map_version("../evil"));
+        assert!(!is_safe_map_version("v1/subdir"));
+        assert!(is_safe_map_version("v4.5_hotfix-1"));
+
+        let base = make_temp_dir("huge_canvas");
+        let mut maps = BTreeMap::new();
+        maps.insert(
+            2,
+            MapMeta {
+                id: 2,
+                name: "BombMap".to_owned(),
+                detail_v2: Some(DetailV2Meta {
+                    map_version: "1".to_owned(),
+                    total_size: [1e9, 1e9],
+                    padding: [0.0, 0.0],
+                    origin: [0.0, 0.0],
+                    min_zoom: -4,
+                    max_zoom: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let client = HoyolabSyncClient::default();
+        let shapes = client
+            .download_terrain_tiles(
+                &HoyolabSyncConfig::default(),
+                &maps,
+                &base.join("terrain_huge.npz"),
+            )
+            .expect("oversized map skipped cleanly without OOM");
+        assert!(shapes.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

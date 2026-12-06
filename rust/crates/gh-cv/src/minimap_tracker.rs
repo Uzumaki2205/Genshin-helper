@@ -1798,6 +1798,14 @@ struct CachedUgOverlay {
     bounds: OverlayBounds,
 }
 
+const MAX_UG_OVERLAY_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+impl CachedUgOverlay {
+    fn approx_bytes(&self) -> usize {
+        self.gray.len().saturating_add(self.alpha.len())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UgOverlayLoad {
     Ready(usize),
@@ -4127,16 +4135,25 @@ impl HybridMinimapTracker {
             return UgOverlayLoad::Missing;
         };
         let bounds = OverlayBounds::from_floor_overlay_meta(&rec.overlay);
-        self.ug_overlay_cache.push_back((
-            okey,
-            CachedUgOverlay {
-                gray,
-                alpha,
-                bounds,
-            },
-        ));
+        let candidate = CachedUgOverlay {
+            gray,
+            alpha,
+            bounds,
+        };
+        if candidate.approx_bytes() > MAX_UG_OVERLAY_CACHE_BYTES {
+            return UgOverlayLoad::Missing;
+        }
+        self.ug_overlay_cache.push_back((okey, candidate));
         self.ug_overlay_load_seq = self.ug_overlay_load_seq.wrapping_add(1);
-        while self.ug_overlay_cache.len() > self.max_ug_overlays {
+        while self.ug_overlay_cache.len() > 1
+            && (self.ug_overlay_cache.len() > self.max_ug_overlays
+                || self
+                    .ug_overlay_cache
+                    .iter()
+                    .map(|(_, ov)| ov.approx_bytes())
+                    .fold(0usize, usize::saturating_add)
+                    > MAX_UG_OVERLAY_CACHE_BYTES)
+        {
             self.ug_overlay_cache.pop_front();
         }
         UgOverlayLoad::Ready(self.ug_overlay_cache.len() - 1)

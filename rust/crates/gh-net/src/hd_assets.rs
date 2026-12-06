@@ -2,17 +2,19 @@
 //! implementing `gh_core::traits::{TileProvider, UndergroundOverlaySource}` (`src/hd_assets.py`).
 
 use gh_core::atomic_io;
+use gh_core::config::is_trusted_hoyolab_url;
 use gh_core::frame::{FrameBuf, PixelFormat};
 use gh_core::multimap::{DEFAULT_TILE_BASE, FloorOverlayRecord, MultimapDb};
 use gh_core::paths::AppPaths;
 use gh_core::traits::{TileProvider, UndergroundOverlaySource};
 use gh_core::{CoreError, CoreResult};
 use image::imageops::FilterType;
-use image::{ColorType, ImageReader};
+use image::{ColorType, ImageReader, Limits};
 use reqwest::StatusCode;
 use reqwest::header::USER_AGENT;
+use reqwest::redirect;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -26,6 +28,22 @@ pub const NET_BACKOFF_SECONDS: f64 = 60.0;
 pub const MAX_TRANSIENT_ERRORS: u32 = 3;
 pub const MAX_UG_MEM_CACHE_ENTRIES: usize = 8;
 pub const MAX_UG_MEM_CACHE_BYTES: usize = 12 * 1024 * 1024;
+const MAX_HD_TILE_HTTP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UG_OVERLAY_HTTP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TILE_IMAGE_DIM: u32 = 1024;
+const MAX_TILE_IMAGE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OVERLAY_IMAGE_DIM: u32 = 8192;
+const MAX_OVERLAY_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+fn is_safe_map_version(ver: &str) -> bool {
+    let trimmed = ver.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
 
 pub fn default_hd_tile_dir() -> PathBuf {
     AppPaths::resolve().tiles_dir
@@ -109,17 +127,23 @@ impl std::fmt::Debug for HoyolabHdTileProvider {
 
 impl HoyolabHdTileProvider {
     pub fn from_config(cfg: HdTileConfig) -> CoreResult<Self> {
-        std::fs::create_dir_all(&cfg.disk_dir)?;
-        let tile_base = cfg.tile_base.trim().trim_end_matches('/').to_owned();
+        atomic_io::create_dir_all_no_reparse(&cfg.disk_dir)?;
+        let raw_tile_base = cfg.tile_base.trim().trim_end_matches('/').to_owned();
+        let tile_base = if raw_tile_base.is_empty() {
+            TILE_BASE.to_owned()
+        } else {
+            raw_tile_base
+        };
+        if !is_trusted_hoyolab_url(&tile_base, cfg!(test)) {
+            return Err(CoreError::InvalidArgument(format!(
+                "untrusted tile_base URL: {tile_base}"
+            )));
+        }
         Ok(Self {
             inner: Arc::new(HdTileInner {
                 disk_dir: cfg.disk_dir,
                 maps_db: cfg.maps_db,
-                tile_base: if tile_base.is_empty() {
-                    TILE_BASE.to_owned()
-                } else {
-                    tile_base
-                },
+                tile_base,
                 timeout: cfg.timeout.max(Duration::from_millis(50)),
                 async_fetch: cfg.async_fetch,
                 offline: cfg.offline,
@@ -632,7 +656,8 @@ impl HdTileInner {
 
         let mdata = self.maps_db.map(mid)?;
         let d2 = mdata.detail_v2.as_ref()?;
-        if d2.map_version.trim().is_empty()
+        if !is_safe_map_version(&d2.map_version)
+            || !is_trusted_hoyolab_url(&self.tile_base, cfg!(test))
             || d2.total_size[0] <= 0.0
             || d2.total_size[1] <= 0.0
         {
@@ -644,6 +669,9 @@ impl HdTileInner {
         }
 
         let url = d2.tile_url(&self.tile_base, mid, z, ix, iy);
+        if !is_trusted_hoyolab_url(&url, cfg!(test)) {
+            return None;
+        }
         let webp_path = self.color_tile_path(mid, z, ix, iy);
         let (_, miss_path) = self.tile_paths(mid, z, ix, iy);
 
@@ -683,7 +711,7 @@ impl HdTileInner {
             return None;
         }
 
-        let raw = match resp.bytes() {
+        let raw = match read_limited_blocking_response(resp, MAX_HD_TILE_HTTP_BYTES) {
             Ok(b) => b,
             Err(_) => {
                 self.record_transient_error();
@@ -759,12 +787,15 @@ impl UgOverlayState {
     }
 
     fn insert_mem_cache(&mut self, key: (i32, i32, i32), entry: CachedOverlayBytes) {
+        let add_bytes = entry.raw_png.len();
+        if add_bytes > MAX_UG_MEM_CACHE_BYTES {
+            return;
+        }
         if let Some(pos) = self.mem_cache.iter().position(|(k, _)| k == &key)
             && let Some((_, old)) = self.mem_cache.remove(pos)
         {
             self.mem_cache_bytes = self.mem_cache_bytes.saturating_sub(old.raw_png.len());
         }
-        let add_bytes = entry.raw_png.len();
         self.mem_cache_bytes = self.mem_cache_bytes.saturating_add(add_bytes);
         self.mem_cache.push_back((key, entry));
         while (self.mem_cache.len() > MAX_UG_MEM_CACHE_ENTRIES
@@ -1111,6 +1142,10 @@ impl UgOverlayInner {
             }
         };
 
+        if !is_trusted_hoyolab_url(&rec.overlay.url, cfg!(test)) {
+            return None;
+        }
+
         let resp = match client
             .get(&rec.overlay.url)
             .header(USER_AGENT, DEFAULT_USER_AGENT)
@@ -1129,8 +1164,8 @@ impl UgOverlayInner {
             return None;
         }
 
-        let raw = match resp.bytes() {
-            Ok(b) => b.to_vec(),
+        let raw = match read_limited_blocking_response(resp, MAX_UG_OVERLAY_HTTP_BYTES) {
+            Ok(b) => b,
             Err(_) => {
                 self.record_transient_error();
                 return None;
@@ -1175,14 +1210,77 @@ where
 }
 
 fn build_blocking_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+    let allow_loopback = cfg!(test);
+    let policy = redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("too many redirects");
+        }
+        if is_trusted_hoyolab_url(attempt.url().as_str(), allow_loopback) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect target blocked by trusted HoYoLAB URL policy")
+        }
+    });
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(timeout)
         .timeout(timeout)
-        .build()
-        .ok()
+        .redirect(policy);
+    if allow_loopback {
+        builder = builder.no_proxy();
+    }
+    builder.build().ok()
+}
+
+fn read_limited_blocking_response(
+    resp: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ()> {
+    if let Some(cl) = resp.content_length()
+        && cl > limit as u64
+    {
+        return Err(());
+    }
+    let mut buf = Vec::new();
+    let mut limited = resp.take((limit + 1) as u64);
+    if limited.read_to_end(&mut buf).is_err() || buf.len() > limit {
+        return Err(());
+    }
+    Ok(buf)
+}
+
+fn decode_bounded_image(
+    raw: &[u8],
+    max_dim: u32,
+    max_alloc: u64,
+) -> Option<image::DynamicImage> {
+    if raw.is_empty() {
+        return None;
+    }
+    let dim_reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    if w == 0
+        || h == 0
+        || w > max_dim
+        || h > max_dim
+        || (w as u64).saturating_mul(h as u64).saturating_mul(4) > max_alloc
+    {
+        return None;
+    }
+    let mut reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 fn decode_tile_gray256(raw: &[u8]) -> Option<FrameBuf> {
-    let img = image::load_from_memory(raw).ok()?;
+    let img = decode_bounded_image(raw, MAX_TILE_IMAGE_DIM, MAX_TILE_IMAGE_ALLOC_BYTES)?;
     let gray = img.to_luma8();
     let final_img = if gray.width() != 256 || gray.height() != 256 {
         image::imageops::resize(&gray, 256, 256, FilterType::Triangle)
@@ -1203,11 +1301,18 @@ fn has_valid_image_dimensions(raw: &[u8]) -> bool {
         .with_guessed_format()
         .ok()
         .and_then(|r| r.into_dimensions().ok())
-        .is_some_and(|(w, h)| w > 0 && h > 0)
+        .is_some_and(|(w, h)| {
+            w > 0
+                && h > 0
+                && w <= MAX_OVERLAY_IMAGE_DIM
+                && h <= MAX_OVERLAY_IMAGE_DIM
+                && (w as u64).saturating_mul(h as u64).saturating_mul(4)
+                    <= MAX_OVERLAY_IMAGE_ALLOC_BYTES
+        })
 }
 
 fn decode_overlay_frame(raw: &[u8]) -> Option<FrameBuf> {
-    let img = image::load_from_memory(raw).ok()?;
+    let img = decode_bounded_image(raw, MAX_OVERLAY_IMAGE_DIM, MAX_OVERLAY_IMAGE_ALLOC_BYTES)?;
     let w = img.width();
     let h = img.height();
     if w == 0 || h == 0 {
@@ -1748,5 +1853,37 @@ mod tests {
         hd.close();
         let _ = shutdown_tx.send(());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hd_assets_bounds_decode_dimensions_and_oversized_ug_mem_cache() {
+        let mut bomb_png = Vec::from(*b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+        bomb_png.extend_from_slice(&16_384u32.to_be_bytes());
+        bomb_png.extend_from_slice(&16_384u32.to_be_bytes());
+        bomb_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(decode_tile_gray256(&bomb_png).is_none());
+        assert!(decode_overlay_frame(&bomb_png).is_none());
+        assert!(!has_valid_image_dimensions(&bomb_png));
+
+        let mut st = UgOverlayState::default();
+        let oversized = CachedOverlayBytes {
+            raw_png: Arc::from(vec![0u8; MAX_UG_MEM_CACHE_BYTES + 1]),
+            record: FloorOverlayRecord {
+                map_id: 2,
+                group_id: 1,
+                floor_id: 1,
+                floor_index: 0,
+                floor_short: "B1".to_owned(),
+                floor_name: "F1".to_owned(),
+                overlay: Default::default(),
+                lx: 0.0,
+                rx: 0.0,
+                ly: 0.0,
+                ry: 0.0,
+            },
+        };
+        st.insert_mem_cache((2, 1, 1), oversized);
+        assert!(st.get_cached(&(2, 1, 1)).is_none());
+        assert_eq!(st.mem_cache_bytes, 0);
     }
 }

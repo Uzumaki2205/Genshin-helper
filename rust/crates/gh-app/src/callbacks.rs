@@ -203,7 +203,7 @@ impl<'a> InGameFeedback<'a> {
 
 impl ServerCallbacks for AppServerCallbacks {
     fn get_status_overrides(&self) -> Value {
-        let cfg = self.state.config.read().expect("config lock poisoned").clone();
+        let cfg = self.state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
         let gs = self
             .state
             .game_state
@@ -603,13 +603,16 @@ impl ServerCallbacks for AppServerCallbacks {
             .cloned()
             .unwrap_or_default();
 
+        const MAX_NEARBY_PINS: usize = 10_000;
+        let bounded_pins = &raw_pins[..raw_pins.len().min(MAX_NEARBY_PINS)];
+
         let resolver = self.state.floor_resolver();
-        let mut norm_pins: Vec<NavPin> = raw_pins
+        let mut norm_pins: Vec<NavPin> = bounded_pins
             .iter()
             .filter_map(|item| normalize_raw_nav_pin(item, map_id, Some(&resolver)))
             .collect();
 
-        for item in &raw_pins {
+        for item in bounded_pins {
             if let Some((pin_id, source)) = community_source_of(item) {
                 self.state
                     .guide_fetcher
@@ -998,6 +1001,14 @@ impl ServerCallbacks for AppServerCallbacks {
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new()));
         let pin_inputs: Vec<TspPinInput> = if pins_val.is_array() {
+            let arr = pins_val.as_array().expect("checked array");
+            if arr.len() > gh_core::tsp_route::MAX_TSP_PINS {
+                return Err(CoreError::InvalidArgument(format!(
+                    "Too many pins for TSP planning ({} > max {})",
+                    arr.len(),
+                    gh_core::tsp_route::MAX_TSP_PINS
+                )));
+            }
             serde_json::from_value(pins_val)?
         } else {
             Vec::new()
@@ -1110,7 +1121,7 @@ impl ServerCallbacks for AppServerCallbacks {
             .state
             .config
             .read()
-            .expect("config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .lan_companion_port;
         let lan = &self.state.lan_companion;
         let mut mutated = false;
@@ -1160,8 +1171,6 @@ impl ServerCallbacks for AppServerCallbacks {
                 json!({
                     "type": "LAN_COMPANION_UPDATED",
                     "running": info.is_running,
-                    "url": info.url,
-                    "pin": info.pin,
                 }),
                 false,
                 false,
@@ -1265,7 +1274,7 @@ impl AppConflictAdvisor {
 
     fn enrich_request(&self, request: &Value) -> Value {
         let mut obj = request.as_object().cloned().unwrap_or_default();
-        let cfg = self.state.config.read().expect("config lock poisoned").clone();
+        let cfg = self.state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
 
         if !obj.contains_key("lang") {
             obj.insert("lang".to_owned(), Value::String(get_language()));
@@ -1335,7 +1344,7 @@ impl ConflictAdvisor for AppConflictAdvisor {
 }
 
 pub fn prefetch_startup_labels_if_online(state: &AppState) {
-    let cfg = state.config.read().expect("config lock poisoned").clone();
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
     if cfg.hoyolab_sync.auto_check_on_startup
         && !cfg.hoyolab_sync.auto_update_mode.eq_ignore_ascii_case("off")
     {

@@ -121,8 +121,19 @@ function Assert-InstalledState {
     if ($taskXml -notmatch '<RunLevel>HighestAvailable</RunLevel>') {
         throw "Scheduled task '$ElevatedTaskName' missing HighestAvailable run level."
     }
-    if ($taskXml -notmatch 'GenshinHelper\.exe') {
-        throw "Scheduled task '$ElevatedTaskName' command does not reference GenshinHelper.exe."
+    $cmdMatch = [regex]::Match($taskXml, '<Command>(.*?)</Command>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if (-not $cmdMatch.Success) {
+        throw "Scheduled task '$ElevatedTaskName' XML missing <Command> element."
+    }
+    $rawCmd = [System.Net.WebUtility]::HtmlDecode($cmdMatch.Groups[1].Value).Trim().Trim('"')
+    $expectedAppExe = [IO.Path]::GetFullPath((Join-Path $Dir 'GenshinHelper.exe'))
+    try {
+        $actualAppExe = [IO.Path]::GetFullPath($rawCmd)
+    } catch {
+        throw "Scheduled task '$ElevatedTaskName' command path is invalid: '$rawCmd'"
+    }
+    if (-not [string]::Equals($actualAppExe, $expectedAppExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Scheduled task '$ElevatedTaskName' command mismatch: '$actualAppExe' != '$expectedAppExe'"
     }
 
     foreach ($regPath in $ChromiumNativeHostRegistryKeys) {

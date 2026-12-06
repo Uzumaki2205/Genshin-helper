@@ -2,6 +2,8 @@
 .SYNOPSIS
     Builds Genshin Helper pure-Rust Windows binaries (gh-app + gh-host) and Setup Installer (Inno Setup 6) with SHA-256 checksums.
 #>
+param([switch]$ExeOnly)
+
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
@@ -155,6 +157,13 @@ if ($ForbiddenFiles) {
 
 & $PyExe scripts/audit_release.py --strict-ip --artifact dist/GenshinHelper
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $PyExe scripts/audit_release.py --strict-ip --dir extension
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+if ($ExeOnly) {
+    Write-Host "BUILD COMPLETE (EXE ONLY): $DistAppDir\GenshinHelper.exe" -ForegroundColor Green
+    exit 0
+}
 
 Write-Host "[5/5] Locating Inno Setup 6 (ISCC.exe)..." -ForegroundColor Cyan
 $RegIscc = @(

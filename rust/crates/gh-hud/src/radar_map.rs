@@ -56,6 +56,13 @@ pub const RADAR_MAX_SIZE: (i32, i32) = (960, 800);
 const MAX_TILE_LRU: usize = 32;
 const MAX_ICON_LRU: usize = 64;
 const MAX_UG_LRU: usize = 4;
+const MAX_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ICON_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UG_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RADAR_IMAGE_DIM: u32 = 4096;
+const MAX_RADAR_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RADAR_ICON_DIM: u32 = 1024;
+const MAX_RADAR_ICON_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
 const TELEPORT_SNAP_M: f64 = 45.0;
 const POS_SPRING_OMEGA: f64 = 13.5;
 const ROT_SMOOTH_RATE: f64 = 30.0;
@@ -378,16 +385,28 @@ pub fn underground_overlay_screen_box(
 // Bounded Premultiplied Pixmap LRU & Async Background Decoder
 // ---------------------------------------------------------------------------
 
+fn pixmap_byte_size(pm: &Arc<Pixmap>) -> usize {
+    (pm.width() as usize)
+        .saturating_mul(pm.height() as usize)
+        .saturating_mul(4)
+}
+
 struct LruMap<K: Eq + std::hash::Hash + Clone, V> {
     cap: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    size_of: fn(&V) -> usize,
     entries: HashMap<K, V>,
     order: VecDeque<K>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruMap<K, V> {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, max_bytes: usize, size_of: fn(&V) -> usize) -> Self {
         Self {
             cap: cap.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            size_of,
             entries: HashMap::with_capacity(cap.max(1)),
             order: VecDeque::with_capacity(cap.max(1)),
         }
@@ -407,14 +426,24 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruMap<K, V> {
     }
 
     fn insert(&mut self, key: K, value: V) {
+        let item_bytes = (self.size_of)(&value);
+        if item_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub((self.size_of)(&prev));
+        }
         if let Some(pos) = self.order.iter().position(|k| k == &key) {
             self.order.remove(pos);
         }
+        self.total_bytes = self.total_bytes.saturating_add(item_bytes);
         self.entries.insert(key.clone(), value);
         self.order.push_back(key);
-        while self.entries.len() > self.cap {
+        while self.entries.len() > self.cap || self.total_bytes > self.max_bytes {
             if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
+                if let Some(prev) = self.entries.remove(&evicted) {
+                    self.total_bytes = self.total_bytes.saturating_sub((self.size_of)(&prev));
+                }
             } else {
                 break;
             }
@@ -424,6 +453,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruMap<K, V> {
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.total_bytes = 0;
     }
 }
 
@@ -495,10 +525,10 @@ struct DecodedAssetBank {
 impl DecodedAssetBank {
     fn new() -> Self {
         Self {
-            tiles: LruMap::new(MAX_TILE_LRU),
-            icons: LruMap::new(MAX_ICON_LRU),
+            tiles: LruMap::new(MAX_TILE_LRU, MAX_TILE_CACHE_BYTES, pixmap_byte_size),
+            icons: LruMap::new(MAX_ICON_LRU, MAX_ICON_CACHE_BYTES, pixmap_byte_size),
             ui_sprites: HashMap::with_capacity(MarkerUiKind::ALL.len()),
-            ug: LruMap::new(MAX_UG_LRU),
+            ug: LruMap::new(MAX_UG_LRU, MAX_UG_CACHE_BYTES, pixmap_byte_size),
             pending_tiles: HashSet::new(),
             pending_icons: HashSet::new(),
             pending_ui: HashSet::new(),
@@ -551,8 +581,40 @@ fn rgba_image_to_pixmap(rgba: &image::RgbaImage) -> Option<Pixmap> {
     Some(pix)
 }
 
+fn decode_bounded_image(
+    bytes: &[u8],
+    max_dim: u32,
+    max_alloc: u64,
+) -> Option<image::DynamicImage> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let dim_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    if w == 0
+        || h == 0
+        || w > max_dim
+        || h > max_dim
+        || (w as u64).saturating_mul(h as u64).saturating_mul(4) > max_alloc
+    {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 fn decode_image_bytes_to_pixmap(bytes: &[u8]) -> Option<Arc<Pixmap>> {
-    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let dyn_img =
+        decode_bounded_image(bytes, MAX_RADAR_IMAGE_DIM, MAX_RADAR_IMAGE_ALLOC_BYTES)?;
     let rgba = dyn_img.to_rgba8();
     rgba_image_to_pixmap(&rgba).map(Arc::new)
 }
@@ -561,7 +623,8 @@ fn decode_image_bytes_to_pixmap(bytes: &[u8]) -> Option<Arc<Pixmap>> {
 /// anti-aliased circular-clipped premultiplied `Pixmap` matching HoYoLAB `ciLayer._drawImage`.
 fn decode_circular_category_icon(icon_bytes: &[u8]) -> Option<Arc<Pixmap>> {
     const SZ: u32 = 48;
-    let dyn_img = image::load_from_memory(icon_bytes).ok()?;
+    let dyn_img =
+        decode_bounded_image(icon_bytes, MAX_RADAR_ICON_DIM, MAX_RADAR_ICON_ALLOC_BYTES)?;
     let resized = dyn_img
         .resize_exact(SZ, SZ, image::imageops::FilterType::Triangle)
         .to_rgba8();
