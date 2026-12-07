@@ -10,7 +10,7 @@ use crate::heading360::{
 };
 use crate::image_io::DecodedImage;
 use crate::minimap_clean::{
-    compute_minimap_icon_mask_with_white, compute_radial_cave_interior_mask,
+    compute_minimap_icon_mask_with_halo, compute_radial_cave_interior_mask,
     deblend_camera_cone_and_vignette_u8,
 };
 use crate::ops::color::{bgr_px_to_gray, bgr_to_gray, bgr_to_hsv, frame_view_to_array3};
@@ -106,6 +106,12 @@ struct PhaseFallbackEstimate {
     world_y: f64,
     confidence: f64,
     should_promote: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SobelConeMask {
+    FullSector50,
+    BoundaryRaysOnly,
 }
 
 fn patch_mean_std_f32(patch: ArrayView2<'_, f32>) -> Option<(f64, f64)> {
@@ -759,10 +765,12 @@ pub struct MinimapGate {
     annulus_indices: Vec<usize>,
     annulus_angles_deg: Vec<f32>,
     ring_indices: Vec<usize>,
+    sobel96_annulus: Vec<(u8, u8, f32)>,
     keyframe_annulus: Option<Vec<u8>>,
     keyframe_alpha: Option<Vec<u8>>,
     keyframe_center: Option<Vec<u8>>,
     keyframe_cam_deg: Option<f64>,
+    keyframe_sobel96: Option<Array2<f32>>,
     last_annulus: Option<Vec<u8>>,
     last_center: Option<Vec<u8>>,
     last_alpha: Option<Vec<u8>>,
@@ -776,6 +784,7 @@ impl Default for MinimapGate {
 
 impl MinimapGate {
     const SZ: usize = 64;
+    const SOBEL_SZ: usize = 96;
 
     pub fn new(
         min_std: f64,
@@ -828,6 +837,22 @@ impl MinimapGate {
             }
         }
 
+        let s_sz = Self::SOBEL_SZ;
+        let s_c = (s_sz - 1) as f64 * 0.5;
+        let s_r_half = s_sz as f64 * 0.5;
+        let mut sobel96_annulus = Vec::new();
+        for y in 0..s_sz {
+            let dy = y as f64 - s_c;
+            for x in 0..s_sz {
+                let dx = x as f64 - s_c;
+                let r_norm = dx.hypot(dy) / s_r_half;
+                if (0.22..=0.78).contains(&r_norm) {
+                    let ang = dx.atan2(-dy).to_degrees().rem_euclid(360.0) as f32;
+                    sobel96_annulus.push((y as u8, x as u8, ang));
+                }
+            }
+        }
+
         Self {
             min_std,
             stationary_diff,
@@ -838,10 +863,12 @@ impl MinimapGate {
             annulus_indices,
             annulus_angles_deg,
             ring_indices,
+            sobel96_annulus,
             keyframe_annulus: None,
             keyframe_alpha: None,
             keyframe_center: None,
             keyframe_cam_deg: None,
+            keyframe_sobel96: None,
             last_annulus: None,
             last_center: None,
             last_alpha: None,
@@ -853,6 +880,7 @@ impl MinimapGate {
         self.keyframe_alpha = None;
         self.keyframe_center = None;
         self.keyframe_cam_deg = None;
+        self.keyframe_sobel96 = None;
         self.last_annulus = None;
         self.last_center = None;
         self.last_alpha = None;
@@ -1011,7 +1039,9 @@ impl MinimapGate {
         }
 
         let coherence = self.circular_border_coherence(g_slice, inner_std);
-        if self.require_circular_border && coherence < self.border_coherence {
+        let low_border_coherence =
+            self.require_circular_border && coherence < self.border_coherence;
+        if low_border_coherence && update_keyframe {
             self.reset_keyframe();
             return MinimapGateResult {
                 valid: false,
@@ -1051,6 +1081,20 @@ impl MinimapGate {
 
         self.last_center = Some(curr_center.clone());
         self.last_alpha = curr_alpha.clone();
+
+        if low_border_coherence {
+            return MinimapGateResult {
+                valid: false,
+                stationary: false,
+                frame_diff,
+                alpha_diff,
+                center_diff,
+                inner_std,
+                border_coherence: coherence,
+                hdr_clipped: hdr_rep.clipped,
+                reason: Some("no_circular_minimap_border".to_owned()),
+            };
+        }
 
         let stationary = frame_diff < self.stationary_diff;
         if update_keyframe && !stationary {
@@ -1314,6 +1358,135 @@ impl MinimapGate {
         let mean_diff = sum_diff as f64 / keep_cnt as f64;
         let lim = diff_thresh.unwrap_or_else(|| 1.6f64.max(self.stationary_diff * 1.4));
         mean_diff < lim
+    }
+
+    pub fn camera_rotated_since_keyframe(&self, curr_cam_deg: f64, min_delta_deg: f64) -> bool {
+        self.keyframe_cam_deg
+            .is_none_or(|kf_cam| shortest_angle_delta(curr_cam_deg, kf_cam).abs() >= min_delta_deg)
+    }
+
+    pub fn compute_sobel96(gray: ArrayView2<'_, u8>) -> Option<Array2<f32>> {
+        let (h, w) = gray.dim();
+        if h == 0 || w == 0 {
+            return None;
+        }
+        let g96 = resize_u8(gray, Self::SOBEL_SZ, Self::SOBEL_SZ, Interpolation::Area).ok()?;
+        sobel_magnitude_u8_f32(g96.view()).ok()
+    }
+
+    pub fn commit_keyframe_sobel96(&mut self, sobel96: Array2<f32>) {
+        self.keyframe_sobel96 = Some(sobel96);
+    }
+
+    pub fn commit_keyframe_sobel96_from_gray(&mut self, gray: ArrayView2<'_, u8>) {
+        self.keyframe_sobel96 = Self::compute_sobel96(gray);
+    }
+
+    /// Translucent-background-invariant stationary check using a 3x3 zero-mean ZNCC peak over
+    /// 96x96 Sobel edge magnitudes, masking only the thin cone boundary rays (`34..=54 deg`).
+    pub fn is_terrain_stationary_sobel96(
+        &self,
+        curr_sobel: &Array2<f32>,
+        curr_cam_deg: Option<f64>,
+    ) -> bool {
+        let sz = Self::SOBEL_SZ;
+        let Some(ref kf_sobel) = self.keyframe_sobel96 else {
+            return false;
+        };
+        if kf_sobel.dim() != (sz, sz) || curr_sobel.dim() != (sz, sz) {
+            return false;
+        }
+        let (Some(kf_s), Some(cur_s)) = (kf_sobel.as_slice(), curr_sobel.as_slice()) else {
+            return false;
+        };
+
+        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(self.sobel96_annulus.len());
+        let mut kf_sum = 0.0f64;
+        for &(yb, xb, ang) in &self.sobel96_annulus {
+            let ang_f = ang as f64;
+            if let Some(c) = curr_cam_deg
+                && (34.0..=54.0).contains(&shortest_angle_delta(c, ang_f).abs())
+            {
+                continue;
+            }
+            if let Some(k) = self.keyframe_cam_deg
+                && (34.0..=54.0).contains(&shortest_angle_delta(k, ang_f).abs())
+            {
+                continue;
+            }
+            let y = yb as usize;
+            let x = xb as usize;
+            kept.push((y, x));
+            kf_sum += kf_s[y * sz + x] as f64;
+        }
+        if kept.len() < 200 {
+            return false;
+        }
+        let n = kept.len() as f64;
+        let kf_mean = kf_sum / n;
+        let mut kf_zm: Vec<f64> = Vec::with_capacity(kept.len());
+        let mut kf_var_sum = 0.0f64;
+        for &(y, x) in &kept {
+            let d = kf_s[y * sz + x] as f64 - kf_mean;
+            kf_zm.push(d);
+            kf_var_sum += d * d;
+        }
+        let kf_std = (kf_var_sum / n).max(0.0).sqrt();
+        let na = kf_var_sum.max(0.0).sqrt();
+        if kf_std < 4.0 || na < 1e-6 {
+            return false;
+        }
+
+        let mut zmap = [[0.0f64; 3]; 3];
+        for (j, oy) in (-1isize..=1).enumerate() {
+            for (i, ox) in (-1isize..=1).enumerate() {
+                let mut c_sum = 0.0f64;
+                for &(y, x) in &kept {
+                    let cy = (y as isize + oy) as usize;
+                    let cx = (x as isize + ox) as usize;
+                    c_sum += cur_s[cy * sz + cx] as f64;
+                }
+                let c_mean = c_sum / n;
+                let mut dot = 0.0f64;
+                let mut c_var_sum = 0.0f64;
+                for (idx, &(y, x)) in kept.iter().enumerate() {
+                    let cy = (y as isize + oy) as usize;
+                    let cx = (x as isize + ox) as usize;
+                    let dc = cur_s[cy * sz + cx] as f64 - c_mean;
+                    dot += kf_zm[idx] * dc;
+                    c_var_sum += dc * dc;
+                }
+                zmap[j][i] = dot / (na * c_var_sum.max(0.0).sqrt() + 1e-9);
+            }
+        }
+
+        let z0 = zmap[1][1];
+        let mut max_neigh = f64::NEG_INFINITY;
+        for (j, row) in zmap.iter().enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                if (j != 1 || i != 1) && v > max_neigh {
+                    max_neigh = v;
+                }
+            }
+        }
+        let margin = z0 - max_neigh;
+        if z0 < 0.72 || margin < 0.05 {
+            return false;
+        }
+
+        let denom_x = zmap[1][0] - 2.0 * z0 + zmap[1][2];
+        let px = if denom_x < -1e-6 {
+            0.5 * (zmap[1][0] - zmap[1][2]) / denom_x
+        } else {
+            0.0
+        };
+        let denom_y = zmap[0][1] - 2.0 * z0 + zmap[2][1];
+        let py = if denom_y < -1e-6 {
+            0.5 * (zmap[0][1] - zmap[2][1]) / denom_y
+        } else {
+            0.0
+        };
+        px.hypot(py) <= 0.12
     }
 }
 
@@ -3248,19 +3421,62 @@ impl HybridMinimapTracker {
         mask
     }
 
+    fn get_cone_rays_masked_annulus(
+        &mut self,
+        size: usize,
+        exclude_cone_cw_deg: Option<f64>,
+        inner_deg: f64,
+        outer_deg: f64,
+    ) -> Array2<u8> {
+        let mut mask = self.get_annulus_mask(size).clone();
+        if let Some(ang) = exclude_cone_cw_deg
+            && ang.is_finite()
+        {
+            let c = (size / 2) as f64;
+            let cv_ang = wrap_angle_360(ang) - 90.0;
+            let sz_f = size as f64;
+            draw_filled_ellipse_sector_u8(
+                &mut mask,
+                c,
+                c,
+                sz_f,
+                sz_f,
+                cv_ang - outer_deg,
+                cv_ang - inner_deg,
+                0,
+            );
+            draw_filled_ellipse_sector_u8(
+                &mut mask,
+                c,
+                c,
+                sz_f,
+                sz_f,
+                cv_ang + inner_deg,
+                cv_ang + outer_deg,
+                0,
+            );
+        }
+        mask
+    }
+
     fn prepare_minimap_clean_mask(
         mm_bgr: Option<ArrayView3<'_, u8>>,
         tpl_sz: usize,
         pre_rotate_cw_deg: f64,
         include_white_icons: bool,
         include_cave_border: bool,
+        expand_compact_icon_halos: bool,
     ) -> Option<Array2<u8>> {
         let bgr = mm_bgr?;
         if tpl_sz < 16 || bgr.dim().2 < 3 {
             return None;
         }
-        let mut combined =
-            compute_minimap_icon_mask_with_white(bgr, tpl_sz, include_white_icons);
+        let mut combined = compute_minimap_icon_mask_with_halo(
+            bgr,
+            tpl_sz,
+            include_white_icons,
+            expand_compact_icon_halos,
+        );
         if include_cave_border
             && let Some((cave_m, hit_frac)) = compute_radial_cave_interior_mask(bgr, tpl_sz)
             && hit_frac >= 0.25
@@ -4529,6 +4745,7 @@ impl HybridMinimapTracker {
         search_rad_w: f64,
         eff_cone: Option<f64>,
         clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
+        cone_mode: SobelConeMask,
     ) -> Option<(f64, f64, f64)> {
         self.run_sobel_stage_detail(
             mm_work,
@@ -4540,6 +4757,7 @@ impl HybridMinimapTracker {
             search_rad_w,
             eff_cone,
             clean_src,
+            cone_mode,
         )
         .map(|(wx, wy, corr, _)| (wx, wy, corr))
     }
@@ -4558,6 +4776,7 @@ impl HybridMinimapTracker {
         search_rad_w: f64,
         eff_cone: Option<f64>,
         clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
+        cone_mode: SobelConeMask,
     ) -> Option<(f64, f64, f64, f64)> {
         let (cell_ox, cell_oy, eff_ppu, tpl_sz, x0, y0, roi_edge) = {
             let cell = &mut self.cell_cache[cell_idx].1;
@@ -4600,10 +4819,21 @@ impl HybridMinimapTracker {
         };
         let tpl_edge = sobel_magnitude_u8_f32(tpl_mm.view()).ok()?;
 
-        let mut mask = self.get_cone_masked_annulus(tpl_sz, eff_cone, 50.0);
+        let mut mask = match cone_mode {
+            SobelConeMask::FullSector50 => self.get_cone_masked_annulus(tpl_sz, eff_cone, 50.0),
+            SobelConeMask::BoundaryRaysOnly => {
+                self.get_cone_rays_masked_annulus(tpl_sz, eff_cone, 37.0, 51.0)
+            }
+        };
         if let Some((bgr, pre_rot, is_ug)) = clean_src
-            && let Some(clean_m) =
-                Self::prepare_minimap_clean_mask(Some(bgr), tpl_sz, pre_rot, false, is_ug)
+            && let Some(clean_m) = Self::prepare_minimap_clean_mask(
+                Some(bgr),
+                tpl_sz,
+                pre_rot,
+                false,
+                is_ug,
+                !is_ug,
+            )
         {
             let pre_cnt = mask.iter().filter(|&&v| v > 0).count();
             let surv_cnt = mask
@@ -4741,6 +4971,60 @@ impl HybridMinimapTracker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn match_sobel_two_stage(
+        &mut self,
+        mm_work: ArrayView2<'_, u8>,
+        cell_idx: usize,
+        use_half: bool,
+        anchor_x: f64,
+        anchor_y: f64,
+        span_world: f64,
+        search_rad_w: f64,
+        eff_cone: Option<f64>,
+        clean_src: Option<(ArrayView3<'_, u8>, f64, bool)>,
+        cone_mode: SobelConeMask,
+    ) -> Option<(f64, f64, f64)> {
+        let ppu = self.cell_cache[cell_idx].1.ppu;
+        let (mut best_wx, mut best_wy, mut best_corr) = self.run_sobel_stage(
+            mm_work,
+            cell_idx,
+            use_half,
+            anchor_x,
+            anchor_y,
+            span_world,
+            search_rad_w,
+            eff_cone,
+            clean_src,
+            cone_mode,
+        )?;
+
+        // Stage 2: Coarse-to-fine refinement directly on native `cell.sobel` (0.50 ppu in open
+        // world, already cached in RAM) inside a tight +-5 px window around the coarse peak.
+        if use_half && self.config.enable_coarse_to_fine_sobel && best_corr >= 0.22 {
+            let fine_rad_w = 5.0 / ppu.max(0.1);
+            if let Some((fwx, fwy, fcorr)) = self.run_sobel_stage(
+                mm_work,
+                cell_idx,
+                false,
+                best_wx,
+                best_wy,
+                span_world,
+                fine_rad_w,
+                eff_cone,
+                clean_src,
+                cone_mode,
+            ) && (fwx - best_wx).hypot(fwy - best_wy) <= (6.0 / ppu.max(0.1))
+                && fcorr >= best_corr * 0.75
+            {
+                best_wx = fwx;
+                best_wy = fwy;
+                best_corr = fcorr;
+            }
+        }
+        Some((best_wx, best_wy, best_corr))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn match_sobel_fast_clean(
         &mut self,
         mm_gray: ArrayView2<'_, u8>,
@@ -4768,7 +5052,7 @@ impl HybridMinimapTracker {
 
         let eff_cone = exclude_cone_cw_deg.map(|c| wrap_angle_360(c + pre_rotate_cw_deg));
         let clean_src = mm_bgr.map(|b| (b, pre_rotate_cw_deg, is_ug));
-        let (mut best_wx, mut best_wy, mut best_corr) = self.run_sobel_stage(
+        let mut best = self.match_sobel_two_stage(
             mm_work,
             cell_idx,
             use_half,
@@ -4778,30 +5062,42 @@ impl HybridMinimapTracker {
             search_rad_w,
             eff_cone,
             clean_src,
-        )?;
-
-        // Stage 2: Coarse-to-fine refinement directly on native `cell.sobel` (0.50 ppu in open
-        // world, already cached in RAM) inside a tight +-5 px window around the coarse peak.
-        if use_half && self.config.enable_coarse_to_fine_sobel && best_corr >= 0.22 {
-            let fine_rad_w = 5.0 / ppu.max(0.1);
-            if let Some((fwx, fwy, fcorr)) = self.run_sobel_stage(
+            SobelConeMask::FullSector50,
+        );
+        if !is_ug
+            && exclude_cone_cw_deg.is_some()
+            && best.is_none_or(|(_, _, c)| c < 0.58)
+            && let Some(rays) = self.match_sobel_two_stage(
                 mm_work,
                 cell_idx,
-                false,
-                best_wx,
-                best_wy,
+                use_half,
+                anchor_x,
+                anchor_y,
                 span_world,
-                fine_rad_w,
+                search_rad_w,
                 eff_cone,
                 clean_src,
-            ) && (fwx - best_wx).hypot(fwy - best_wy) <= (6.0 / ppu.max(0.1))
-                && fcorr >= best_corr * 0.75
+                SobelConeMask::BoundaryRaysOnly,
+            )
+        {
+            let prefer_rays = best.is_none_or(|(bx, by, bc)| {
+                rays.2 > bc
+                    || ((bx - anchor_x).hypot(by - anchor_y) > 15.0
+                        && (rays.0 - anchor_x).hypot(rays.1 - anchor_y) <= 15.0
+                        && rays.2 >= bc - 0.03
+                        && rays.2 >= self.config.sobel_min_corr)
+            });
+            if prefer_rays {
+                best = Some(rays);
+            } else if let Some((bx, by, bc)) = best
+                && bc - rays.2 >= 0.12
             {
-                best_wx = fwx;
-                best_wy = fwy;
-                best_corr = fcorr;
+                // FullSector50 only scored high by hiding contradicting terrain inside the cone
+                // (e.g. wrong 180w city span on sparse 360w open world): dampen its score.
+                best = Some((bx, by, bc.min(rays.2 + 0.08)));
             }
         }
+        let (best_wx, best_wy, best_corr) = best?;
 
         let (wx, wy) =
             self.apply_pivot_offset(best_wx, best_wy, span_world, -pre_rotate_cw_deg);
@@ -4833,7 +5129,7 @@ impl HybridMinimapTracker {
         };
         let eff_cone = exclude_cone_cw_deg.map(|c| wrap_angle_360(c + pre_rotate_cw_deg));
         let clean_src = mm_bgr.map(|b| (b, pre_rotate_cw_deg, false));
-        let (raw_wx, raw_wy, corr, peak_margin) = self.run_sobel_stage_detail(
+        let mut best = self.run_sobel_stage_detail(
             mm_work,
             cell_idx,
             false,
@@ -4843,7 +5139,32 @@ impl HybridMinimapTracker {
             search_rad_w,
             eff_cone,
             clean_src,
-        )?;
+            SobelConeMask::FullSector50,
+        );
+        if exclude_cone_cw_deg.is_some()
+            && best.is_none_or(|(_, _, c, _)| c < 0.58)
+            && let Some(rays) = self.run_sobel_stage_detail(
+                mm_work,
+                cell_idx,
+                false,
+                anchor_x,
+                anchor_y,
+                span_world,
+                search_rad_w,
+                eff_cone,
+                clean_src,
+                SobelConeMask::BoundaryRaysOnly,
+            )
+        {
+            if best.is_none_or(|(_, _, bc, _)| rays.2 > bc) {
+                best = Some(rays);
+            } else if let Some((bx, by, bc, bm)) = best
+                && bc - rays.2 >= 0.12
+            {
+                best = Some((bx, by, bc.min(rays.2 + 0.08), bm));
+            }
+        }
+        let (raw_wx, raw_wy, corr, peak_margin) = best?;
         let (wx, wy) = self.apply_pivot_offset(raw_wx, raw_wy, span_world, -pre_rotate_cw_deg);
         Some((wx, wy, corr, peak_margin))
     }
@@ -5079,7 +5400,7 @@ impl HybridMinimapTracker {
         }
         if let Some((bgr, rot_deg)) = icon_bgr
             && let Some(icon_m) =
-                Self::prepare_minimap_clean_mask(Some(bgr), tpl_sz, rot_deg, false, false)
+                Self::prepare_minimap_clean_mask(Some(bgr), tpl_sz, rot_deg, false, false, false)
         {
             let pre_cnt = base_ann.iter().filter(|&&b| b).count();
             let surv_cnt = base_ann
@@ -5742,6 +6063,29 @@ impl HybridMinimapTracker {
         self.sift_interframe_budget = 0;
         self.stationary_settled = false;
         true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn should_probe_candidate_layers_step5b(
+        sift_miss: bool,
+        cur_ninl: usize,
+        just_resumed: bool,
+        pending_layer_score: usize,
+        consecutive_sift_misses: usize,
+        is_ug: bool,
+        motion_fallback_frames: usize,
+        layer_probe_tick: usize,
+    ) -> bool {
+        (sift_miss
+            && (just_resumed
+                || pending_layer_score > 0
+                || consecutive_sift_misses == 1
+                || (consecutive_sift_misses >= 2
+                    && (layer_probe_tick.is_multiple_of(6)
+                        || (is_ug
+                            && motion_fallback_frames >= 2
+                            && layer_probe_tick.is_multiple_of(2))))))
+            || (layer_probe_tick.is_multiple_of(12) && cur_ninl < 10)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7040,6 +7384,7 @@ impl HybridMinimapTracker {
             let rescue = extract_player_arrow_360(bgr);
             if rescue.heading_deg.is_some() && rescue.confidence >= 0.55 {
                 gate_res.valid = true;
+                gate_res.stationary = gate_res.frame_diff < self.gate.stationary_diff;
                 gate_res.reason = None;
             }
         }
@@ -7056,6 +7401,9 @@ impl HybridMinimapTracker {
                 && self.fsm.state == TrackerState::Tracking
                 && self.fsm.x.is_some()
             {
+                if gate_res.reason.as_deref() != Some("no_circular_minimap_border") {
+                    self.gate.reset_keyframe();
+                }
                 self.fsm.touch_stationary(ts)?;
                 return Ok(self.build_pose(
                     ts,
@@ -7067,6 +7415,7 @@ impl HybridMinimapTracker {
                     0,
                 ));
             }
+            self.gate.reset_keyframe();
             self.motion_fallback_frames = 0;
             let (_, _, reason) = self.fsm.update(
                 &PoseMeasurement {
@@ -7104,16 +7453,33 @@ impl HybridMinimapTracker {
 
         // 3. Stationary fast-path skip
         let mut terrain_stationary = gate_res.stationary;
+        let mut curr_sobel96_opt: Option<Array2<f32>> = None;
         if !terrain_stationary
             && !self.long_pause_pending
             && self.fsm.state == TrackerState::Tracking
             && self.fsm.x.is_some()
             && self.minimap_mode == MinimapMode::LockDirection
             && let Some(cone_h) = self.cone_mask_heading()
+            && self.gate.camera_rotated_since_keyframe(cone_h, 4.0)
         {
             terrain_stationary =
                 self.gate
                     .is_terrain_stationary_excluding_cones(Some(cone_h), 56.0, None);
+        }
+        if !terrain_stationary
+            && !self.long_pause_pending
+            && self.fsm.state == TrackerState::Tracking
+            && self.fsm.x.is_some()
+            && self.minimap_mode == MinimapMode::LockDirection
+        {
+            curr_sobel96_opt = MinimapGate::compute_sobel96(mm_gray);
+            if let Some(ref s96) = curr_sobel96_opt
+                && self
+                    .gate
+                    .is_terrain_stationary_sobel96(s96, self.cone_mask_heading())
+            {
+                terrain_stationary = true;
+            }
         }
 
         if terrain_stationary
@@ -7173,6 +7539,7 @@ impl HybridMinimapTracker {
                             self.gate
                                 .commit_last_checked_keyframe_or_gray(mm_gray, cam_for_kf);
                         }
+                        self.gate.commit_keyframe_sobel96_from_gray(mm_gray);
                     }
                 }
             }
@@ -7236,6 +7603,11 @@ impl HybridMinimapTracker {
         } else {
             self.gate
                 .commit_last_checked_keyframe_or_gray(mm_gray, cam_for_kf);
+        }
+        if let Some(s96) = curr_sobel96_opt {
+            self.gate.commit_keyframe_sobel96(s96);
+        } else {
+            self.gate.commit_keyframe_sobel96_from_gray(mm_gray);
         }
 
         let cone_excl = if self.minimap_mode == MinimapMode::LockDirection {
@@ -7557,13 +7929,16 @@ impl HybridMinimapTracker {
             self.pending_layer_score = 0;
         } else if self.ug_provider.is_some()
             && self.config.enable_auto_layer
-            && ((sift_res.is_none()
-                && (self.just_resumed_from_pause
-                    || self.pending_layer_score > 0
-                    || self.consecutive_sift_misses == 1
-                    || (self.consecutive_sift_misses >= 2
-                        && self.layer_probe_tick.is_multiple_of(6))))
-                || (self.layer_probe_tick.is_multiple_of(12) && cur_ninl < 10))
+            && Self::should_probe_candidate_layers_step5b(
+                sift_res.is_none(),
+                cur_ninl,
+                self.just_resumed_from_pause,
+                self.pending_layer_score,
+                self.consecutive_sift_misses,
+                is_ug,
+                self.motion_fallback_frames,
+                self.layer_probe_tick,
+            )
         {
             cell_cache_dirty = true;
             if let Some(layer_pose) = self.probe_candidate_layers(
@@ -8111,9 +8486,47 @@ impl HybridMinimapTracker {
         if !is_ug {
             let (l_wx_opt, l_wy_opt, l_corr, l_method, zoom_pending) =
                 self.legacy_annulus_or_orb_match(mm_gray, map_id, anchor_x, anchor_y);
+            let mut l_accepted = false;
             if let (Some(l_wx), Some(l_wy)) = (l_wx_opt, l_wy_opt)
                 && l_corr >= self.config.template_min_corr
                 && (l_corr >= 0.65 || (l_wx - anchor_x).hypot(l_wy - anchor_y) <= 45.0)
+            {
+                l_accepted = true;
+                if l_method == "annulus_template"
+                    && (l_wx - anchor_x).hypot(l_wy - anchor_y) > 15.0
+                    && let Some(c_idx) = cell_opt
+                {
+                    let verify_span = if self.span_confirmed {
+                        self.confirmed_span_world
+                    } else {
+                        self.span_for_regime(self.zoom_regime)
+                    };
+                    let is_fv = self.minimap_mode == MinimapMode::FollowView;
+                    let pre_rot = if is_fv { -self.map_rotation_deg } else { 0.0 };
+                    let cone_h = if is_fv {
+                        Some(0.0)
+                    } else {
+                        self.cone_mask_heading()
+                    };
+                    l_accepted = matches!(
+                        self.match_sobel_fast_clean(
+                            mm_gray,
+                            mm_bgr_opt,
+                            false,
+                            c_idx,
+                            l_wx,
+                            l_wy,
+                            verify_span,
+                            8.0,
+                            pre_rot,
+                            cone_h,
+                        ),
+                        Some((_, _, sc)) if sc >= 0.30
+                    );
+                }
+            }
+            if l_accepted
+                && let (Some(l_wx), Some(l_wy)) = (l_wx_opt, l_wy_opt)
             {
                 self.motion_fallback_frames = 0;
                 let meas = PoseMeasurement {
@@ -12168,5 +12581,807 @@ mod tests {
         g_ref_g.commit_heading_keyframe_gray(gray.view());
         g_opt_g.commit_last_checked_heading_keyframe_or_gray(gray.view());
         assert_eq!(g_ref_g.keyframe_center, g_opt_g.keyframe_center);
+    }
+
+    #[test]
+    fn sobel_cone_boundary_rays_rescue_tracks_sparse_terrain_inside_camera_cone() {
+        use crate::ops::morph::draw_filled_convex_poly_u8;
+        use crate::ops::Point2i;
+
+        let tmp = TempDirGuard::new("gh_mt_cone_rays_rescue");
+        let mut surf_raster = Array2::from_elem((1024, 1024), 55u8);
+        // Sparse Map-36-style floating terrain around pixel (512, 512) = world (1024, 1024):
+        // main asymmetric platform lies due South (dy in 28..=78 -> inside 185 deg +-50 deg cone),
+        // while a narrow northern bridge holds 3 waypoint icons.
+        for y in 420..610usize {
+            for x in 420..610usize {
+                let dx = x as f64 - 512.0;
+                let dy = y as f64 - 512.0;
+                let in_south_ring = (28.0..=78.0).contains(&dy)
+                    && dx.abs() <= 24.0
+                    && ((dx.hypot(dy - 52.0) - 18.0).abs() <= 6.0 || (dx > 0.0 && dy < 48.0));
+                let in_north_bridge = dx.abs() <= 4.0 && (-72.0..=-24.0).contains(&dy);
+                if in_south_ring || in_north_bridge {
+                    let tex = (((x * 7 + y * 13) % 24) as u8).saturating_add(145);
+                    surf_raster[[y, x]] = tex;
+                }
+            }
+        }
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            36,
+            Arc::new(TerrainRaster {
+                gray: surf_raster.clone(),
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.sift_min_inliers = 999; // Force SIFT miss cleanly.
+        cfg.enable_interframe_sobel = false;
+        cfg.enable_auto_layer = false;
+
+        let mut tracker = HybridMinimapTracker::new(cache, cfg).unwrap();
+        tracker
+            .set_map_m_anchor(36, 1024.0, 1024.0, false, None, "G", Some(10.0))
+            .unwrap();
+
+        // Build contrast-inverted 360w minimap centered at (1028, 1020) = pixel (514, 510),
+        // with a translucent white 185 deg camera cone and 3 cyan+white waypoint icons on the north bridge.
+        let (cx_px, cy_px) = (514usize, 510usize);
+        let patch_inv = Array2::from_shape_fn((180, 180), |(y, x)| {
+            255u8.saturating_sub(surf_raster[[cy_px - 90 + y, cx_px - 90 + x]])
+        });
+        let mm_sz = 218usize;
+        let mm_gray_raw = resize_u8(patch_inv.view(), mm_sz, mm_sz, Interpolation::Linear).unwrap();
+        let mut mm_bgr = make_circular_minimap_from_gray(mm_gray_raw.view());
+
+        let c = (mm_sz - 1) as f64 * 0.5;
+        let r_max = mm_sz as f64 * 0.5;
+        let cone_deg = 185.0_f64;
+        for y in 0..mm_sz {
+            let dy = y as f64 - c;
+            for x in 0..mm_sz {
+                let dx = x as f64 - c;
+                let r_norm = dx.hypot(dy) / r_max;
+                if !(0.16..=0.88).contains(&r_norm) {
+                    continue;
+                }
+                let d_ang = shortest_angle_delta(dx.atan2(-dy).to_degrees(), cone_deg).abs();
+                if d_ang <= 45.0 {
+                    let a_rad = (0.44 - 0.50 * r_norm).clamp(0.0, 0.40);
+                    let taper = if d_ang <= 38.0 {
+                        1.0
+                    } else {
+                        (45.0 - d_ang) / 7.0
+                    };
+                    let a = (a_rad * taper).clamp(0.0, 0.45);
+                    for ch in 0..3 {
+                        let v = mm_bgr[[y, x, ch]] as f64;
+                        mm_bgr[[y, x, ch]] = ((1.0 - a) * v + 255.0 * a).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        // Paint 3 compact cyan/white waypoint teardrop icons along the northern bridge.
+        for &(iy, ix) in &[(44usize, 108usize), (62, 109), (79, 108)] {
+            for dy in -5isize..=5 {
+                for dx in -4isize..=4 {
+                    let py = (iy as isize + dy) as usize;
+                    let px = (ix as isize + dx) as usize;
+                    if dy.abs() <= 1 && dx.abs() <= 1 {
+                        mm_bgr[[py, px, 0]] = 240;
+                        mm_bgr[[py, px, 1]] = 220;
+                        mm_bgr[[py, px, 2]] = 50;
+                    } else {
+                        mm_bgr[[py, px, 0]] = 232;
+                        mm_bgr[[py, px, 1]] = 235;
+                        mm_bgr[[py, px, 2]] = 238;
+                    }
+                }
+            }
+        }
+        // Paint center cyan player arrow so extract_player_arrow_360 succeeds.
+        let su = mm_sz as f64 / 212.0;
+        let mut arrow_mask = Array2::<u8>::zeros((mm_sz, mm_sz));
+        let nose = Point2i {
+            x: (mm_sz as f64 * 0.5).round() as i32,
+            y: (mm_sz as f64 * 0.5 - 13.0 * su).round() as i32,
+        };
+        let w_left = Point2i {
+            x: (mm_sz as f64 * 0.5 - 8.5 * su).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 9.0 * su).round() as i32,
+        };
+        let notch = Point2i {
+            x: (mm_sz as f64 * 0.5).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 4.0 * su).round() as i32,
+        };
+        let w_right = Point2i {
+            x: (mm_sz as f64 * 0.5 + 8.5 * su).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 9.0 * su).round() as i32,
+        };
+        draw_filled_convex_poly_u8(&mut arrow_mask, &[nose, w_left, notch], 255);
+        draw_filled_convex_poly_u8(&mut arrow_mask, &[nose, notch, w_right], 255);
+        for y in 0..mm_sz {
+            for x in 0..mm_sz {
+                if arrow_mask[[y, x]] > 0 {
+                    mm_bgr[[y, x, 0]] = 255;
+                    mm_bgr[[y, x, 1]] = 240;
+                    mm_bgr[[y, x, 2]] = 0;
+                }
+            }
+        }
+
+        let mm_gray = bgr_to_gray(mm_bgr.view()).unwrap();
+        let c_idx = tracker
+            .get_or_build_ref_cell(36, 1024.0, 1024.0, false, None, -1)
+            .unwrap();
+        let (wx, wy, corr) = tracker
+            .match_sobel_fast_clean(
+                mm_gray.view(),
+                Some(mm_bgr.view()),
+                false,
+                c_idx,
+                1024.0,
+                1024.0,
+                360.0,
+                24.0,
+                0.0,
+                Some(185.0),
+            )
+            .expect("BoundaryRaysOnly + compact icon halo rescue must recover match");
+        assert!(corr >= 0.55, "expected rescued Sobel corr >= 0.55, got {corr:.3}");
+        let err = (wx - 1028.0).hypot(wy - 1020.0);
+        assert!(err <= 4.0, "expected <=4.0w error from Sobel rescue, got {err:.2}w");
+
+        // Also verify Step 5D exits `relocating_hold` on the first frame.
+        let _ = tracker.pause(Some(10.5), "map_m_open", 0.0).unwrap();
+        let _ = tracker.pause(Some(12.5), "map_m_open", 0.0).unwrap();
+        assert!(tracker.long_pause_pending);
+        let pose = tracker
+            .step_array3(Some(mm_bgr.view()), Some(13.0), None)
+            .unwrap();
+        assert_eq!(pose.match_method, "hd_sobel");
+        assert!(!tracker.long_pause_pending);
+        let step_err = (pose.world_x.unwrap() - 1028.0).hypot(pose.world_y.unwrap() - 1020.0);
+        assert!(step_err <= 6.0, "expected <=6w error after Step 5D exit, got {step_err:.2}w");
+    }
+
+    #[test]
+    fn annulus_template_vetoes_contrast_inverted_false_jump_without_sobel_support() {
+        use crate::ops::morph::draw_filled_convex_poly_u8;
+        use crate::ops::Point2i;
+
+        let tmp = TempDirGuard::new("gh_mt_annulus_sobel_veto");
+        // Smooth luminance ramp centered at pixel (530, 512) = world (1060, 1024) (+36w from anchor)
+        // with vertical high-frequency ribs in reference vs horizontal ribs in minimap so
+        // luminance `match_annulus_template` is strongly correlated while Sobel edges are orthogonal.
+        let surf_raster = Array2::from_shape_fn((1024, 1024), |(y, x)| {
+            let ramp = 125.0 + 68.0 * ((x as f64 - 530.0) * 0.025).cos() * ((y as f64 - 512.0) * 0.025).cos();
+            let v_rib = if (x / 3).is_multiple_of(2) { 18.0 } else { -18.0 };
+            (ramp + v_rib).round().clamp(15.0, 240.0) as u8
+        });
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            36,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.sift_min_inliers = 999; // Force SIFT miss cleanly.
+        cfg.sobel_min_corr = 0.99; // Force Step 6 Sobel miss cleanly.
+        cfg.enable_interframe_sobel = false;
+        cfg.enable_auto_layer = false;
+        cfg.enable_relocating_guard = false;
+        cfg.template_min_corr = 0.45;
+        cfg.open_world_span_world = 360.0;
+
+        let mut tracker = HybridMinimapTracker::new(cache, cfg).unwrap();
+        tracker
+            .set_map_m_anchor(36, 1024.0, 1024.0, false, None, "G", Some(10.0))
+            .unwrap();
+
+        let patch_mm = Array2::from_shape_fn((180, 180), |(y, x)| {
+            let sx = 530.0 - 90.0 + x as f64;
+            let sy = 512.0 - 90.0 + y as f64;
+            let ramp = 125.0 + 68.0 * ((sx - 530.0) * 0.025).cos() * ((sy - 512.0) * 0.025).cos();
+            let h_rib = if (y / 3).is_multiple_of(2) { 18.0 } else { -18.0 };
+            (ramp + h_rib).round().clamp(15.0, 240.0) as u8
+        });
+        let mm_sz = 218usize;
+        let mm_gray = resize_u8(patch_mm.view(), mm_sz, mm_sz, Interpolation::Linear).unwrap();
+        let mut mm_bgr = make_circular_minimap_from_gray(mm_gray.view());
+        let su = mm_sz as f64 / 212.0;
+        let mut arrow_mask = Array2::<u8>::zeros((mm_sz, mm_sz));
+        let nose = Point2i {
+            x: (mm_sz as f64 * 0.5).round() as i32,
+            y: (mm_sz as f64 * 0.5 - 13.0 * su).round() as i32,
+        };
+        let w_left = Point2i {
+            x: (mm_sz as f64 * 0.5 - 8.5 * su).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 9.0 * su).round() as i32,
+        };
+        let notch = Point2i {
+            x: (mm_sz as f64 * 0.5).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 4.0 * su).round() as i32,
+        };
+        let w_right = Point2i {
+            x: (mm_sz as f64 * 0.5 + 8.5 * su).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 9.0 * su).round() as i32,
+        };
+        draw_filled_convex_poly_u8(&mut arrow_mask, &[nose, w_left, notch], 255);
+        draw_filled_convex_poly_u8(&mut arrow_mask, &[nose, notch, w_right], 255);
+        for y in 0..mm_sz {
+            for x in 0..mm_sz {
+                if arrow_mask[[y, x]] > 0 {
+                    mm_bgr[[y, x, 0]] = 255;
+                    mm_bgr[[y, x, 1]] = 240;
+                    mm_bgr[[y, x, 2]] = 0;
+                }
+            }
+        }
+
+        // Confirm legacy_annulus_or_orb_match on its own WOULD propose the >15w jump to ~1060.
+        let (lx_opt, ly_opt, lcorr, lmeth, _) = tracker.legacy_annulus_or_orb_match(
+            bgr_to_gray(mm_bgr.view()).unwrap().view(),
+            36,
+            1024.0,
+            1024.0,
+        );
+        assert_eq!(lmeth, "annulus_template");
+        assert!(lcorr >= 0.45, "expected annulus_template corr >= 0.45, got {lcorr:.3}");
+        assert!(
+            (lx_opt.unwrap() - 1024.0).hypot(ly_opt.unwrap() - 1024.0) > 15.0,
+            "expected >15w candidate jump from annulus_template"
+        );
+
+        // Step 6B must veto that jump because Sobel support at the jumped coordinate is < 0.30.
+        let pose = tracker
+            .step_array3(Some(mm_bgr.view()), Some(11.0), None)
+            .unwrap();
+        assert_ne!(pose.match_method, "annulus_template");
+        let dist = (pose.world_x.unwrap() - 1024.0).hypot(pose.world_y.unwrap() - 1024.0);
+        assert!(dist < 15.0, "expected position to remain near anchor (<15w), drifted {dist:.2}w");
+    }
+
+    #[test]
+    fn camera_rotated_since_keyframe_gates_cone_stationary_override() {
+        let mut gate = MinimapGate::default();
+        assert!(gate.camera_rotated_since_keyframe(180.0, 4.0));
+
+        let img = Array3::from_shape_fn((96, 96, 3), |(y, x, c)| {
+            let dx = x as f64 - 47.5;
+            let dy = y as f64 - 47.5;
+            let r = dx.hypot(dy);
+            if r < 38.0 {
+                (60 + ((x * 5 + y * 3 + c * 40) % 120)) as u8
+            } else if r < 42.5 {
+                210
+            } else {
+                10
+            }
+        });
+        assert!(gate.check_array3(Some(img.view()), false).valid);
+        gate.commit_keyframe_array3(img.view(), Some(180.0));
+        assert!(!gate.camera_rotated_since_keyframe(182.0, 4.0));
+        assert!(!gate.camera_rotated_since_keyframe(176.5, 4.0));
+        assert!(gate.camera_rotated_since_keyframe(184.0, 4.0));
+        assert!(gate.camera_rotated_since_keyframe(175.5, 4.0));
+
+        gate.commit_keyframe_array3(img.view(), Some(2.0));
+        assert!(!gate.camera_rotated_since_keyframe(359.0, 4.0));
+        assert!(gate.camera_rotated_since_keyframe(357.0, 4.0));
+
+        gate.reset_keyframe();
+        assert!(gate.camera_rotated_since_keyframe(182.0, 4.0));
+    }
+
+    #[test]
+    fn step5b_layer_probe_accelerates_underground_motion_fallback() {
+        // Normal underground tracking via SIFT or hd_sobel (`motion_fallback_frames == 0`)
+        // keeps the existing every-6-ticks probe cadence.
+        assert!(!HybridMinimapTracker::should_probe_candidate_layers_step5b(
+            true, 0, false, 0, 2, true, 0, 409,
+        ));
+        assert!(!HybridMinimapTracker::should_probe_candidate_layers_step5b(
+            true, 0, false, 0, 2, true, 0, 410,
+        ));
+        assert!(HybridMinimapTracker::should_probe_candidate_layers_step5b(
+            true, 0, false, 0, 2, true, 0, 408,
+        ));
+
+        // When both underground SIFT and Sobel fail (`motion_fallback_frames >= 2`),
+        // Step 5B accelerates to every 2 ticks while keeping odd ticks disabled.
+        assert!(!HybridMinimapTracker::should_probe_candidate_layers_step5b(
+            true, 0, false, 0, 2, true, 2, 409,
+        ));
+        assert!(HybridMinimapTracker::should_probe_candidate_layers_step5b(
+            true, 0, false, 0, 2, true, 2, 410,
+        ));
+
+        // Surface cadence stays unchanged even when `motion_fallback_frames >= 2`.
+        assert!(!HybridMinimapTracker::should_probe_candidate_layers_step5b(
+            true, 0, false, 0, 2, false, 2, 410,
+        ));
+        assert!(HybridMinimapTracker::should_probe_candidate_layers_step5b(
+            true, 0, false, 0, 2, false, 2, 408,
+        ));
+    }
+
+    #[test]
+    fn sobel96_stationary_holds_during_360_spin_and_bg_shift_and_breaks_on_walk() {
+        let sz = 218usize;
+        let c = (sz - 1) as f64 * 0.5;
+        let r_max = sz as f64 * 0.5;
+        let paint_mm = |shift_x: f64, shift_y: f64, bg_bias: f64, cone_deg: f64| -> Array2<u8> {
+            Array2::from_shape_fn((sz, sz), |(y, x)| {
+                let dx = x as f64 - c;
+                let dy = y as f64 - c;
+                let r_norm = dx.hypot(dy) / r_max;
+                if r_norm > 0.90 {
+                    return 30;
+                }
+                let tx = dx - shift_x;
+                let ty = dy - shift_y;
+                // Distinct crisp curved ridge + islands so Sobel edges are well-defined.
+                let ridge = (((tx + 22.0).hypot(ty - 14.0) - 42.0).abs() <= 4.0)
+                    || (((tx - 34.0).hypot(ty + 26.0) - 24.0).abs() <= 3.5)
+                    || (tx.abs() <= 3.5 && (-70.0..=55.0).contains(&ty));
+                let mut val = if ridge { 185.0 } else { 88.0 };
+                // Simulate semi-transparent 3D background drift during camera spin.
+                val = 0.72 * val + 0.28 * (bg_bias + 0.25 * tx - 0.18 * ty).clamp(0.0, 255.0);
+                // Overlay translucent camera view cone.
+                let ang = dx.atan2(-dy).to_degrees();
+                let d_ang = shortest_angle_delta(ang, cone_deg).abs();
+                if r_norm >= 0.16 && d_ang <= 46.0 {
+                    let a_rad = (0.42 - 0.45 * r_norm).clamp(0.0, 0.38);
+                    let taper = if d_ang <= 38.0 {
+                        1.0
+                    } else {
+                        (46.0 - d_ang) / 8.0
+                    };
+                    let a = (a_rad * taper).clamp(0.0, 0.42);
+                    val = (1.0 - a) * val + 255.0 * a;
+                }
+                val.round().clamp(0.0, 255.0) as u8
+            })
+        };
+
+        let mut gate = MinimapGate::default();
+        let kf_mm = paint_mm(0.0, 0.0, 60.0, 10.0);
+        gate.commit_keyframe_gray(kf_mm.view(), Some(10.0));
+        gate.commit_keyframe_sobel96_from_gray(kf_mm.view());
+
+        // Camera rotated 175 deg + 3D background brightened across whole disk, terrain stationary.
+        let spin_mm = paint_mm(0.0, 0.0, 185.0, 185.0);
+        let s96_spin = MinimapGate::compute_sobel96(spin_mm.view()).unwrap();
+        assert!(
+            gate.is_terrain_stationary_sobel96(&s96_spin, Some(185.0)),
+            "sobel96 stationary check must survive 360 camera spin and translucent bg shift"
+        );
+
+        // Actual movement of ~3px (~5w) must break stationary immediately.
+        let walk_mm = paint_mm(-3.0, -2.0, 60.0, 185.0);
+        let s96_walk = MinimapGate::compute_sobel96(walk_mm.view()).unwrap();
+        assert!(
+            !gate.is_terrain_stationary_sobel96(&s96_walk, Some(185.0)),
+            "sobel96 stationary check must reject real walking displacement"
+        );
+
+        // Flat featureless water/void must return false even with identical frames.
+        let flat = Array2::from_elem((sz, sz), 110u8);
+        let s96_flat = MinimapGate::compute_sobel96(flat.view()).unwrap();
+        gate.commit_keyframe_sobel96(s96_flat.clone());
+        assert!(!gate.is_terrain_stationary_sobel96(&s96_flat, Some(185.0)));
+    }
+
+    #[test]
+    fn sobel_boundary_rays_prefers_modest_gain_and_dampens_cone_contradicting_wrong_span() {
+        use crate::ops::morph::draw_filled_convex_poly_u8;
+        use crate::ops::Point2i;
+
+        let tmp = TempDirGuard::new("gh_mt_cone_contradict_span");
+        let mut surf_raster = Array2::from_elem((1024, 1024), 52u8);
+        // Build Map-36-style sparse terrain around pixel (512, 512) = world (1024, 1024):
+        // - Outside 335 deg cone: scale-ambiguous concentric south-east arcs at r = 27px (54w)
+        //   and r = 54px (108w) so a wrong 180w probe aligns with the shrunk outer arc when
+        //   FullSector50 masks the 335 deg cone.
+        // - Inside 335 deg cone ONLY at r = 56..68px (112..136w): a crisp north-west cliff wall,
+        //   completely absent at r = 28..34px (56..68w). BoundaryRaysOnly exposes that
+        //   contradiction on 180w and keeps 360w accurate.
+        for y in 420..604usize {
+            for x in 420..604usize {
+                let dx = x as f64 - 512.0;
+                let dy = y as f64 - 512.0;
+                let r = dx.hypot(dy);
+                let ang = dx.atan2(-dy).to_degrees().rem_euclid(360.0);
+                let se_arc_inner =
+                    (r - 27.0).abs() <= 2.2 && (115.0..=210.0).contains(&ang);
+                let se_arc_outer =
+                    (r - 54.0).abs() <= 4.0 && (115.0..=210.0).contains(&ang);
+                let nw_cliff = shortest_angle_delta(ang, 335.0).abs() <= 26.0
+                    && (56.0..=68.0).contains(&r);
+                let center_bridge = dx.abs() <= 3.5 && (-18.0..=30.0).contains(&dy);
+                if se_arc_inner || se_arc_outer || nw_cliff || center_bridge {
+                    surf_raster[[y, x]] = 188;
+                }
+            }
+        }
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            36,
+            Arc::new(TerrainRaster {
+                gray: surf_raster.clone(),
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.sift_min_inliers = 999; // Force SIFT miss cleanly.
+        cfg.enable_interframe_sobel = false;
+        cfg.enable_auto_layer = false;
+        cfg.city_span_world = 180.0;
+        cfg.open_world_span_world = 360.0;
+
+        let mut tracker = HybridMinimapTracker::new(cache, cfg).unwrap();
+        tracker
+            .set_map_m_anchor(36, 1024.0, 1024.0, false, None, "G", Some(10.0))
+            .unwrap();
+        tracker.span_confirmed = false;
+
+        // Capture a 360w contrast-inverted minimap shifted +4w E, -4w N = pixel (514, 510).
+        let (cx_px, cy_px) = (514usize, 510usize);
+        let patch_inv = Array2::from_shape_fn((180, 180), |(y, x)| {
+            255u8.saturating_sub(surf_raster[[cy_px - 90 + y, cx_px - 90 + x]])
+        });
+        let mm_sz = 218usize;
+        let mm_gray = resize_u8(patch_inv.view(), mm_sz, mm_sz, Interpolation::Linear).unwrap();
+        let mut mm_bgr = make_circular_minimap_from_gray(mm_gray.view());
+        // Add 335 deg translucent cone and center cyan player arrow.
+        let mc = (mm_sz - 1) as f64 * 0.5;
+        let r_max = mm_sz as f64 * 0.5;
+        for y in 0..mm_sz {
+            let dy = y as f64 - mc;
+            for x in 0..mm_sz {
+                let dx = x as f64 - mc;
+                let r_norm = dx.hypot(dy) / r_max;
+                if !(0.16..=0.88).contains(&r_norm) {
+                    continue;
+                }
+                let d_ang = shortest_angle_delta(dx.atan2(-dy).to_degrees(), 335.0).abs();
+                if d_ang <= 45.0 {
+                    let a_rad = (0.40 - 0.45 * r_norm).clamp(0.0, 0.36);
+                    let taper = if d_ang <= 38.0 {
+                        1.0
+                    } else {
+                        (45.0 - d_ang) / 7.0
+                    };
+                    let a = (a_rad * taper).clamp(0.0, 0.42);
+                    for ch in 0..3 {
+                        let v = mm_bgr[[y, x, ch]] as f64;
+                        mm_bgr[[y, x, ch]] =
+                            ((1.0 - a) * v + 255.0 * a).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        let su = mm_sz as f64 / 212.0;
+        let mut arrow_mask = Array2::<u8>::zeros((mm_sz, mm_sz));
+        let nose = Point2i {
+            x: (mm_sz as f64 * 0.5).round() as i32,
+            y: (mm_sz as f64 * 0.5 - 13.0 * su).round() as i32,
+        };
+        let w_left = Point2i {
+            x: (mm_sz as f64 * 0.5 - 8.5 * su).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 9.0 * su).round() as i32,
+        };
+        let notch = Point2i {
+            x: (mm_sz as f64 * 0.5).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 4.0 * su).round() as i32,
+        };
+        let w_right = Point2i {
+            x: (mm_sz as f64 * 0.5 + 8.5 * su).round() as i32,
+            y: (mm_sz as f64 * 0.5 + 9.0 * su).round() as i32,
+        };
+        draw_filled_convex_poly_u8(&mut arrow_mask, &[nose, w_left, notch], 255);
+        draw_filled_convex_poly_u8(&mut arrow_mask, &[nose, notch, w_right], 255);
+        for y in 0..mm_sz {
+            for x in 0..mm_sz {
+                if arrow_mask[[y, x]] > 0 {
+                    mm_bgr[[y, x, 0]] = 255;
+                    mm_bgr[[y, x, 1]] = 240;
+                    mm_bgr[[y, x, 2]] = 0;
+                }
+            }
+        }
+
+        let mm_g = bgr_to_gray(mm_bgr.view()).unwrap();
+        let c_idx = tracker
+            .get_or_build_ref_cell(36, 1024.0, 1024.0, false, None, -1)
+            .unwrap();
+        let (_, _, sc_180) = tracker
+            .match_sobel_fast_clean(
+                mm_g.view(),
+                Some(mm_bgr.view()),
+                false,
+                c_idx,
+                1024.0,
+                1024.0,
+                180.0,
+                42.0,
+                0.0,
+                Some(335.0),
+            )
+            .unwrap();
+        let (wx_360, wy_360, sc_360) = tracker
+            .match_sobel_fast_clean(
+                mm_g.view(),
+                Some(mm_bgr.view()),
+                false,
+                c_idx,
+                1024.0,
+                1024.0,
+                360.0,
+                42.0,
+                0.0,
+                Some(335.0),
+            )
+            .unwrap();
+        assert!(
+            sc_360 > sc_180,
+            "expected true 360w match ({sc_360:.3}) to beat cone-contradicting 180w ({sc_180:.3})"
+        );
+        let err = (wx_360 - 1028.0).hypot(wy_360 - 1020.0);
+        assert!(err <= 4.0, "expected <=4.0w error at true 360w, got {err:.2}w");
+    }
+
+    #[test]
+    fn cyan_arrow_rescue_preserves_stationary_keyframes_across_low_border_coherence() {
+        use crate::ops::morph::draw_filled_convex_poly_u8;
+        use crate::ops::Point2i;
+
+        let mut surf_raster = Array2::from_elem((1024, 1024), 130u8);
+        for y in 420..604usize {
+            for x in 420..604usize {
+                let dx = x as f64 - 512.0;
+                let dy = y as f64 - 512.0;
+                let r = dx.hypot(dy);
+                let cliff = ((dx + 18.0).hypot(dy - 12.0) - 34.0).abs() <= 3.5
+                    || ((dx - 26.0).hypot(dy + 20.0) - 22.0).abs() <= 3.0
+                    || (dx.abs() <= 3.5 && (-48.0..=48.0).contains(&dy));
+                if cliff {
+                    surf_raster[[y, x]] = 215;
+                } else if r < 58.0 && ((x + y) % 19 < 5) {
+                    surf_raster[[y, x]] = 50;
+                }
+            }
+        }
+
+        let mm_sz = 218usize;
+        let mc = (mm_sz - 1) as f64 * 0.5;
+        let r_max = mm_sz as f64 * 0.5;
+        let su = mm_sz as f64 / 212.0;
+        let build_mm = |cx_px: usize, cy_px: usize, cone_deg: f64, low_coherence_rim: bool| -> Array3<u8> {
+            let patch_inv = Array2::from_shape_fn((180, 180), |(y, x)| {
+                255u8.saturating_sub(surf_raster[[cy_px - 90 + y, cx_px - 90 + x]])
+            });
+            let mm_gray = resize_u8(patch_inv.view(), mm_sz, mm_sz, Interpolation::Linear).unwrap();
+            let mut mm_bgr = make_circular_minimap_from_gray(mm_gray.view());
+            for y in 0..mm_sz {
+                let dy = y as f64 - mc;
+                for x in 0..mm_sz {
+                    let dx = x as f64 - mc;
+                    let r_norm = dx.hypot(dy) / r_max;
+                    if low_coherence_rim && r_norm > 0.855 {
+                        // Neutral mid-gray bleed matching outer terrain luminance collapses
+                        // radial circular_border_coherence below gate threshold (< 0.22).
+                        mm_bgr[[y, x, 0]] = 125;
+                        mm_bgr[[y, x, 1]] = 125;
+                        mm_bgr[[y, x, 2]] = 125;
+                        continue;
+                    }
+                    if !(0.16..=0.85).contains(&r_norm) {
+                        continue;
+                    }
+                    let d_ang = shortest_angle_delta(dx.atan2(-dy).to_degrees(), cone_deg).abs();
+                    if d_ang <= 45.0 {
+                        let a_rad = (0.40 - 0.44 * r_norm).clamp(0.0, 0.36);
+                        let taper = if d_ang <= 38.0 { 1.0 } else { (45.0 - d_ang) / 7.0 };
+                        let a = (a_rad * taper).clamp(0.0, 0.42);
+                        for ch in 0..3 {
+                            let v = mm_bgr[[y, x, ch]] as f64;
+                            mm_bgr[[y, x, ch]] =
+                                ((1.0 - a) * v + 255.0 * a).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            let mut arrow_mask = Array2::<u8>::zeros((mm_sz, mm_sz));
+            let nose = Point2i {
+                x: (mm_sz as f64 * 0.5).round() as i32,
+                y: (mm_sz as f64 * 0.5 - 13.0 * su).round() as i32,
+            };
+            let w_left = Point2i {
+                x: (mm_sz as f64 * 0.5 - 8.5 * su).round() as i32,
+                y: (mm_sz as f64 * 0.5 + 9.0 * su).round() as i32,
+            };
+            let notch = Point2i {
+                x: (mm_sz as f64 * 0.5).round() as i32,
+                y: (mm_sz as f64 * 0.5 + 4.0 * su).round() as i32,
+            };
+            let w_right = Point2i {
+                x: (mm_sz as f64 * 0.5 + 8.5 * su).round() as i32,
+                y: (mm_sz as f64 * 0.5 + 9.0 * su).round() as i32,
+            };
+            draw_filled_convex_poly_u8(&mut arrow_mask, &[nose, w_left, notch], 255);
+            draw_filled_convex_poly_u8(&mut arrow_mask, &[nose, notch, w_right], 255);
+            for y in 0..mm_sz {
+                for x in 0..mm_sz {
+                    if arrow_mask[[y, x]] > 0 {
+                        mm_bgr[[y, x, 0]] = 255;
+                        mm_bgr[[y, x, 1]] = 240;
+                        mm_bgr[[y, x, 2]] = 0;
+                    }
+                }
+            }
+            mm_bgr
+        };
+
+        let mm_valid = build_mm(512, 512, 0.0, false);
+        let mm_low_coh = build_mm(512, 512, 140.0, true);
+        let mm_walk_low_coh = build_mm(516, 516, 140.0, true);
+
+        // Part A: MinimapGate preserves stationary keyframes when update_keyframe == false
+        // across no_circular_minimap_border, while update_keyframe == true and flashes still reset.
+        let mut gate = MinimapGate::new(12.0, 1.5, 0.22, true);
+        gate.commit_keyframe_array3(mm_valid.view(), Some(0.0));
+        let g_valid = bgr_to_gray(mm_valid.view()).unwrap();
+        gate.commit_keyframe_sobel96_from_gray(g_valid.view());
+
+        let (stateless_ok, stateless_coh) = gate.check_border_stateless(mm_low_coh.view());
+        assert!(
+            !stateless_ok && stateless_coh < 0.22,
+            "synthetic low-coherence frame must fall below 0.22 border coherence (got {stateless_coh:.3})"
+        );
+        let rescue_arr = extract_player_arrow_360(mm_low_coh.view());
+        assert!(
+            rescue_arr.heading_deg.is_some() && rescue_arr.confidence >= 0.55,
+            "synthetic arrow must qualify for cyan-arrow rescue (conf={:.3})",
+            rescue_arr.confidence
+        );
+
+        let r_peek = gate.check_array3(Some(mm_low_coh.view()), false);
+        assert!(!r_peek.valid);
+        assert_eq!(r_peek.reason.as_deref(), Some("no_circular_minimap_border"));
+        assert!(
+            gate.keyframe_sobel96.is_some(),
+            "update_keyframe == false must preserve keyframe_sobel96 for cyan-arrow rescue"
+        );
+        let g_low = bgr_to_gray(mm_low_coh.view()).unwrap();
+        let s96_low = MinimapGate::compute_sobel96(g_low.view()).unwrap();
+        assert!(
+            gate.is_terrain_stationary_sobel96(&s96_low, Some(140.0)),
+            "preserved keyframe_sobel96 must confirm stationary terrain on rotated low-coherence frame"
+        );
+
+        let r_kf = gate.check_array3(Some(mm_low_coh.view()), true);
+        assert!(!r_kf.valid);
+        assert_eq!(r_kf.reason.as_deref(), Some("no_circular_minimap_border"));
+        assert!(
+            gate.keyframe_sobel96.is_none(),
+            "update_keyframe == true must reset keyframes on no_circular_minimap_border"
+        );
+
+        gate.commit_keyframe_sobel96_from_gray(g_valid.view());
+        let blank = Array3::<u8>::zeros((mm_sz, mm_sz, 3));
+        let r_blank = gate.check_array3(Some(blank.view()), false);
+        assert_eq!(r_blank.reason.as_deref(), Some("blank_or_flash_frame"));
+        assert!(gate.keyframe_sobel96.is_none());
+
+        // Part B: Full tracker step_core keeps stationary_skip (0.0w drift) on low-coherence
+        // spin frame via cyan-arrow rescue, and breaks stationary when terrain actually shifts.
+        let tmp = TempDirGuard::new("gh_mt_cyan_rescue_sobel96");
+        let mut terrain = BTreeMap::new();
+        terrain.insert(
+            36,
+            Arc::new(TerrainRaster {
+                gray: surf_raster,
+                meta: [0.0, 0.0, -1.0, 0.0, 0.0],
+            }),
+        );
+        let cache = Arc::new(
+            LruTerrainTileCache::from_config(TileCacheConfig {
+                max_tiles: 16,
+                tile_size: 256,
+                npz_path: None,
+                use_default_npz: false,
+                disk_cache_dir: Some(tmp.0.join("tiles")),
+                terrain_data: terrain,
+                tile_provider: None,
+                async_fetch: false,
+            })
+            .unwrap(),
+        );
+        let mut cfg = MinimapTrackerConfig::production_defaults();
+        cfg.sift_min_inliers = 999;
+        cfg.enable_auto_layer = false;
+        cfg.city_span_world = 360.0;
+        cfg.open_world_span_world = 360.0;
+
+        let mut tracker = HybridMinimapTracker::new(cache, cfg).unwrap();
+        tracker
+            .set_map_m_anchor(36, 1024.0, 1024.0, false, None, "G", Some(10.0))
+            .unwrap();
+
+        let pose1 = tracker
+            .step_array3(Some(mm_valid.view()), Some(11.0), None)
+            .unwrap();
+        assert_eq!(pose1.state, TrackerState::Tracking);
+        let pose1_settled = tracker
+            .step_array3(Some(mm_valid.view()), Some(11.1), None)
+            .unwrap();
+        assert_eq!(pose1_settled.match_method, "stationary_skip");
+        let (x_settled, y_settled) = (
+            pose1_settled.world_x.unwrap(),
+            pose1_settled.world_y.unwrap(),
+        );
+
+        assert!(!tracker.gate.check_border_stateless(mm_low_coh.view()).0);
+        let pose2 = tracker
+            .step_array3(Some(mm_low_coh.view()), Some(11.2), None)
+            .unwrap();
+        assert_eq!(
+            pose2.match_method, "stationary_skip",
+            "rotated stationary minimap rescued from no_circular_minimap_border must stay stationary_skip"
+        );
+        assert_eq!(pose2.world_x, Some(x_settled));
+        assert_eq!(pose2.world_y, Some(y_settled));
+
+        let pose3 = tracker
+            .step_array3(Some(mm_walk_low_coh.view()), Some(11.3), None)
+            .unwrap();
+        assert_ne!(
+            pose3.match_method, "stationary_skip",
+            "real 4px terrain displacement under low border coherence must break stationary_skip"
+        );
     }
 }

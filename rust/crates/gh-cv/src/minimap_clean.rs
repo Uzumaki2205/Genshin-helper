@@ -66,6 +66,18 @@ pub fn compute_minimap_icon_mask_with_white(
     target_sz: usize,
     include_white: bool,
 ) -> Array2<u8> {
+    compute_minimap_icon_mask_with_halo(bgr, target_sz, include_white, false)
+}
+
+/// Variant of [`compute_minimap_icon_mask_with_white`] that optionally expands halos around
+/// compact cyan/blue UI icons (waypoints, statues, domains, quest diamonds) that border bright
+/// white outlines, without masking large blue water/ice or standalone white snow terrain.
+pub fn compute_minimap_icon_mask_with_halo(
+    bgr: ArrayView3<'_, u8>,
+    target_sz: usize,
+    include_white: bool,
+    expand_compact_icon_halos: bool,
+) -> Array2<u8> {
     if target_sz == 0 || bgr.dim().2 < 3 || bgr.is_empty() {
         return Array2::from_elem((target_sz, target_sz), 255u8);
     }
@@ -117,6 +129,170 @@ pub fn compute_minimap_icon_mask_with_white(
             }
         }
     }
+
+    if expand_compact_icon_halos && target_sz >= 24 {
+        let n_px = target_sz * target_sz;
+        let cx = (target_sz - 1) as f64 * 0.5;
+        let r_max = target_sz as f64 * 0.5;
+        let mut seeds = vec![0u8; n_px];
+        let mut white_px = vec![0u8; n_px];
+
+        for y in 0..target_sz {
+            let dy = y as f64 - cx;
+            for x in 0..target_sz {
+                let b = src[[y, x, 0]];
+                let g = src[[y, x, 1]];
+                let r = src[[y, x, 2]];
+                let cmax = b.max(g).max(r);
+                let cmin = b.min(g).min(r);
+                let idx = y * target_sz + x;
+                if cmax >= 215 && (cmax - cmin) <= 45 {
+                    white_px[idx] = 1;
+                }
+                let r_norm = (x as f64 - cx).hypot(dy) / r_max;
+                if r_norm >= 0.18 {
+                    let is_cyan_seed =
+                        b >= 175 && g >= 175 && r <= 125 && b.max(g).saturating_sub(r) >= 75;
+                    let is_blue_quest =
+                        b >= 185 && r <= 135 && g <= 210 && b.saturating_sub(r) >= 70;
+                    if is_cyan_seed || is_blue_quest {
+                        seeds[idx] = 1;
+                    }
+                }
+            }
+        }
+
+        // Separable Chebyshev dilation of bright-white icon outlines.
+        let nw_r = ((target_sz as f64 * 0.025).round() as usize).max(2);
+        let mut horiz = vec![0u8; n_px];
+        let mut prefix = vec![0u32; target_sz + 1];
+        for y in 0..target_sz {
+            let row_off = y * target_sz;
+            let mut acc = 0u32;
+            prefix[0] = 0;
+            for x in 0..target_sz {
+                acc += white_px[row_off + x] as u32;
+                prefix[x + 1] = acc;
+            }
+            for x in 0..target_sz {
+                let x0 = x.saturating_sub(nw_r);
+                let x1 = (x + nw_r + 1).min(target_sz);
+                if prefix[x1] > prefix[x0] {
+                    horiz[row_off + x] = 1;
+                }
+            }
+        }
+        let mut near_white = vec![0u8; n_px];
+        for x in 0..target_sz {
+            let mut acc = 0u32;
+            prefix[0] = 0;
+            for y in 0..target_sz {
+                acc += horiz[y * target_sz + x] as u32;
+                prefix[y + 1] = acc;
+            }
+            for y in 0..target_sz {
+                let y0 = y.saturating_sub(nw_r);
+                let y1 = (y + nw_r + 1).min(target_sz);
+                if prefix[y1] > prefix[y0] {
+                    near_white[y * target_sz + x] = 1;
+                }
+            }
+        }
+
+        // 8-connected component BFS keeping only compact UI icons bordered by white.
+        let max_dim = ((target_sz as f64 * 0.12).round() as usize).max(4);
+        let max_area = (((n_px as f64) * 0.008).round() as usize).max(8);
+        let mut visited = vec![false; n_px];
+        let mut queue: Vec<usize> = Vec::new();
+        let mut comp_pts: Vec<(usize, usize)> = Vec::new();
+        let mut kept_pts: Vec<(usize, usize)> = Vec::new();
+
+        for start_y in 0..target_sz {
+            for start_x in 0..target_sz {
+                let start_idx = start_y * target_sz + start_x;
+                if seeds[start_idx] == 0 || visited[start_idx] {
+                    continue;
+                }
+                visited[start_idx] = true;
+                queue.clear();
+                comp_pts.clear();
+                queue.push(start_idx);
+
+                let mut min_x = start_x;
+                let mut max_x = start_x;
+                let mut min_y = start_y;
+                let mut max_y = start_y;
+                let mut touches_white = false;
+
+                let mut head = 0usize;
+                while head < queue.len() {
+                    let cur = queue[head];
+                    head += 1;
+                    let cy = cur / target_sz;
+                    let cx_p = cur % target_sz;
+                    comp_pts.push((cy, cx_p));
+                    min_x = min_x.min(cx_p);
+                    max_x = max_x.max(cx_p);
+                    min_y = min_y.min(cy);
+                    max_y = max_y.max(cy);
+                    if near_white[cur] != 0 {
+                        touches_white = true;
+                    }
+
+                    for dy in -1isize..=1 {
+                        let ny = cy as isize + dy;
+                        if ny < 0 || ny >= target_sz as isize {
+                            continue;
+                        }
+                        for dx in -1isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = cx_p as isize + dx;
+                            if nx < 0 || nx >= target_sz as isize {
+                                continue;
+                            }
+                            let nidx = ny as usize * target_sz + nx as usize;
+                            if seeds[nidx] != 0 && !visited[nidx] {
+                                visited[nidx] = true;
+                                queue.push(nidx);
+                            }
+                        }
+                    }
+                }
+
+                let bw = max_x - min_x + 1;
+                let bh = max_y - min_y + 1;
+                let area = comp_pts.len();
+                if bw <= max_dim && bh <= max_dim && area <= max_area && touches_white {
+                    kept_pts.extend_from_slice(&comp_pts);
+                }
+            }
+        }
+
+        if !kept_pts.is_empty() {
+            let rad = ((target_sz as f64 * 0.042).round() as isize).max(2);
+            let rad_sq = rad * rad;
+            for (py, px) in kept_pts {
+                for dy in -rad..=rad {
+                    let ny = py as isize + dy;
+                    if ny < 0 || ny >= target_sz as isize {
+                        continue;
+                    }
+                    for dx in -rad..=rad {
+                        if dx * dx + dy * dy > rad_sq {
+                            continue;
+                        }
+                        let nx = px as isize + dx;
+                        if nx >= 0 && nx < target_sz as isize {
+                            out[[ny as usize, nx as usize]] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -329,5 +505,72 @@ mod tests {
         assert!(hit_frac > 0.9, "hit_frac={hit_frac}");
         assert_eq!(cave_m[[50, 50]], 255);
         assert_eq!(cave_m[[10, 50]], 0, "outside cave ring must be masked");
+    }
+
+    #[test]
+    fn compact_icon_halo_masks_waypoint_teardrop_without_masking_ocean_or_snow() {
+        let sz = 182usize;
+        let mut bgr = Array3::from_elem((sz, sz, 3), 85u8);
+
+        // (a) Cyan core + white teardrop waypoint near (45, 45)
+        for y in 39..=51usize {
+            for x in 41..=49usize {
+                bgr[[y, x, 0]] = 232;
+                bgr[[y, x, 1]] = 235;
+                bgr[[y, x, 2]] = 238;
+            }
+        }
+        for y in 44..=46usize {
+            for x in 44..=46usize {
+                bgr[[y, x, 0]] = 240;
+                bgr[[y, x, 1]] = 220;
+                bgr[[y, x, 2]] = 50;
+            }
+        }
+
+        // (b) Blue quest diamond with white border near (135, 45)
+        for y in 40..=50usize {
+            for x in 130..=140usize {
+                let d = (x as isize - 135).abs() + (y as isize - 45).abs();
+                if (3..=5).contains(&d) {
+                    bgr[[y, x, 0]] = 235;
+                    bgr[[y, x, 1]] = 235;
+                    bgr[[y, x, 2]] = 238;
+                } else if d <= 2 {
+                    bgr[[y, x, 0]] = 225;
+                    bgr[[y, x, 1]] = 165;
+                    bgr[[y, x, 2]] = 70;
+                }
+            }
+        }
+
+        // (c) Large blue ocean patch (x in 20..160, y in 120..170)
+        for y in 120..170usize {
+            for x in 20..160usize {
+                bgr[[y, x, 0]] = 195;
+                bgr[[y, x, 1]] = 160;
+                bgr[[y, x, 2]] = 80;
+            }
+        }
+
+        // (d) Large white snow/marble patch (x in 115..165, y in 70..115)
+        for y in 70..115usize {
+            for x in 115..165usize {
+                bgr[[y, x, 0]] = 235;
+                bgr[[y, x, 1]] = 235;
+                bgr[[y, x, 2]] = 235;
+            }
+        }
+
+        let mask = compute_minimap_icon_mask_with_halo(bgr.view(), sz, false, true);
+        // Teardrop white body/halo around waypoint & quest diamond must be masked (0)
+        assert_eq!(mask[[45, 45]], 0);
+        assert_eq!(mask[[40, 45]], 0);
+        assert_eq!(mask[[50, 45]], 0);
+        assert_eq!(mask[[45, 135]], 0);
+        assert_eq!(mask[[41, 135]], 0);
+        // Ocean and snow centers must remain unmasked (255)
+        assert_eq!(mask[[145, 90]], 255);
+        assert_eq!(mask[[92, 140]], 255);
     }
 }
