@@ -1,0 +1,71 @@
+name: "✨ Feature Request (English)"
+description: "Suggest a new capability or UX improvement in English"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 📖 Already Built? Check the Illustrated Guide first
+        [Overview](https://tuanminh26596.github.io/Genshin-helper/?lang=en) · [HUD & Live Radar](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hud-radar) · [Underground](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-underground) · [Routes](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-routes) · [Cross-Map Sync](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-crossmap) · [All 14 Hotkeys & Gamepad](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hotkeys) · [LAN Mobile Map](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-lan-mobile)
+
+        - **Drag / Resize Radar & Mini-HUD:** press **`Alt+F7`**, drag or resize edges/corners, press **`Alt+F7`** again to save.
+        - **Toggle / Zoom Radar:** press **``Alt+` ``** to show/hide · hover & scroll **mouse wheel** to zoom (`+2.8`).
+        - **Photo Guide Cards & Rebinding:** **`Alt+H`** / **`Alt+N`** for tips · **`Alt+X`** toggle HUD · customize keyboard/gamepad in **Popup → Hotkeys**.
+        - **Underground Lock, Routes & 6-Way Sync:** **`Shift + Right-Click`** on Web Map to lock `B1/B2` · **Popup → Tools** for Routes, 6-Way Sync (HoYoLAB / AppSample / Kongying), and LAN Companion.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Feature Area"
+      options:
+        - "Live Radar / Mini-HUD / Guide Cards"
+        - "Minimap Tracking / Auto-Sync / HDR"
+        - "Underground / Floor Detection"
+        - "M-Map Farming Routes"
+        - "Browser Extension / Cross-Map Sync (HoYoLAB / AppSample / Kongying)"
+        - "Hotkeys / Gamepad"
+        - "LAN Companion (Mobile)"
+        - "Installer / Auto-Updater"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "Problem Statement"
+      description: "Describe the workflow friction or missing capability you want to solve."
+      placeholder: "What friction or gap are you running into?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: "Proposed Solution"
+      description: "Describe how you envision this feature working."
+      placeholder: "How should this work?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "Alternatives or Mockups (Optional)"
+      placeholder: "Any workarounds, reference tools, or screenshots/mockups..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight_checks
+    attributes:
+      label: "Required Checklist"
+      description: "Please confirm all 3 items before submitting (Genshin-Helper stays strictly 100% passive Computer Vision)."
+      options:
+        - label: "I checked the [Illustrated Guide](https://tuanminh26596.github.io/Genshin-helper/?lang=en) and confirmed this feature is not already built."
+          required: true
+        - label: "I searched [existing issues](https://github.com/tuanminh26596/Genshin-helper/issues?q=is%3Aissue) to avoid duplicates."
+          required: true
+        - label: "Passive CV check: this does NOT require reading/writing game memory, DLL injection, or synthetic input (`SendInput`)."
+          required: true

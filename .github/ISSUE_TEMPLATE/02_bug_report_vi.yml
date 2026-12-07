@@ -1,0 +1,108 @@
+name: "🐛 Báo lỗi (Tiếng Việt)"
+description: "Báo lỗi đồng bộ map, Mini-HUD, Live Radar, extension hoặc crash bằng Tiếng Việt"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 📖 Xem Trang Bách Khoa trước khi báo lỗi
+        [Trang Bách Khoa](https://tuanminh26596.github.io/Genshin-helper/?lang=vi) · [Cài đặt & Quyền](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-install) · [HUD & Live Radar (`Alt+F7` / ``Alt+` ``)](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hud-radar) · [Cách lấy gói `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-bug-report) · [Discord `#support-and-bugs`](https://discord.gg/DdA4qyvqH3)
+
+        > **Kiểm tra nhanh:** Để game ở chế độ **Không viền (Borderless)** hoặc **Cửa sổ (Windowed)** (không dùng Toàn màn hình độc quyền; hỗ trợ Windows HDR 10-bit). Khi vừa lệch vị trí hoặc sai tầng ngầm, **đứng yên trong game** và nhấn **`Alt+F12`** ngay trước khi Alt+Tab ra ngoài.
+
+  - type: input
+    id: version
+    attributes:
+      label: "Phiên bản Genshin-Helper"
+      description: "Phiên bản hiển thị trong Extension Popup hoặc bộ cài Setup (ghi rõ bản cài Setup EXE hay build từ mã nguồn)."
+      placeholder: "VD: v5.9.0 (Setup EXE)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Khu vực gặp lỗi"
+      description: "Chọn phần tính năng gần nhất với lỗi bạn gặp."
+      options:
+        - "Minimap / Lệch vị trí / Tự đồng bộ"
+        - "Live Radar / Mini-HUD / Thẻ ảnh hướng dẫn"
+        - "Tầng ngầm / Nhận diện tầng hang"
+        - "Tuyến farm trên bản đồ M (Routes)"
+        - "Browser Extension / Đồng bộ 6 chiều (HoYoLAB / AppSample / Kongying)"
+        - "Phím tắt / Tay cầm (Gamepad)"
+        - "HDR / Chụp màn hình / Màn hình đen"
+        - "LAN Companion (Bản đồ điện thoại)"
+        - "Cài đặt / Tự cập nhật / Crash"
+        - "Khác"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: display_mode
+    attributes:
+      label: "Chế độ hiển thị game & HDR"
+      options:
+        - "Không viền (Borderless Windowed) — SDR"
+        - "Không viền (Borderless Windowed) — Windows HDR / Auto-HDR"
+        - "Cửa sổ (Windowed) — SDR"
+        - "Cửa sổ (Windowed) — Windows HDR / Auto-HDR"
+        - "Toàn màn hình độc quyền (Exclusive Fullscreen)"
+        - "Không rõ"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: "Thông tin máy & game"
+      description: "Điền các mục liên quan (Windows, tỷ lệ DPI, độ phân giải, trình duyệt, chế độ minimap)."
+      placeholder: |
+        - Windows & tỷ lệ DPI: VD Windows 11 24H2, 100% / 125%
+        - Độ phân giải & tỷ lệ màn hình: VD 1920x1080 (16:9) / 2560x1440 / 2560x1080 (21:9)
+        - Trình duyệt & cách cài Extension: VD Chrome / Edge / Brave / Firefox (Setup hay Load Unpacked)
+        - Thiết bị & Chế độ Minimap: Bàn phím hay Tay cầm · Khóa hướng Bắc hay Xoay theo góc nhìn
+        - Chạy quyền Admin / Scheduled Task của bộ cài: Có / Không
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary_and_steps
+    attributes:
+      label: "Mô tả lỗi & Các bước tái hiện"
+      description: "Mô tả rõ lỗi gặp phải và các bước làm lại lỗi."
+      placeholder: |
+        1. Mở ...
+        2. Nhấn / thao tác ...
+        3. Hiện tượng xảy ra ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: "Hành vi mong đợi (Tùy chọn)"
+      placeholder: "Bạn mong đợi app hoạt động như thế nào..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "Gói chẩn đoán (Alt+F12), log hoặc ảnh chụp màn hình"
+      description: "Kéo thả file .zip từ Alt+F12 / nút 'Báo lỗi' trong Popup (góc UID tự động che mờ), 03_report.json, hoặc ảnh vào đây — hoặc kéo .zip vào Discord #support-and-bugs để được hỗ trợ nhanh hơn."
+      placeholder: "Kéo thả file/ảnh vào đây, hoặc dán thông báo lỗi liên quan..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight_checks
+    attributes:
+      label: "Xác nhận bắt buộc"
+      description: "Vui lòng xác nhận đủ 2 mục trước khi gửi."
+      options:
+        - label: "Tôi đã xem [Trang Bách Khoa & Hướng dẫn báo lỗi](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-lan-diag) và tìm trong [danh sách issue hiện có](https://github.com/tuanminh26596/Genshin-helper/issues?q=is%3Aissue)."
+          required: true
+        - label: "Kiểm tra riêng tư: Tôi KHÔNG đính kèm cookie HoYoLAB (`ltoken_v2`, `cookie_token`), token tài khoản hay ảnh lộ UID chưa che."
+          required: true

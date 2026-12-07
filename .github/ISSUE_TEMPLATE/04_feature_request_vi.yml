@@ -1,0 +1,71 @@
+name: "✨ Đề xuất tính năng (Tiếng Việt)"
+description: "Đề xuất tính năng mới hoặc cải tiến trải nghiệm cho Genshin-Helper bằng Tiếng Việt"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 📖 Kiểm tra nhanh các tính năng đã có sẵn trong Trang Bách Khoa
+        [Tổng quan](https://tuanminh26596.github.io/Genshin-helper/?lang=vi) · [HUD & Live Radar](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hud-radar) · [Tầng ngầm](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-underground) · [Tuyến đường](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-routes) · [Đồng bộ 6 chiều](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-crossmap) · [14 Phím tắt & Tay cầm](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-hotkeys) · [Bản đồ điện thoại LAN](https://tuanminh26596.github.io/Genshin-helper/?lang=vi#sec-lan-mobile)
+
+        - **Kéo thả / Đổi kích thước Radar & Mini-HUD:** nhấn **`Alt+F7`**, kéo di chuyển hoặc kéo viền/góc để phóng to/thu nhỏ, nhấn **`Alt+F7`** lần nữa để lưu.
+        - **Bật/Tắt & Zoom Radar:** nhấn **``Alt+` ``** để ẩn/hiện · rê chuột lên Radar và **cuộn con lăn** để phóng to (`+2.8`).
+        - **Ảnh gợi ý & Đổi phím tắt:** **`Alt+H`** / **`Alt+N`** xem ảnh gợi ý · **`Alt+X`** ẩn/hiện HUD · đổi phím/tay cầm trong **Popup → Phím tắt**.
+        - **Khóa tầng ngầm, Tuyến farm & Đồng bộ 6 chiều:** **`Shift + Chuột phải`** trên Web Map để khóa tầng `B1/B2` · **Popup → Công cụ** để nạp tuyến farm, đồng bộ 6 chiều (HoYoLAB / AppSample / Kongying) và mở LAN Companion.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Khu vực tính năng"
+      options:
+        - "Live Radar / Mini-HUD / Thẻ ảnh hướng dẫn"
+        - "Minimap / Tự đồng bộ / HDR"
+        - "Tầng ngầm / Nhận diện tầng hang"
+        - "Tuyến farm trên bản đồ M (Routes)"
+        - "Browser Extension / Đồng bộ 6 chiều (HoYoLAB / AppSample / Kongying)"
+        - "Phím tắt / Tay cầm (Gamepad)"
+        - "LAN Companion (Bản đồ điện thoại)"
+        - "Cài đặt / Tự cập nhật"
+        - "Khác"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "Vấn đề bạn muốn giải quyết"
+      description: "Mô tả điểm bất tiện hiện tại hoặc tính năng còn thiếu."
+      placeholder: "Bạn đang gặp bất tiện gì khi sử dụng?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: "Giải pháp đề xuất"
+      description: "Mô tả cách bạn mong muốn tính năng này hoạt động."
+      placeholder: "Tính năng này nên hoạt động như thế nào?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "Giải pháp thay thế hoặc ảnh minh họa (Tùy chọn)"
+      placeholder: "Các cách tạm thời hiện có, công cụ tham khảo hoặc ảnh/mockup..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight_checks
+    attributes:
+      label: "Xác nhận bắt buộc"
+      description: "Vui lòng xác nhận đủ 3 mục trước khi gửi (Genshin-Helper luôn giữ 100% Computer Vision thụ động)."
+      options:
+        - label: "Tôi đã kiểm tra [Trang Bách Khoa](https://tuanminh26596.github.io/Genshin-helper/?lang=vi) và xác nhận tính năng này chưa có sẵn."
+          required: true
+        - label: "Tôi đã tìm trong [danh sách issue hiện có](https://github.com/tuanminh26596/Genshin-helper/issues?q=is%3Aissue) để tránh trùng lặp."
+          required: true
+        - label: "Cam kết CV thụ động: không yêu cầu đọc/ghi RAM game, inject DLL hay gửi phím/chuột ảo (`SendInput`)."
+          required: true

@@ -1578,11 +1578,33 @@
       viDefaults[k] = el.getAttribute('placeholder') || '';
     });
 
+    function detectBrowserLang() {
+      const langs = (Array.isArray(navigator.languages) && navigator.languages.length)
+        ? navigator.languages
+        : [navigator.language || navigator.userLanguage || ''];
+      for (const raw of langs) {
+        const l = String(raw || '').toLowerCase();
+        if (l === 'vi' || l.startsWith('vi-')) return 'vi';
+        if (l === 'en' || l.startsWith('en-')) return 'en';
+      }
+      return 'en';
+    }
+
+    function readSavedLang() {
+      try {
+        const v = localStorage.getItem('gh_wiki_lang');
+        return (v === 'en' || v === 'vi') ? v : '';
+      } catch (e) {
+        return '';
+      }
+    }
+
     const params = new URLSearchParams(window.location.search);
     const qLang = (params.get('lang') || '').toLowerCase();
+    const savedLang = readSavedLang();
     let curLang = (qLang === 'en' || qLang === 'vi')
       ? qLang
-      : ((localStorage.getItem('gh_wiki_lang') === 'en') ? 'en' : 'vi');
+      : (savedLang || detectBrowserLang());
 
     function syncVideoToggleText(video) {
       const player = video.closest('.media-player');
@@ -1625,9 +1647,11 @@
       } catch (e) {}
     }
 
-    function setLang(next) {
+    function setLang(next, persist = true) {
       curLang = next === 'en' ? 'en' : 'vi';
-      localStorage.setItem('gh_wiki_lang', curLang);
+      if (persist) {
+        try { localStorage.setItem('gh_wiki_lang', curLang); } catch (e) {}
+      }
       document.documentElement.lang = curLang;
       document.getElementById('lang-vi').classList.toggle('is-active', curLang === 'vi');
       document.getElementById('lang-en').classList.toggle('is-active', curLang === 'en');
@@ -1838,7 +1862,7 @@
         document.getElementById('live-text').textContent = curLang === 'en' ? I18N.en['live.offline'] : 'Chưa bật App';
       });
 
-    setLang(curLang);
+    setLang(curLang, false);
     if (window.location.hash) {
       jumpToHash(window.location.hash, false);
       setTimeout(() => jumpToHash(window.location.hash, false), 120);

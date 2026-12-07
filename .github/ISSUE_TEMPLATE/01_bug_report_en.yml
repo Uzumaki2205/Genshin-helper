@@ -1,0 +1,108 @@
+name: "🐛 Bug Report (English)"
+description: "Report a tracking, HUD, Live Radar, extension sync, or crash issue in English"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 📖 Check the Illustrated Guide first
+        [Illustrated Encyclopedia](https://tuanminh26596.github.io/Genshin-helper/?lang=en) · [Setup & Permissions](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-install) · [HUD & Live Radar (`Alt+F7` / ``Alt+` ``)](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-hud-radar) · [How to capture `Alt+F12` `.zip`](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-bug-report) · [Discord `#support-and-bugs`](https://discord.gg/DdA4qyvqH3)
+
+        > **Quick checks:** Run Genshin in **Borderless Windowed** or **Windowed** mode (not Exclusive Fullscreen; Windows HDR 10-bit is supported). For position drift or wrong cave floor, **stand still in-game** and press **`Alt+F12`** before Alt+Tabbing.
+
+  - type: input
+    id: version
+    attributes:
+      label: "Genshin-Helper Version"
+      description: "Version shown in the Extension Popup or Setup installer (and Setup EXE vs. source build)."
+      placeholder: "e.g. v5.9.0 (Setup EXE)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Affected Area"
+      description: "Choose the component closest to the issue."
+      options:
+        - "Minimap Tracking / Position Drift / Auto-Sync"
+        - "Live Radar / Mini-HUD / Guide Cards"
+        - "Underground / Cave Floor Detection"
+        - "M-Map Farming Routes"
+        - "Browser Extension / Cross-Map Sync (HoYoLAB / AppSample / Kongying)"
+        - "Hotkeys / Gamepad"
+        - "HDR / Screen Capture / Black Screen"
+        - "LAN Companion (Mobile)"
+        - "Installer / Auto-Updater / Crash"
+        - "Other"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: display_mode
+    attributes:
+      label: "Game Display Mode & HDR"
+      options:
+        - "Borderless Windowed — SDR"
+        - "Borderless Windowed — Windows HDR / Auto-HDR"
+        - "Windowed — SDR"
+        - "Windowed — Windows HDR / Auto-HDR"
+        - "Exclusive Fullscreen"
+        - "Not sure"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: "Environment Details"
+      description: "Fill in what applies (Windows version, DPI scaling, resolution, browser, minimap mode)."
+      placeholder: |
+        - Windows & DPI scaling: e.g. Windows 11 24H2, 100% / 125%
+        - Resolution & aspect ratio: e.g. 1920x1080 (16:9) / 2560x1440 / 2560x1080 (21:9)
+        - Browser & Extension mode: e.g. Chrome / Edge / Brave / Firefox (Setup Installer or Load Unpacked)
+        - Input & Minimap mode: Keyboard or Controller · Lock-Direction or Follow-View
+        - Running as Admin / Setup Scheduled Task: Yes / No
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary_and_steps
+    attributes:
+      label: "What Happened & Steps to Reproduce"
+      description: "Describe the bug clearly and how to reproduce it."
+      placeholder: |
+        1. Opened ...
+        2. Pressed / did ...
+        3. Observed ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: "Expected Behavior (Optional)"
+      placeholder: "What you expected to happen instead..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "Diagnostic Bundle (Alt+F12), Logs, or Screenshots"
+      description: "Drag & drop your Alt+F12 .zip bundle (UID is auto-blurred), 03_report.json, or screenshots below — or drop the .zip in Discord #support-and-bugs for faster help."
+      placeholder: "Drag & drop files/screenshots here, or paste relevant error text..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight_checks
+    attributes:
+      label: "Required Checklist"
+      description: "Please confirm both items before submitting."
+      options:
+        - label: "I checked the [Illustrated Guide & Bug Reporting section](https://tuanminh26596.github.io/Genshin-helper/?lang=en#sec-lan-diag) and searched [existing issues](https://github.com/tuanminh26596/Genshin-helper/issues?q=is%3Aissue)."
+          required: true
+        - label: "Privacy check: I did NOT attach HoYoLAB cookies (`ltoken_v2`, `cookie_token`), account tokens, or unblurred UID/personal info."
+          required: true
