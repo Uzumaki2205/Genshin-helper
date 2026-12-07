@@ -221,6 +221,7 @@ jobs:
 
           python scripts/build_firefox_xpi.py --fetch-amo-signed $DestPath
           $FetchCode = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
           if ($FetchCode -eq 0) {
             Write-Host "Reusing already-approved Firefox .xpi v$Ver from AMO."
             $XpiStaged = $true
@@ -230,7 +231,9 @@ jobs:
             python scripts/build_firefox_xpi.py --stage-dir dist/firefox-stage --out "dist/firefox-stage.zip" --lint
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             npx --yes web-ext@10.9.0 sign --source-dir dist/firefox-stage --artifacts-dir dist/firefox-signed --channel unlisted
-            if ($LASTEXITCODE -eq 0) {
+            $SignCode = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($SignCode -eq 0) {
               $SignedXpi = Get-ChildItem -Path "dist/firefox-signed/*.xpi" | Select-Object -First 1
               if (-not $SignedXpi) {
                 throw "web-ext sign did not produce an .xpi artifact under dist/firefox-signed/"
@@ -240,6 +243,7 @@ jobs:
             } else {
               python scripts/build_firefox_xpi.py --fetch-amo-signed $DestPath
               $RetryCode = $LASTEXITCODE
+              $global:LASTEXITCODE = 0
               if ($RetryCode -eq 0) {
                 Write-Host "Fetched approved Firefox .xpi v$Ver from AMO after sign wait."
                 $XpiStaged = $true
@@ -261,6 +265,7 @@ jobs:
           } else {
             "xpi_staged=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
+          exit 0
 
       - name: Generate GitHub build provenance attestation (Setup only)
         if: startsWith(github.ref, 'refs/tags/v') && steps.amo_sign.outputs.xpi_staged != 'true'
