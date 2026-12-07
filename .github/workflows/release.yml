@@ -205,6 +205,7 @@ jobs:
           }
 
       - name: Sign Firefox Extension (.xpi) via AMO (Unlisted)
+        id: amo_sign
         if: startsWith(github.ref, 'refs/tags/v') && steps.amo_gate.outputs.enabled == 'true'
         env:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
@@ -214,23 +215,55 @@ jobs:
           $env:WEB_EXT_API_SECRET = $env:WEB_EXT_API_SECRET.Trim()
           $Mf = Get-Content -LiteralPath "extension/manifest.json" -Raw -Encoding utf8 | ConvertFrom-Json
           $Ver = [string]$Mf.version
-          python scripts/build_firefox_xpi.py --stage-dir dist/firefox-stage --out "dist/firefox-stage.zip" --lint
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx --yes web-ext@10.9.0 sign --source-dir dist/firefox-stage --artifacts-dir dist/firefox-signed --channel unlisted
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $SignedXpi = Get-ChildItem -Path "dist/firefox-signed/*.xpi" | Select-Object -First 1
-          if (-not $SignedXpi) {
-            throw "web-ext sign did not produce an .xpi artifact under dist/firefox-signed/"
-          }
           $DestName = "GenshinHelper-Firefox-v$Ver.xpi"
           $DestPath = Join-Path "dist/installer" $DestName
-          Copy-Item -LiteralPath $SignedXpi.FullName -Destination $DestPath -Force
-          $XpiHash = (Get-FileHash -Path $DestPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$XpiHash  $DestName" | Out-File -FilePath "dist/installer/SHA256SUMS.txt" -Append -Encoding utf8
-          Write-Host "Signed Firefox .xpi staged: $DestName ($XpiHash)"
+          $XpiStaged = $false
+
+          python scripts/build_firefox_xpi.py --fetch-amo-signed $DestPath
+          $FetchCode = $LASTEXITCODE
+          if ($FetchCode -eq 0) {
+            Write-Host "Reusing already-approved Firefox .xpi v$Ver from AMO."
+            $XpiStaged = $true
+          } elseif ($FetchCode -eq 2) {
+            Write-Warning "Firefox v$Ver is already submitted on AMO and awaiting Mozilla review; publishing Setup.exe without .xpi for now."
+          } elseif ($FetchCode -eq 3) {
+            python scripts/build_firefox_xpi.py --stage-dir dist/firefox-stage --out "dist/firefox-stage.zip" --lint
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npx --yes web-ext@10.9.0 sign --source-dir dist/firefox-stage --artifacts-dir dist/firefox-signed --channel unlisted
+            if ($LASTEXITCODE -eq 0) {
+              $SignedXpi = Get-ChildItem -Path "dist/firefox-signed/*.xpi" | Select-Object -First 1
+              if (-not $SignedXpi) {
+                throw "web-ext sign did not produce an .xpi artifact under dist/firefox-signed/"
+              }
+              Copy-Item -LiteralPath $SignedXpi.FullName -Destination $DestPath -Force
+              $XpiStaged = $true
+            } else {
+              python scripts/build_firefox_xpi.py --fetch-amo-signed $DestPath
+              $RetryCode = $LASTEXITCODE
+              if ($RetryCode -eq 0) {
+                Write-Host "Fetched approved Firefox .xpi v$Ver from AMO after sign wait."
+                $XpiStaged = $true
+              } elseif ($RetryCode -eq 2) {
+                Write-Warning "Firefox v$Ver is awaiting Mozilla manual review on AMO; publishing Setup.exe without .xpi for now."
+              } else {
+                exit $RetryCode
+              }
+            }
+          } else {
+            exit $FetchCode
+          }
+
+          if ($XpiStaged) {
+            $XpiHash = (Get-FileHash -Path $DestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$XpiHash  $DestName" | Out-File -FilePath "dist/installer/SHA256SUMS.txt" -Append -Encoding utf8
+            "xpi_staged=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "Signed Firefox .xpi staged: $DestName ($XpiHash)"
+          } else {
+            "xpi_staged=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
 
       - name: Generate GitHub build provenance attestation (Setup only)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.amo_gate.outputs.enabled != 'true'
+        if: startsWith(github.ref, 'refs/tags/v') && steps.amo_sign.outputs.xpi_staged != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
@@ -238,7 +271,7 @@ jobs:
             ${{ github.workspace }}/dist/installer/SHA256SUMS.txt
 
       - name: Generate GitHub build provenance attestation (Setup + Firefox .xpi)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.amo_gate.outputs.enabled == 'true'
+        if: startsWith(github.ref, 'refs/tags/v') && steps.amo_sign.outputs.xpi_staged == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
